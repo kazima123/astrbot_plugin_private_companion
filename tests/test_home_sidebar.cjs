@@ -29,10 +29,15 @@ test("结构化心情保留文字，零能量有真实读数，活动正文经�
 test("当前日历计划没有执行确认时只标计划时段，待确认约定不进入当前活动", () => {
   const state=status([event("窗边读书","2026-09-30T03:30:00Z","2026-09-30T04:30:00Z")]);
   const html=renderSchedule({now,state,life:life([])});
-  assert.match(html,/计划时段/);assert.match(html,/当前没有进行中的活动/);assert.doesNotMatch(html,/当前活动 · 进行中/);
+  assert.match(html,/>当前计划时段<\/span>\s*<strong>窗边读书<\/strong>/);
+  assert.doesNotMatch(html,/进行中/);
   assert.doesNotMatch(renderState({now,state,life:life([])}),/窗边读书/,"当前计划已与日程合并，不占用状态区域");
+  const activity = {activity_id:"reading",state:"active",title:"整理书架",started_at:"2026-09-30T03:50:00Z"};
+  assert.match(renderSchedule({now,state,life:life([activity])}),/>进行中<\/span>\s*<strong>整理书架<\/strong>/);
   state.occurrences.items[0].state="proposed";
-  assert.match(renderSchedule({now,state,life:life([])}),/待确认/);
+  const proposed = renderSchedule({now,state,life:life([])});
+  assert.match(proposed,/>待确认<\/small>/);
+  assert.doesNotMatch(proposed,/进行中|当前计划时段/);
 });
 
 test("今日时间线随当前时间前移，近期安排置顶，已过时段可折叠查看", () => {

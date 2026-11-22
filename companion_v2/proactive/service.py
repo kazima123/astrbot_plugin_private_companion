@@ -1815,7 +1815,7 @@ class ProactiveContacts:
         require(self.sources.publish(original, observed_at=self.tasks.now()))
         record = MemoryPushRecord(
             memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", contact_id, request.sequence),
-            content=f"Bot 主动联系对方时说：{body}",
+            content=f"我主动说过：{body}",
             kind=PUSH_PROACTIVE_MESSAGE,
             scope=_push_scope(scope.kind),
             # 领域记录保留自己的命名空间；AstrBot适配层从context恢复真实UMO。

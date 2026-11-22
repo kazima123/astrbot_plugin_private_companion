@@ -36,12 +36,13 @@ class LinkedMemoryHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         sys.modules.setdefault("astrbot_plugin_memory_companion", package)
         linkage_module = importlib.import_module("astrbot_plugin_memory_companion.core.companion_linkage")
         models = importlib.import_module("astrbot_plugin_memory_companion.core.models")
-        store_module = importlib.import_module("astrbot_plugin_memory_companion.core.store")
+        service_module = importlib.import_module("astrbot_plugin_memory_companion.core.service")
         self.memory_temp = TemporaryDirectory(); self.addCleanup(self.memory_temp.cleanup)
-        self.store = store_module.MemoryStore(Path(self.memory_temp.name) / "memory.db")
-        self.store.initialize(); self.addCleanup(self.store.close)
-        self.plugin = NS(context=self.native, service=NS(store=self.store,
-            config=NS(bool=lambda *args: True), _user_memory_category=lambda _: "other"))
+        service = service_module.MemoryCompanionService(context=self.native, plugin_root=root,
+            data_dir=Path(self.memory_temp.name), config={})
+        self.addCleanup(service.close)
+        self.store = service.store
+        self.plugin = NS(context=self.native, service=service)
         self.native.get_all_stars = lambda: [NS(star_cls=self.plugin, activated=True)]
         self.extension = UnifiedCompanionExtensionAPI(self.controller)
         self.addCleanup(self.extension.close_memory_providers)

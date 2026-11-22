@@ -139,6 +139,11 @@ window.CompanionHomeEnvironment = (() => {
     clearTimeout(clockTimer);
     clockTimer = setTimeout(() => { paint(); scheduleClock(); }, 60000 - (Date.now() % 60000) + 30);
   }
+  function suspend() {
+    clearTimeout(clockTimer);
+    clockTimer = null;
+    host = null;
+  }
   function render(root, next = {}) {
     if (!root) return;
     host = root;
@@ -166,5 +171,5 @@ window.CompanionHomeEnvironment = (() => {
     paint();
     if (clockTimer == null) scheduleClock();
   }
-  return {render, sceneForTime};
+  return {render, suspend, sceneForTime};
 })();

@@ -1524,20 +1524,32 @@ function findPermission(node, capability) {
 test("原生窗口不冒充私聊用户，已迁入用户与目录计数一致", async () => {
   const migrated = person("old", "旧版用户", {private_chat: false, private_contact: true,
     legacy_private_contact: true, private: null, total: {msg_count: 0}});
+  const chatted = person("chatted", "私聊用户");
+  const groupMember = person("group", "群友", {private_chat: false, private_target: false,
+    group_member: true, private: null, groups: {"1001": {msg_count: 12}}});
   const discovered = Array.from({length: 76}, (_, i) => person("route-" + i, "宿主会话" + i, {
     private_chat: false, private_target: true, private: null, total: {msg_count: 0}}));
-  const h = harness({persons: [migrated, ...discovered]});
+  const idle = person("idle", "无路由用户", {private_chat: false, private_target: false,
+    settings_available: false, private: null, total: {msg_count: 0}});
+  const h = harness({persons: [migrated, chatted, groupMember, ...discovered, idle]});
   await h.send();
-  assert.equal(h.element("count-total").textContent, "1");
-  assert.equal(h.element("count-private").textContent, "1");
-  assert.equal(h.element("chip-stable").textContent, "1");
+  assert.equal(h.element("count-total").textContent, "3");
+  assert.equal(h.element("count-private").textContent, "2");
+  assert.equal(h.element("chip-stable").textContent, "2");
+  assert.equal(h.element("chip-temporary").textContent, "1");
   assert.equal(h.element("chip-discovered").textContent, "76");
-  assert.equal(h.element("people-result-count").textContent, "1 人");
+  assert.equal(h.element("people-result-count").textContent, "2 人");
   assert.match(flat(h.element("people-grid")), /旧版用户/);
-  assert.doesNotMatch(flat(h.element("people-grid")), /宿主会话/);
+  assert.match(flat(h.element("people-grid")), /私聊用户/);
+  assert.doesNotMatch(flat(h.element("people-grid")), /宿主会话|无路由用户/);
+  assert.doesNotMatch(h.element("relationship-graph").innerHTML, /宿主会话|无路由用户/);
+  h.document.querySelectorAll(".chip")[1].handlers.click();
+  assert.equal(h.element("people-result-count").textContent, "1 人");
+  assert.match(flat(h.element("people-grid")), /群友/);
   h.document.querySelectorAll(".chip")[2].handlers.click();
   assert.equal(h.element("people-result-count").textContent, "76 人");
   assert.match(flat(h.element("people-grid")), /宿主会话0/);
+  assert.doesNotMatch(flat(h.element("people-grid")), /无路由用户/);
 });
 
 
