@@ -18,6 +18,7 @@ from astrbot.core.provider.entities import ProviderRequest
 from starlette.requests import Request
 
 from astrbot_host.core_reply import prepare_core_reply_event
+from astrbot_host.core_reply_tool_execution import executor_for
 from astrbot_host.core_reply_tools import close_core_reply_tools, inject_core_reply_tools, native_tool_name
 from astrbot_host.game_access import ensure_game_access
 from astrbot_host.native_extension_api import PREFIX as EXT_PREFIX
@@ -27,7 +28,7 @@ from astrbot_host.native_extensions.game.tunnel import QuickTunnel
 from companion_v2.capabilities import CapabilityRepository
 from companion_v2.capabilities.models import CapabilityAuthorizationState
 from companion_v2.conversation.flow import ConversationPolicy
-from companion_v2.execution.models import TaskContext, require
+from companion_v2.execution.models import TaskContext, TaskError, require
 from companion_v2.foundation.refs import AudienceRef
 from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
@@ -708,7 +709,7 @@ class GameConversationCarryoverAndAccessTests(MultiFixture, unittest.IsolatedAsy
         self.assertTrue(GROUPS["tictactoe"].isdisjoint(offered_second))
         self.assertTrue(GROUPS["xiangqi"].isdisjoint(offered_second))
 
-        # Core admin (first): promote to CORE tier, revoke tictactoe, rotate conversation_id (/new)
+        # Core admin (first): grant one game, revoke another, then rotate the conversation.
         first_target = self.controller.settings.target("first")
         first_subject = self.controller.authority.subject(first_target)
         policy = ObjectAccessPolicy(app.runtime)
@@ -719,9 +720,14 @@ class GameConversationCarryoverAndAccessTests(MultiFixture, unittest.IsolatedAsy
             observed_at=self.clock.now(),
         )
         first_initial = (await self.api(target="first"))["data"]
+        first_granted = await self.api(target="first", body={
+            "game_type": "gomoku", "enabled": True,
+            "edit_token": first_initial["edit_token"], "operation_key": "grant-first-gomoku",
+        })
+        self.assertEqual(first_granted["status"], "ok", first_granted)
         first_revoked = await self.api(target="first", body={
             "game_type": "tictactoe", "enabled": False,
-            "edit_token": first_initial["edit_token"], "operation_key": "revoke-first-ttt",
+            "edit_token": first_granted["data"]["status"]["edit_token"], "operation_key": "revoke-first-ttt",
         })
         self.assertEqual(first_revoked["status"], "ok", first_revoked)
         self.native.conversations["qq-main"] = "conversation-a-after-new"
@@ -740,6 +746,12 @@ class GameConversationCarryoverAndAccessTests(MultiFixture, unittest.IsolatedAsy
         offered_core = {item.action for item in app.tools.external.catalog_for(rotated_core)}
         self.assertTrue(GROUPS["gomoku"].issubset(offered_core))
         self.assertTrue(GROUPS["tictactoe"].isdisjoint(offered_core))
+        self.assertTrue(GROUPS["xiangqi"].isdisjoint(offered_core))
+        native_session = NS(context=rotated_core, turn_id=prepared_first["turn_id"])
+        with self.assertRaises(TaskError) as denied:
+            await executor_for(app).execute(native_session, "no-xiangqi-grant", game_provider.XIANGQI_CREATE,
+                                            {"difficulty": "normal", "human_side": "red"})
+        self.assertEqual(denied.exception.code, "capability_consent_missing")
 
         # projection() failure must fail-closed even for core admin
         from companion_v2.foundation.outcome import Outcome

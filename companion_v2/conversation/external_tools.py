@@ -409,7 +409,8 @@ class ExternalToolExecutor:
                 if previous.state is CapabilityAuthorizationState.ACTIVE:
                     return package
                 raise TaskError("capability_consent_revoked", "game permission was revoked on this route")
-            return package
+            # 游戏工具需要已有的私聊授权，核心管理员也要逐项开启。
+            raise TaskError(consent.failure.code, consent.failure.reason)
         return require(self.capabilities.authorize(extension_id=package.extension_id,
                        capability_id=current.binding.capability, subject=context.actor.subject, scope=context.scope))
 
