@@ -8,6 +8,7 @@ import json
 import logging
 from pathlib import Path
 import sqlite3
+import time
 import traceback
 from uuid import uuid4
 
@@ -53,6 +54,7 @@ from .shared_host_migration import recover_repeated_single_target
 
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 
 class AstrBotMultiController:
@@ -212,6 +214,66 @@ class AstrBotMultiController:
         self._connections_for().refresh()
         return None
 
+    def should_wait_for_initial_platform(self) -> bool:
+        """Whether initial boot should briefly wait for platform adapters before assembling a session."""
+        if self._terminated or self._stopped_by_user or self.session is not None:
+            return False
+        settings = self.settings
+        if settings is None or not getattr(settings, "enabled", False):
+            return False
+        accounts = getattr(settings, "accounts", ())
+        if not accounts:
+            return False
+        lookup = getattr(self.context, "get_platform_inst", None)
+        if not callable(lookup):
+            return False
+        for account in accounts:
+            try:
+                if lookup(account.platform_id) is not None:
+                    return False
+            except Exception:
+                continue
+        return not self._qzone_transport_ready()
+
+    def all_configured_platforms_loaded(self) -> bool:
+        """Whether every configured account's platform adapter is currently instantiated."""
+        settings = self.settings
+        accounts = getattr(settings, "accounts", ()) if settings is not None else ()
+        if not accounts:
+            return True
+        lookup = getattr(self.context, "get_platform_inst", None)
+        if not callable(lookup):
+            return True
+        for account in accounts:
+            try:
+                if lookup(account.platform_id) is None:
+                    return False
+            except Exception:
+                return False
+        return True
+
+    def _can_hot_refresh_running_session(self, session) -> bool:
+        """Whether a running session can latch newly online accounts without teardown."""
+        if (session is None or not self._accepting
+                or session.application.state != "running"):
+            return False
+        if self._session_missing_ready_qzone(session):
+            return False
+        snapshots = getattr(session, "native_bridge_pairs", ())
+        if len(snapshots) != 2:
+            return False
+        for platforms in snapshots:
+            if not isinstance(platforms, Mapping):
+                return False
+            for platform_id, (platform, client) in platforms.items():
+                try:
+                    current = self.context.get_platform_inst(platform_id)
+                    if current is not platform or current.get_client() is not client:
+                        return False
+                except Exception:
+                    return False
+        return True
+
     async def recover_accounts(self):
         session = self.session
         if (not self._terminated and not self._stopped_by_user and self._accepting
@@ -228,8 +290,42 @@ class AstrBotMultiController:
         if callable(sync):
             sync()
 
+    def _qzone_transport_ready(self):
+        """Whether a QQ Zone transport can now be built from loaded adapters or cookie."""
+        try:
+            return build_qzone_transport(
+                self.context, data_root=getattr(self, "data_root", None)
+            ) is not None
+        except Exception:
+            return False
+
+    def _session_missing_ready_qzone(self, session):
+        """Whether a session was assembled without QQ Zone even though a transport is ready."""
+        return (getattr(getattr(session, "application", None), "qzone", _UNSET) is None
+                and self._qzone_transport_ready())
+
+    def _has_unlatched_online_platform(self, snapshots):
+        """Whether a configured account is online while no native bridge pair is latched yet."""
+        if any(snapshots):
+            return False
+        settings = self.settings
+        accounts = getattr(settings, "accounts", ()) if settings is not None else ()
+        if not accounts:
+            return False
+        for account in accounts:
+            try:
+                current = self.context.get_platform_inst(account.platform_id)
+                if current is None:
+                    continue
+                client = current.get_client()
+                if client is not None and native_client_connected(current, account.self_id, client):
+                    return True
+            except Exception:
+                continue
+        return False
+
     def native_bridges_current(self):
-        """Whether bound native bridges still use their original native clients."""
+        """Whether bound native bridges and optional QQ Zone transport match loaded clients."""
         session = self.session
         if session is None or session.application.state != "running":
             return False
@@ -246,6 +342,10 @@ class AstrBotMultiController:
                         return False
                 except Exception:
                     return False
+        if self._session_missing_ready_qzone(session):
+            return False
+        if self._has_unlatched_online_platform(snapshots):
+            return False
         return True
 
     @property
@@ -505,9 +605,52 @@ class AstrBotMultiController:
         session.sync_settings(settings)
         logger.info("[CompanionV2] 已把确认的核心管理员窗口同步到运行中的会话")
 
+    def select_core_binding(self, *, platform_id: str, account_id: str,
+                            participant_id: str, persona_id: str = "") -> dict:
+        """Directly confirm a discovered private window as the core admin window."""
+        for label, value in (("platform_id", platform_id), ("account_id", account_id),
+                             ("participant_id", participant_id)):
+            if (type(value) is not str or not value.strip() or len(value.strip()) > 128
+                    or "\n" in value or "\r" in value):
+                raise TaskError("host_identity_invalid", f"{label} is invalid")
+        platform_id = platform_id.strip()
+        account_id = account_id.strip()
+        participant_id = participant_id.strip()
+        if participant_id == "*":
+            raise TaskError("setup_private_window_required",
+                            "select a specific private chat window rather than a wildcard")
+        if persona_id is None:
+            persona_id = ""
+        if type(persona_id) is not str or len(persona_id) > 128 or "\n" in persona_id or "\r" in persona_id:
+            raise TaskError("host_identity_invalid", "persona_id is invalid")
+        persona_id = persona_id.strip()
+        if persona_id == "[%None]":
+            persona_id = ""
+        if not persona_id and self.settings is not None:
+            from .identity_derivation import derive_bot_id
+            candidates = [
+                item.persona_id for item in getattr(self.settings, "personas", ())
+                if item.bot_id == derive_bot_id(platform_id, account_id)
+                or any(acc.platform_id == platform_id and acc.self_id == account_id and acc.bot_id == item.bot_id
+                       for acc in getattr(self.settings, "accounts", ()))
+            ]
+            unique = list(dict.fromkeys(candidates))
+            if len(unique) == 1 and unique[0] != "[%None]":
+                persona_id = unique[0]
+        binding = PendingBinding(platform_id, account_id, participant_id, persona_id, confirmed=True)
+        self._register_core_binding(binding)
+        write_binding(self.binding_root, binding)
+        if self.runtime is not None and self.authority is not None:
+            core_target = self._core_target(binding)
+            if core_target is not None and core_target.participant_id != "*":
+                with self.runtime.transaction():
+                    self.authority.ensure_core_admin_tier(core_target)
+        return {"confirmed": True, "binding": self.binding_state()}
+
     def handles_binding(self, event):
         from .recalls import is_notice_event
-        return (not is_notice_event(event) and is_private_message(event)
+        from .telegram_forward import telegram_forward_origin
+        return (not is_notice_event(event) and is_private_message(event) and telegram_forward_origin(event) is None
                 and parse_bind_command(message_text(event)).kind != "ignore")
 
     async def receive_binding(self, event):
@@ -628,15 +771,57 @@ class AstrBotMultiController:
         logger.info("[CompanionV2] 核心管理员窗口已重置为待确认 target=%s", parked.participant_id)
         return {"reset": True, "binding": self.binding_state()}
 
+    @staticmethod
+    def _exception_chain(error, *, max_depth=4):
+        """Walk ``__cause__`` / ``__context__`` links without cycles or value reads."""
+        chain = []
+        seen = set()
+        current = error
+        relation = "error"
+        while current is not None and id(current) not in seen and len(chain) <= max_depth:
+            seen.add(id(current))
+            chain.append((relation, current))
+            if current.__cause__ is not None:
+                relation = "cause"
+                current = current.__cause__
+            elif current.__context__ is not None and not current.__suppress_context__:
+                relation = "context"
+                current = current.__context__
+            else:
+                break
+        return chain
+
+    @classmethod
+    def _format_failure_trace(cls, error, *, max_depth=4, max_cause_frames=6):
+        """Format source locations across the exception chain without exception values."""
+        chain = cls._exception_chain(error, max_depth=max_depth)
+        sections = []
+        for index, (relation, exc) in enumerate(chain):
+            formatted = traceback.format_tb(exc.__traceback__) if exc.__traceback__ else []
+            if index == 0:
+                if formatted:
+                    sections.append("".join(formatted).rstrip("\n"))
+            else:
+                trimmed = formatted[-max_cause_frames:] if formatted else []
+                header = "[{} #{}] {}".format(relation, index, type(exc).__name__)
+                body = "".join(trimmed).rstrip("\n")
+                sections.append(header + ("\n" + body if body else ""))
+        return "\n".join(part for part in sections if part), chain
+
     def _failure(self, error, *, operation=""):
         code = (error.code if isinstance(error, (TaskError, HostControlError)) else
                 "host_module_unavailable" if isinstance(error, ImportError) else "host_control_failed")
+        trace_text, chain = ("", [("error", error)])
         if code in ("host_control_failed", "host_module_unavailable"):
-            # Keep the failing source locations, without logging exception values
-            # or locals that may contain native credentials or conversation text.
-            logger.error("[CompanionV2] 宿主操作异常 operation=%s code=%s error_type=%s\n%s",
-                         operation or "control", code, type(error).__name__,
-                         "".join(traceback.format_tb(error.__traceback__)))
+            # Keep the failing source locations across __cause__/__context__
+            # (such as PEP 479 RuntimeError <- StopIteration), without logging
+            # exception values or locals that may contain credentials or text.
+            trace_text, chain = self._format_failure_trace(error)
+            cause_suffix = ""
+            if len(chain) > 1:
+                cause_suffix = " cause_chain=" + "->".join(type(exc).__name__ for _, exc in chain[1:])
+            logger.error("[CompanionV2] 宿主操作异常 operation=%s code=%s error_type=%s%s\n%s",
+                         operation or "control", code, type(error).__name__, cause_suffix, trace_text)
         reason = ("插件模块未能导入，请重新加载 V2 插件；若仍失败，请检查安装包是否完整并查看 AstrBot 日志。"
                   if code == "host_module_unavailable" else
                   str(error) if code.split("__", 1)[0] == "host_native_lookup_timeout"
@@ -646,14 +831,26 @@ class AstrBotMultiController:
                               "host_account_unavailable", "host_platform_unavailable") else
                   "shared host configuration, native route or authority could not be verified")
         if code == "host_control_failed":
-            # 把“在哪一层炸的”带回来：只有位置，不含任何配置值或会话内容。
+            # 把“在哪一层炸的”带回来：优先定位异常链最深根因的最后 1 帧，不含任何配置值或会话内容。
+            root_exc = error
             frames = traceback.extract_tb(error.__traceback__) if error.__traceback__ else []
+            for _, candidate in reversed(chain):
+                candidate_frames = traceback.extract_tb(candidate.__traceback__) if candidate.__traceback__ else []
+                if candidate_frames:
+                    root_exc = candidate
+                    frames = candidate_frames
+                    break
+            else:
+                if len(chain) > 1:
+                    root_exc = chain[-1][1]
             origin = ""
             if frames:
                 last = frames[-1]
                 origin = " @ {} ({}:{})".format(last.name, last.filename.replace("\\", "/").rsplit("/", 1)[-1], last.lineno)
+            type_label = (f"{type(error).__name__} (cause={type(root_exc).__name__})"
+                          if root_exc is not error else type(error).__name__)
             reason = "宿主操作异常中断：{} | operation={}{}；请把日志里「宿主操作异常」这一整段发出来。".format(
-                type(error).__name__, operation or "control", origin)
+                type_label, operation or "control", origin)
         self.last_failure = {"code": code, "reason": reason}
         if operation:
             self.last_failure["operation"] = operation
@@ -826,11 +1023,19 @@ class AstrBotMultiController:
         runtime = StorageRuntime.open(data_root=root / "runtime", installation_id=settings.installation_id)
         runtime.backup_directory = backup_directory
         try:
+            from .tuning_api import apply_host_performance_tuning
+            apply_host_performance_tuning(self, runtime=runtime)
+        except Exception as error:
+            logger.warning("[CompanionV2] 性能调优参数应用跳过 error_type=%s", type(error).__name__)
+        try:
             from companion_v2.expression.configuration import migrate_legacy_policy_values
             from companion_v2.expression.reaction_configuration import migrate_window_values
             migrate_legacy_policy_values(runtime)
             migrate_window_values(runtime)
+            self._migrate_role_configuration_layers(runtime, settings)
         except BaseException:
+            from .tuning_api import release_host_performance_tuning
+            release_host_performance_tuning(self)
             runtime.close()
             raise
         authority = MultiAuthority(runtime, settings, now=self.now,
@@ -840,6 +1045,39 @@ class AstrBotMultiController:
         core_target = self._core_target(parked) if parked is not None else None
         authority.core_target_id = core_target.target_id if core_target is not None else None
         return runtime, authority, last_restore
+
+    def _migrate_role_configuration_layers(self, runtime, settings, *, previous_settings=None):
+        """Backfill split role-layer configuration rows onto canonical role targets."""
+        if runtime is None or settings is None:
+            return
+        from companion_v2.configuration.role_migration import migrate_role_configuration_aliases
+
+        aliases = list(settings.role_aliases.items())
+        if previous_settings is not None:
+            old_by_persona = {
+                (item.bot_id, item.persona_id): item.role_id
+                for item in getattr(previous_settings, "personas", ())
+            }
+            for item in getattr(settings, "personas", ()):
+                old_role_id = old_by_persona.get((item.bot_id, item.persona_id))
+                if old_role_id and old_role_id != item.role_id:
+                    aliases.append((old_role_id, item.role_id, item.bot_id))
+        persona_bindings = [
+            (item.bot_id, item.persona_id, item.role_id)
+            for item in getattr(settings, "personas", ())
+        ]
+        result = migrate_role_configuration_aliases(
+            runtime,
+            role_aliases=aliases,
+            persona_bindings=persona_bindings,
+            observed_at=self.now(),
+        )
+        if result["fields_copied"]:
+            logger.info(
+                "[CompanionV2] 已合并重复角色层配置 targets=%s fields=%s",
+                result["targets_migrated"],
+                result["fields_copied"],
+            )
 
     def _configured_private_session(self, platform_id, account_id, participant_id):
         session = self.session
@@ -851,7 +1089,20 @@ class AstrBotMultiController:
 
     def _configured_platform_name(self, platform_id):
         platform = self.context.get_platform_inst(platform_id)
-        return str(platform.meta().name) if platform is not None else ""
+        if platform is not None:
+            return str(platform.meta().name)
+        # The host can load plugins before adapters. Preserve Telegram's user
+        # namespace even while its platform instance is unavailable.
+        try:
+            rows = self.context.get_config().get("platform", ())
+        except (AttributeError, TypeError):
+            return ""
+        if not isinstance(rows, (list, tuple)):
+            return ""
+        matches = [row for row in rows if isinstance(row, Mapping) and row.get("id") == platform_id]
+        active = [row for row in matches if row.get("enable")]
+        candidates = active or matches
+        return "telegram" if len(candidates) == 1 and candidates[0].get("type") == "telegram" else ""
 
     async def _open_async(self):
         if self.runtime is None:
@@ -893,11 +1144,18 @@ class AstrBotMultiController:
                 deepseek_provider_resolver=search_provider_resolver,
                 search_priority_resolver=search_settings.source_priority),
             search_port_factory=search_port_factory,
-            balance_port=configured_balance_port(self.config, context=self.context),
+            balance_port=configured_balance_port(
+                self.config,
+                context=self.context,
+                runtime_root=self.data_root,
+                controller=self,
+            ),
             weather_ports=configured_weather_ports(self.config),
             qzone_transport=build_qzone_transport(self.context, data_root=self.data_root),
             solar_term_port=configured_solar_term_port(
                 self.config.get("solar_terms") if isinstance(self.config, dict) else None))
+        phone_roles = await asyncio.to_thread(self.authority.phone_role_aliases)
+        await asyncio.to_thread(self.session.application.phone_settings.adopt_role_aliases, phone_roles, self.now())
         from .worker_lifecycle import AstrBotWorkerLifecycle
         self.session.application.tasks.bind_worker_lifecycle(AstrBotWorkerLifecycle())
         # 关键词材料：服务余额、当前模型、链接正文。各自判断可用性，
@@ -975,7 +1233,7 @@ class AstrBotMultiController:
                     and previous_session.application.state == "running")
                 if previous_session is not None and previous_session.application.state not in ("new", "stopped"):
                     self._accepting = False
-                    report = await previous_session.close(grace_seconds=0.5)
+                    report = await previous_session.close(grace_seconds=2.0)
                     if getattr(report, "state", None) != "stopped":
                         raise TaskError("host_must_stop", "the shared host did not finish stopping before initialization")
                     async with self._control_lock:
@@ -1023,6 +1281,8 @@ class AstrBotMultiController:
             parked = self._parked_binding()
             core_target = self._core_target(parked) if parked is not None else None
             core_target_id = core_target.target_id if core_target is not None else None
+            if core_target is not None and core_target.participant_id != "*":
+                self.authority.ensure_core_admin_tier(core_target)
             for conversation in conversations.values():
                 target = conversation["target"]
                 for role_id in conversation["role_ids"]:
@@ -1065,6 +1325,12 @@ class AstrBotMultiController:
                     raise TaskError("host_terminated", "the shared host is stopping or terminated")
                 if expected_config is not None and self.config != expected_config:
                     raise TaskError("legacy_plan_stale", "插件配置在等待保存期间已变化，请重新试算。")
+                previous_settings = self.settings
+                if previous_settings is None:
+                    try:
+                        previous_settings = MultiHostSettings.parse(self.config)
+                    except Exception:
+                        previous_settings = None
                 settings, profile_root, adopting_legacy_profile = self._resolve_settings(candidate)
                 save = getattr(self, "save_plugin_config", None)
                 if not callable(save):
@@ -1134,6 +1400,8 @@ class AstrBotMultiController:
                         with self.runtime.transaction():
                             authority.initialize(manifest, reviewed=True,
                                                  allow_legacy_staging=adopting_legacy_profile)
+                            self._migrate_role_configuration_layers(
+                                self.runtime, settings, previous_settings=previous_settings)
                             save(candidate)
                         self.runtime.close()
                         self.runtime = self.authority = None
@@ -1275,6 +1543,8 @@ class AstrBotMultiController:
                     return Outcome.failed("host_manually_stopped", "the operator stopped this host")
                 self._stopped_by_user = False
                 if self.session is not None and self.session.application.state == "running":
+                    if self._can_hot_refresh_running_session(self.session):
+                        self._sync_session_native_bridges(self.session)
                     if self._accepting and self.native_bridges_current():
                         # Refresh and latch any previously waiting account that has now
                         # come online so subsequent client replacements are detected.
@@ -1339,7 +1609,8 @@ class AstrBotMultiController:
                             await asyncio.to_thread(self._adopt_confirmed_mapping, manifest)
                         else:
                             raise
-                    if self.session is None or self.session.application.state != "new":
+                    if (self.session is None or self.session.application.state != "new"
+                            or self._session_missing_ready_qzone(self.session)):
                         await self._assemble(manifest)
                     else:
                         self._sync_session_native_bridges(self.session)
@@ -1409,10 +1680,15 @@ class AstrBotMultiController:
             platform = self.context.get_platform_inst(meta.id)
             if target is None or platform is None:
                 return None
-            if not platform_client_matches(platform, event_native_client(platform, event)):
+            client = event_native_client(platform, event)
+            if not platform_client_matches(platform, client):
                 return None
+            if meta.name == "telegram":
+                lease = self._connections_for().acquire((meta.id, login), connected=connected)
+                if lease.platform is not platform or lease.client is not client:
+                    return None
             return self.settings.effective_private_target(target)
-        except (ValueError, AttributeError, TypeError):
+        except (TaskError, ValueError, AttributeError, TypeError):
             return None
 
     async def persona_mapping_for_event(self, event):
@@ -1815,6 +2091,15 @@ class AstrBotMultiController:
     def unregister_routes(self):
         self.web_api.unregister()
 
+    TERMINATION_DRAIN_TIMEOUT_SECONDS = 30.0
+
+    async def _close_native_extensions(self):
+        async with self._control_lock:
+            extensions = self.native_extensions
+            self.native_extensions = None
+        if extensions is not None:
+            await extensions.aclose()
+
     async def terminate(self):
         self._terminated, self._accepting = True, False
         if self._termination_task is not None:
@@ -1827,6 +2112,10 @@ class AstrBotMultiController:
                 state = report.get("state") if isinstance(report, dict) else report.state
             else:
                 state = None
+            try:
+                await self._close_native_extensions()
+            except Exception as error:
+                logger.warning("[CompanionV2] 停机关闭原生扩展失败 error_type=%s", type(error).__name__)
             if state != "stopped" and self.session is not None:
                 logger.warning("[CompanionV2] 工作任务仍在退出，保留存储直到停止证明写入完成")
                 self._termination_task = asyncio.create_task(self._finish_termination(),
@@ -1834,31 +2123,68 @@ class AstrBotMultiController:
             else:
                 await self._release_runtime()
         finally:
+            try:
+                await self._close_native_extensions()
+            except Exception as error:
+                logger.warning("[CompanionV2] 停机兜底关闭原生扩展失败 error_type=%s", type(error).__name__)
+            setup_api = getattr(self, "_setup_api", None) or getattr(self.web_api, "setup", None)
+            if setup_api is not None and callable(getattr(setup_api, "aclose", None)):
+                try:
+                    await setup_api.aclose()
+                except Exception as error:
+                    logger.warning("[CompanionV2] 停机取消设置测试任务失败 error_type=%s", type(error).__name__)
             from .exchange_rate import close_exchange_rate_services
             from .pricing_sources import close_pricing_catalog_services
-            await close_exchange_rate_services(self)
-            await close_pricing_catalog_services(self)
+            from .quota_service import close_quota_watch_services
+            try:
+                await close_exchange_rate_services(self)
+            except Exception as error:
+                logger.warning("[CompanionV2] 汇率服务停机清理失败 error_type=%s", type(error).__name__)
+            try:
+                await close_pricing_catalog_services(self)
+            except Exception as error:
+                logger.warning("[CompanionV2] 计价服务停机清理失败 error_type=%s", type(error).__name__)
+            try:
+                await close_quota_watch_services(self)
+            except Exception as error:
+                logger.warning("[CompanionV2] 多站点额度服务停机清理失败 error_type=%s", type(error).__name__)
+            from .tuning_api import release_host_performance_tuning
+            release_host_performance_tuning(self)
             self.unregister_routes()
 
     async def _release_runtime(self):
         async with self._control_lock:
-            if self.runtime is not None:
-                self.runtime.close()
-                self.runtime = self.authority = None
-            if self.native_extensions is not None:
-                await self.native_extensions.aclose()
-                self.native_extensions = None
+            runtime = self.runtime
+            self.runtime = self.authority = None
+            extensions = self.native_extensions
+            self.native_extensions = None
+        try:
+            if runtime is not None:
+                runtime.close()
+        finally:
+            if extensions is not None:
+                await extensions.aclose()
 
     async def _finish_termination(self):
+        deadline = time.monotonic() + self.TERMINATION_DRAIN_TIMEOUT_SECONDS
         try:
-            while True:
+            while self.session is not None:
                 report = await self.session.close(grace_seconds=0)
                 if report.state == "stopped":
                     self.last_session, self.session = self.session, None
-                    await self._release_runtime()
                     logger.info("[CompanionV2] 延迟停机完成，工作任务停止证明已保存")
-                    return
+                    break
+                if time.monotonic() >= deadline:
+                    logger.warning("[CompanionV2] 延迟停机排空超时（%.1fs），强制释放存储与扩展资源",
+                                   self.TERMINATION_DRAIN_TIMEOUT_SECONDS)
+                    self.last_session, self.session = self.session, None
+                    break
                 await asyncio.sleep(0.25)
         except Exception as error:
             self._failure(error, operation="terminate_drain")
+        finally:
+            try:
+                await self._release_runtime()
+            except Exception as error:
+                self._failure(error, operation="terminate_release")
             self._termination_task = None

@@ -182,10 +182,15 @@ def build_wire(envelope, *, model_name=""):
             "statement 必须是 text 的逐字连续原文，observed 使用提供的 evidence 句柄，"
             "subjective/question 的 evidence 为 null。" + stream_contract
             if request.output_format == "conversation" else BACKGROUND_OUTPUT_NOTES.get(request.output_format, "")))
+    user_document = {
+        "materials": materials,
+        "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
+        "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
+    }
+    if request.user_instruction:
+        user_document["round_guidance"] = request.user_instruction
     messages = [*composition.system_messages,
-                {"role": "user", "content": encode_prompt({"materials": materials,
-                    "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
-                    "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable]})}]
+                {"role": "user", "content": encode_prompt(user_document)}]
     if request.images:
         content = [{"type": "text", "text": messages[-1]["content"]}]
         for original in request.images:
@@ -386,12 +391,13 @@ def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
-    value = strict_json(unwrap_code_fence(raw_text))
+    json_text = unwrap_code_fence(raw_text)
+    value = strict_json(json_text)
     if wire.output_format != "conversation":
         if not isinstance(value, dict) or len(raw_text) > 65536:
             raise ValueError("private writing requires a bounded structured result")
         # The journal owner validates fields and provenance before saving anything.
-        return ModelDraft(raw_text, ()), ()
+        return ModelDraft(json_text if wire.output_format == "content_authoring" else raw_text, ()), ()
     if not isinstance(value, dict) or set(value) not in (
             {"text", "claims"}, {"text", "claims", "images"},
             {"action", "text", "claims"}, {"action", "text", "claims", "images"}):

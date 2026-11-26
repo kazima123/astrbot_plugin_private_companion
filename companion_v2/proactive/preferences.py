@@ -28,6 +28,7 @@ DEDUP_EVENT_POLICY = (
     ("activity_event", "life_event"), ("journal_event", "life_event"),
     ("date_event", "daily_slot"), ("meal_event", "daily_slot"),
     ("news_event", "content_fingerprint"), ("balance_event", "event_anchor"),
+    ("reality_location_event", "event_revision"),
 )
 
 
@@ -40,6 +41,16 @@ class ContactPreferences:
 
     def __post_init__(self):
         object.__setattr__(self, "values", MappingProxyType(dict(self.values)))
+
+    def automatic_reason(self):
+        for values in (self.values, self.local_values):
+            if values is None:
+                continue
+            if values.get("proactive_intensity_preset") == "off":
+                return "contact_intensity_off"
+            if values.get("automatic_enabled") is False:
+                return "contact_automatic_disabled"
+        return None
 
     def reason(self, purpose, *, ignore_time_restrictions=False, ignore_master_switch=False):
         if purpose not in PURPOSES:

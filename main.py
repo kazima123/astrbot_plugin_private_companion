@@ -42,14 +42,21 @@ from .astrbot_host.core_reply import (
     SILENT_SEND_DENIAL_CODES,
     activate_core_reply_delivery_guard,
     adopt_core_reply_event,
+    finish_core_reply_presence,
     inject_core_reply_prompt,
+    is_core_sendable_message,
     prepare_core_reply_event,
     repair_tool_call_history,
     restore_core_reply_event,
     restore_core_reply_prepared,
 )
-from .astrbot_host.core_reply_tools import inject_core_reply_tools, inject_core_turn_notes
+from .astrbot_host.core_reply_tools import (
+    inject_core_reply_tools,
+    inject_core_reply_tools_async,
+    inject_core_turn_notes,
+)
 from .astrbot_host.core_reply_preparation import measure_core_preparation
+from .astrbot_host.core_reply_presence import agent_presence_begin, agent_presence_done, observe_native_reply_presence
 from .astrbot_host.core_reply_decision import prepare_core_reply_decision
 from .astrbot_host.core_reply_closing import prepare_private_closing_decision
 from .astrbot_host.native import warm_session_settings
@@ -57,6 +64,27 @@ from .astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_be
 from .astrbot_host.core_reply_turn_gate import close_core_reply_turn, install_core_reply_turn
 from .astrbot_host.core_reply_tool_guard import (
     close_core_reply_tool_guard, install_core_reply_tool_guard, mark_managed_turn,
+)
+from .astrbot_host.core_reply_mentions import prepare_bare_mention_request
+from .astrbot_host.core_reply_forwards import (
+    apply_debounced_private_merge,
+    await_event_forwards_parsed,
+    claim_core_reply_forward_injection,
+    coalesce_debounced_forwards,
+    combine_text_and_forward_summary,
+    ensure_event_forwards_parsed,
+    event_has_media_or_reply,
+    event_has_top_level_forwards,
+    event_will_enter_astrbot_llm,
+    format_forwards_for_observation,
+    forward_burst_debounce_policy,
+    get_parsed_forwards,
+    inject_core_reply_forwards,
+    merge_followup_forwards,
+    parse_event_forwards,
+    prepare_forward_only_request,
+    private_debounce_input,
+    resolve_forward_intake_policy,
 )
 from .astrbot_host.core_reply_native_send import inject_core_reply_send_tool
 from .astrbot_host.core_reply_perception import (
@@ -83,7 +111,7 @@ from .astrbot_host.calendar_command import parse_calendar_command
 from .astrbot_host.functional_commands import classify_functional_command, inject_functional_command_instruction
 from .astrbot_host.group_command import receive_group_llm_command
 from .astrbot_host.reset_command import receive_reset_command
-from .astrbot_host.phone_command import receive_phone_confirmation
+from .astrbot_host.phone_command import receive_phone_command
 from companion_v2.conversation.group_llm_block import GroupLLMBlock
 from companion_v2.conversation.group_timing import SELF_MENTION
 from companion_v2.conversation import debounce_log
@@ -92,6 +120,7 @@ from .astrbot_host.group_debounce import GroupDebounce, group_plain_text, replac
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.voice_stt import has_external_stt_extra, read_stt_extra
 from .astrbot_host.private_reply_followup import PrivateReplyFollowUps
+from .astrbot_host.core_reply_followup_guard import CoreReplyFollowUpGuard
 from .astrbot_host.event_routing import (
     COMPANION_INTAKE_PRIORITY, competing_command_handler, suppress_default_reply,
 )
@@ -103,6 +132,7 @@ from companion_v2.conversation.private_reply_context import merged_input_sequenc
 from .astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
 from .astrbot_host.recalls import is_notice_event
 from .astrbot_host.stranger_notice import refuse_stranger
+from .astrbot_host.telegram_forward import label_telegram_forward
 
 
 PLUGIN_NAME = "astrbot_plugin_private_companion"
@@ -138,7 +168,7 @@ RETRYABLE_HOST_STARTUP_CODES = frozenset({
     "host_platform_unavailable", "host_platform_changed", "host_account_unavailable",
     "host_account_changed", "host_persona_unavailable",
     "host_persona_window_unbound", "host_conversation_changed", "host_startup_failed",
-    "host_provider_unavailable",
+    "host_provider_required", "host_provider_unavailable",
     "staging_preflight_failed",
 })
 # A denied final send is the one refusal the user feels as silence, and it is
@@ -269,6 +299,9 @@ def _should_skip_hijacked_external_stt(event: Any) -> bool:
     PLUGIN_VERSION,
 )
 class PrivateCompanionV2StagingPlugin(Star):
+    PLATFORM_STARTUP_COALESCE_SECONDS = 1.5
+    PLATFORM_BATCH_COALESCE_SECONDS = 0.05
+
     def __init__(self, context: Context, config: dict[str, Any] | None = None):
         self._imports_retired = False
         try:
@@ -421,7 +454,8 @@ class PrivateCompanionV2StagingPlugin(Star):
     def _private_debounce_manager(self):
         manager = getattr(self, "_private_debounce", None)
         if manager is None:
-            manager = PrivateDebounce()
+            from .astrbot_host.private_semantic_debounce import classifier_from_config
+            manager = PrivateDebounce(semantic=classifier_from_config(getattr(self, "config", None) or {}))
             self._private_debounce = manager
         return manager
 
@@ -454,12 +488,90 @@ class PrivateCompanionV2StagingPlugin(Star):
             self._private_followup = manager
         return manager
 
-    def _fold_private_follow_up(self, event, target, event_ref, text):
+    def _core_reply_followup_guard(self):
+        guard = getattr(self, "_core_followup_guard", None)
+        if guard is None:
+            guard = CoreReplyFollowUpGuard()
+            self._core_followup_guard = guard
+        return guard
+
+    def _cleanup_captured_core_followup(self, event, prepared, *, event_ref="", channel="",
+                                        reason="follow_up_captured"):
+        """Release plugin turn state when an admitted event never runs its own core turn."""
+        followups = getattr(self, "_private_followup", None)
+        if followups is not None:
+            followups.finish_event(event)
+        finish_core_reply_tracking(event, log_completion=False)
+        if isinstance(prepared, dict):
+            phase = "absorbed" if reason == "follow_up_captured" else "failed"
+            self._observe_core_phase(prepared, phase)
+        restore_core_reply_event(event)
+        finish_core_reply_presence(event, force=True)
+        if reason == "follow_up_captured":
+            getter = getattr(event, "get_extra", None)
+            captured = getter("_follow_up_captured") if callable(getter) else None
+            target_run_id = captured.get("target_run_id") if isinstance(captured, Mapping) else None
+            logger.info(
+                "[CompanionV2] 核心追发消息已并入在途轮次，清理本条跟踪状态 "
+                "event_ref=%s channel=%s target_run_id=%s",
+                event_ref or "unknown", channel or "unknown", target_run_id or "-")
+
+    async def _enter_core_reply_followup_guard(self, event, *, event_ref="", channel="", prepared=None):
+        """Serialize media follow-ups and attach cleanup for host follow-up absorption."""
+        def on_turn_done(done_event, done_task):
+            getter = getattr(done_event, "get_extra", None)
+            captured = getter("_follow_up_captured") if callable(getter) else None
+            if captured:
+                self._cleanup_captured_core_followup(
+                    done_event, prepared, event_ref=event_ref, channel=channel,
+                    reason="follow_up_captured")
+                return
+            if done_task.cancelled():
+                self._cleanup_captured_core_followup(
+                    done_event, prepared, event_ref=event_ref, channel=channel,
+                    reason="task_cancelled")
+                return
+            try:
+                failed = done_task.exception() is not None
+            except Exception:
+                failed = False
+            if failed:
+                self._cleanup_captured_core_followup(
+                    done_event, prepared, event_ref=event_ref, channel=channel,
+                    reason="task_failed")
+
+        try:
+            return await self._core_reply_followup_guard().enter(
+                event, event_ref=event_ref, channel=channel, on_turn_done=on_turn_done)
+        except asyncio.CancelledError:
+            self._cleanup_captured_core_followup(
+                event, prepared, event_ref=event_ref, channel=channel, reason="wait_cancelled")
+            raise
+
+    async def _guard_passthrough_core_reply(self, event, *, event_ref="", channel=""):
+        """Protect degraded AstrBot passthrough turns when they will enter core LLM."""
+        if (not getattr(event, "is_at_or_wake_command", False)
+                or getattr(event, "call_llm", False)
+                or getattr(event, "_has_send_oper", False)):
+            return
+        outcome = await self._enter_core_reply_followup_guard(event, event_ref=event_ref, channel=channel)
+        if outcome.get("reason") == "closed":
+            suppress_default_reply(event)
+
+    def _fold_private_follow_up(self, event, target, event_ref, text, *, allow_empty=False):
         """Join a post-debounce message to the first model request when possible."""
         target_key = getattr(target, "target_id", None)
         if not isinstance(target_key, str) or not target_key:
             return False
-        active = self._private_reply_followups().fold(target_key, event, text)
+        active_window = self._private_reply_followups().active_for(target_key)
+        if active_window is None:
+            return False
+        guard = getattr(self, "_core_followup_guard", None)
+        if guard is not None and guard.has_pending_media_barrier(
+                event, owner_event=active_window.event):
+            return False
+        active = self._private_reply_followups().fold(
+            target_key, event, text, allow_empty=allow_empty)
         if active is None:
             return False
         self._suppress_merged_private_event(
@@ -478,24 +590,47 @@ class PrivateCompanionV2StagingPlugin(Star):
         pending, entries = resolved
         if not pending:
             return
+        existing_forwards = get_parsed_forwards(event)
+        merged_forwards = merge_followup_forwards(
+            event, pending, policy=resolve_forward_intake_policy(self.staging))
+        forwards_updated = (merged_forwards is not None and merged_forwards is not existing_forwards)
         extra_text = "\n".join(str(item[1]).strip() for item in pending if str(item[1]).strip())
-        if not extra_text:
+        if not extra_text and not forwards_updated:
             return
-        prompt = getattr(request, "prompt", None)
-        if isinstance(prompt, str) and prompt.strip():
-            request.prompt = prompt.rstrip() + "\n" + extra_text
-        else:
-            request.prompt = extra_text
+        if extra_text:
+            prompt = getattr(request, "prompt", None)
+            if isinstance(prompt, str) and prompt.strip():
+                request.prompt = prompt.rstrip() + "\n" + extra_text
+            else:
+                request.prompt = extra_text
+            if hasattr(request, "retrieval_query"):
+                current_query = getattr(request, "retrieval_query", None)
+                if isinstance(current_query, str) and current_query.strip():
+                    request.retrieval_query = current_query.rstrip() + "\n" + extra_text
+                else:
+                    request.retrieval_query = request.prompt
         prepared = prepared_state.get("prepared") if isinstance(prepared_state, dict) else None
         if isinstance(prepared, dict):
             base = str(prepared.get("text") or "").rstrip()
-            prepared["text"] = (base + "\n" + extra_text).strip() if base else extra_text
+            if forwards_updated:
+                old_summary = format_forwards_for_observation(existing_forwards)
+                if old_summary and base.endswith(old_summary):
+                    base = base[: -len(old_summary)].rstrip()
+                elif old_summary and base == old_summary:
+                    base = ""
+                if extra_text:
+                    base = (base + "\n" + extra_text).strip() if base else extra_text
+                adaptation_enabled = prepared.get("forward_adaptation_enabled", True) is not False
+                prepared["text"] = combine_text_and_forward_summary(
+                    base, merged_forwards, adaptation_enabled=adaptation_enabled)
+            elif extra_text:
+                prepared["text"] = (base + "\n" + extra_text).strip() if base else extra_text
             prepared["debounced_inputs"] = merged_input_sequence(entries)
             prepared["debounced_message_count"] = len(entries)
         logger.info(
             "[CompanionV2] 首轮模型请求前合并私聊后续消息 event_ref=%s count=%d message=%s",
             (prepared or {}).get("event_ref") if isinstance(prepared, dict) else None,
-            len(pending), extra_text[:120])
+            len(pending), (extra_text or "[合并转发聊天记录]")[:120])
 
     def _suppress_merged_private_event(self, event, target, event_ref, *, reason="private_debounce_merged"):
         suppress_default_reply(event)
@@ -573,7 +708,22 @@ class PrivateCompanionV2StagingPlugin(Star):
                 "staging_application_not_running" if app_state != "running" else
                 "staging_target_not_claimed")
 
+    def _platform_loaded_signal(self) -> asyncio.Event:
+        signal = getattr(self, "_platform_loaded_event", None)
+        if signal is None:
+            signal = asyncio.Event()
+            self._platform_loaded_event = signal
+        return signal
+
+    def _platform_loaded_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_platform_loaded_hook_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._platform_loaded_hook_lock = lock
+        return lock
+
     async def initialize(self) -> None:
+        self._private_debounce_manager()
         if self._session_settings_warm_task is None or self._session_settings_warm_task.done():
             self._session_settings_warm_task = asyncio.create_task(
                 warm_session_settings(), name="companion-v2-session-settings-warmup")
@@ -587,6 +737,11 @@ class PrivateCompanionV2StagingPlugin(Star):
         if self.staging.settings is None or not self.staging.settings.enabled:
             logger.info("[CompanionV2] 共享宿主已加载，等待账号与人格配置")
             return
+        should_wait = getattr(self.staging, "should_wait_for_initial_platform", None)
+        if callable(should_wait) and should_wait():
+            logger.info("[CompanionV2] 等待平台适配器加载完成后再装配共享宿主")
+            self._schedule_host_start(wait_for_platform_seconds=self.PLATFORM_STARTUP_COALESCE_SECONDS)
+            return
         if not await self._try_start_host():
             self._schedule_host_start()
 
@@ -596,14 +751,18 @@ class PrivateCompanionV2StagingPlugin(Star):
         try:
             readiness = self.staging.startup_readiness()
         except Exception as error:
-            self._note_startup_failure("readiness", getattr(error, "code", "startup_readiness_failed"),
-                                       type(error).__name__, str(error))
-            return True
+            code = getattr(error, "code", None) or "startup_readiness_failed"
+            if code == "host_terminated":
+                return True
+            retry = self._retry_startup_failure(code)
+            self._note_startup_failure("readiness", code, type(error).__name__, str(error), retrying=retry)
+            return not retry
         if readiness in ("host_platform_unavailable", "host_account_unavailable"):
             return False
         if readiness is not None:
-            self._note_startup_failure("readiness", readiness)
-            return True
+            retry = self._retry_startup_failure(readiness)
+            self._note_startup_failure("readiness", readiness, retrying=retry)
+            return not retry
 
         initialized_profile = False
         if self.staging.session is None:
@@ -645,7 +804,9 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @staticmethod
     def _retry_startup_failure(code: str) -> bool:
-        return code in RETRYABLE_HOST_STARTUP_CODES or code.startswith("host_native_lookup_timeout")
+        return (isinstance(code, str)
+                and (code in RETRYABLE_HOST_STARTUP_CODES
+                     or code.startswith("host_native_lookup_timeout")))
 
     def _note_startup_failure(self, stage: str, code: str, error_type: str | None = None,
                               detail: str | None = None, *, retrying: bool = False) -> None:
@@ -658,7 +819,12 @@ class PrivateCompanionV2StagingPlugin(Star):
         self._startup_failure_key = key
         self._startup_failure_at = now
         suffix = "，将自动重试" if retrying else "，请修正配置或重新加载插件"
-        if stage == "load_existing":
+        if code == "host_provider_required":
+            logger.warning(
+                "[CompanionV2] 共享启动模型（model.provider_id）留空且 AstrBot 当前暂无可用的文本 Provider%s "
+                "stage=%s code=%s detail=%s（请确认 AstrBot 已启用文本模型，或在插件配置中指定共享启动模型）",
+                suffix, stage, code, detail or "unavailable")
+        elif stage == "load_existing":
             logger.warning("[CompanionV2] 已固定 profile 加载失败%s code=%s detail=%s",
                            suffix, code, detail or "unavailable")
         elif stage == "initialize":
@@ -668,10 +834,10 @@ class PrivateCompanionV2StagingPlugin(Star):
             logger.warning("[CompanionV2] staging profile 自动启动失败%s code=%s detail=%s",
                            suffix, code, detail or "unavailable")
         else:
-            logger.warning("[CompanionV2] 保存的运行档暂不能启动 code=%s error_type=%s detail=%s",
-                           code, error_type or "unknown", detail or "unavailable")
+            logger.warning("[CompanionV2] 保存的运行档暂不能启动%s code=%s error_type=%s detail=%s",
+                           suffix, code, error_type or "unknown", detail or "unavailable")
 
-    def _schedule_host_start(self) -> None:
+    def _schedule_host_start(self, *, wait_for_platform_seconds: float = 0.0) -> None:
         if self.staging._terminated or getattr(self.staging, "_stopped_by_user", False):
             return
         session = self.staging.session
@@ -685,17 +851,47 @@ class PrivateCompanionV2StagingPlugin(Star):
             if bridges_current:
                 return
             self.staging._accepting = False
-        task = self._host_start_task
+        task = getattr(self, "_host_start_task", None)
         if task is None or task.done():
             self._host_start_task = asyncio.create_task(
-                self._wait_for_host_start(), name="companion:host-startup")
+                self._wait_for_host_start(wait_for_platform_seconds=wait_for_platform_seconds),
+                name="companion:host-startup")
 
-    async def _wait_for_host_start(self) -> None:
+    async def _wait_for_host_start(self, *, wait_for_platform_seconds: float = 0.0) -> None:
         loop = asyncio.get_running_loop()
+        if (wait_for_platform_seconds > 0
+                and not self.staging._terminated
+                and not getattr(self.staging, "_stopped_by_user", False)):
+            should_wait = getattr(self.staging, "should_wait_for_initial_platform", None)
+            all_loaded = getattr(self.staging, "all_configured_platforms_loaded", None)
+            if callable(should_wait) and should_wait():
+                signal = self._platform_loaded_signal()
+                signal.clear()
+                try:
+                    await asyncio.wait_for(signal.wait(), timeout=wait_for_platform_seconds)
+                except asyncio.TimeoutError:
+                    pass
+                batch_window = getattr(self, "PLATFORM_BATCH_COALESCE_SECONDS", 0.05)
+                if (not self.staging._terminated
+                        and not getattr(self.staging, "_stopped_by_user", False)
+                        and batch_window > 0
+                        and callable(all_loaded)
+                        and not all_loaded()):
+                    deadline = loop.time() + batch_window
+                    while loop.time() < deadline and not all_loaded():
+                        signal.clear()
+                        remaining = deadline - loop.time()
+                        if remaining <= 0:
+                            break
+                        try:
+                            await asyncio.wait_for(signal.wait(), timeout=remaining)
+                        except asyncio.TimeoutError:
+                            break
         started_at = loop.time()
         delay = 0.5
         warned = False
         while not self.staging._terminated:
+            generation_before = getattr(self, "_platform_loaded_generation", 0)
             try:
                 finished = await self._try_start_host()
             except asyncio.CancelledError:
@@ -705,6 +901,17 @@ class PrivateCompanionV2StagingPlugin(Star):
                                getattr(error, "code", "startup_failed"), type(error).__name__)
                 return
             if finished:
+                if (getattr(self, "_platform_loaded_generation", 0) != generation_before
+                        and not self.staging._terminated
+                        and not getattr(self.staging, "_stopped_by_user", False)
+                        and self.staging.session is not None):
+                    recover = getattr(self.staging, "recover_accounts", None)
+                    if callable(recover):
+                        await recover()
+                    checker = getattr(self.staging, "native_bridges_current", None)
+                    if callable(checker) and not checker():
+                        self.staging._accepting = False
+                        continue
                 return
             if not warned and loop.time() - started_at >= 30:
                 logger.warning("[CompanionV2] 运行档尚未进入接收状态，恢复任务仍在运行并会自动重试")
@@ -714,7 +921,21 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_platform_loaded()
     async def on_companion_platform_loaded(self) -> None:
-        if self.staging.settings is not None and self.staging.settings.enabled:
+        self._platform_loaded_generation = getattr(self, "_platform_loaded_generation", 0) + 1
+        signal = getattr(self, "_platform_loaded_event", None)
+        if signal is not None:
+            signal.set()
+        if self.staging.settings is None or not self.staging.settings.enabled:
+            return
+        if self.staging._terminated or getattr(self.staging, "_stopped_by_user", False):
+            return
+        task = getattr(self, "_host_start_task", None)
+        if task is not None and not task.done():
+            return
+        async with self._platform_loaded_lock():
+            task = getattr(self, "_host_start_task", None)
+            if task is not None and not task.done():
+                return
             await self.staging.recover_accounts()
             self._schedule_host_start()
 
@@ -837,9 +1058,11 @@ class PrivateCompanionV2StagingPlugin(Star):
                 finish_core_reply_telemetry(event)
             else:
                 observe_core_reply_delivery(event, stage)
+                if stage in {"started", "stream_started", "returned"}:
+                    presence_stage = "returned" if stage == "returned" else "delivering"
+                    observe_native_reply_presence(getattr(session, "application", None), prepared, presence_stage)
 
         def finish_core_reply_end():
-            from .astrbot_host.core_reply_presence import observe_native_reply_presence
             application = getattr(getattr(self.staging, "session", None), "application", None)
             observe_native_reply_presence(application, prepared, "finished")
 
@@ -1009,6 +1232,8 @@ class PrivateCompanionV2StagingPlugin(Star):
                 # 名单在决策页管理；命中后本条不再进入模型或记忆。
                 suppress_default_reply(event)
                 return
+        if channel == "private":
+            label_telegram_forward(event)
         if channel == "private" and getattr(target, "participant_id", None):
             processor = getattr(self.staging, "process_private_relay_receipts", None)
             if callable(processor):
@@ -1044,7 +1269,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                                       channel=channel, event_ref=event_ref, stage="admission")
                 return
         if channel == "private":
-            phone_command = await receive_phone_confirmation(self.staging, event, target=target)
+            phone_command = await receive_phone_command(self.staging, event, target=target)
             if phone_command is not None:
                 suppress_default_reply(event)
                 if phone_command.failure is not None:
@@ -1068,17 +1293,53 @@ class PrivateCompanionV2StagingPlugin(Star):
                 return
         is_calendar_command = (channel == "private"
                                and parse_calendar_command(str(getattr(event, "message_str", "") or "")))
-        plain_text = (PrivateDebounce.private_plain_text(event)
-                      if channel == "private" and not is_calendar_command else None)
+        debounce_input = (private_debounce_input(event)
+                          if channel == "private" and not is_calendar_command else None)
+        plain_text = debounce_input[0] if debounce_input is not None else None
+        event_has_forward = (debounce_input[1] if debounce_input is not None
+                             else event_has_top_level_forwards(event))
+        forward_policy = (resolve_forward_intake_policy(self.staging)
+                          if event_has_forward else None)
         target_key = getattr(target, "target_id", None) if channel == "private" else None
         if (plain_text is not None and isinstance(target_key, str) and target_key
-                and self._fold_private_follow_up(event, target, event_ref, plain_text)):
-            return
+                and self._private_reply_followups().active_for(target_key) is not None):
+            if event_has_forward:
+                await parse_event_forwards(
+                    event, policy=forward_policy,
+                    native_context=getattr(self.staging, "context", None),
+                )
+            if self._fold_private_follow_up(
+                    event, target, event_ref, plain_text, allow_empty=event_has_forward):
+                return
         debounce_manager = None
         debounce_pending = None
+        trailing_image_coalesced = False
         if plain_text is not None and isinstance(target_key, str) and target_key:
             debounce_manager = self._private_debounce_manager()
             debounce_pending = debounce_manager.reserve(target_key, event, plain_text)
+        elif (channel == "private" and not is_calendar_command
+              and isinstance(target_key, str) and target_key):
+            candidate_manager = self._private_debounce_manager()
+            if candidate_manager.has_pending_text(target_key):
+                trailing_text = PrivateDebounce.private_trailing_image_text(event)
+                if trailing_text is not None:
+                    debounce_pending = candidate_manager.reserve(
+                        target_key, event, trailing_text, seal_media=True)
+                    if debounce_pending is not None:
+                        debounce_manager = candidate_manager
+                        trailing_image_coalesced = True
+        forward_parse_task = None
+        if event_has_forward:
+            if debounce_pending is not None:
+                forward_parse_task = ensure_event_forwards_parsed(
+                    event, policy=forward_policy,
+                    native_context=getattr(self.staging, "context", None),
+                )
+            else:
+                await parse_event_forwards(
+                    event, policy=forward_policy,
+                    native_context=getattr(self.staging, "context", None),
+                )
         group_debounce_manager = None
         group_pending = None
         group_debounced_entries = None
@@ -1138,6 +1399,7 @@ class PrivateCompanionV2StagingPlugin(Star):
                             or candidate.failure.code == "host_group_preflight_failed"):
                         logger.info("[CompanionV2] V2 群回复材料暂不可用，继续 AstrBot 核心处理 event_ref=%s code=%s",
                                     event_ref, candidate.failure.code)
+                        await self._guard_passthrough_core_reply(event, event_ref=event_ref, channel=channel)
                         return
                     suppress_default_reply(event)
                     if candidate.failure.code == "host_text_invalid":
@@ -1151,6 +1413,7 @@ class PrivateCompanionV2StagingPlugin(Star):
             except Exception as error:
                 logger.warning("[CompanionV2] 群回复候选检查异常，继续 AstrBot 核心处理 event_ref=%s error_type=%s",
                                event_ref, type(error).__name__)
+                await self._guard_passthrough_core_reply(event, event_ref=event_ref, channel=channel)
                 return
             if not group_admission["admitted"]:
                 suppress_default_reply(event)
@@ -1171,11 +1434,18 @@ class PrivateCompanionV2StagingPlugin(Star):
             reply_enabled = True
             logger.warning("[CompanionV2] 会话回复开关暂不可读，继续核心授权检查 event_ref=%s error_type=%s",
                            event_ref, type(error).__name__)
-        if not reply_enabled:
+        except BaseException:
             if debounce_pending is not None:
                 await debounce_manager.abort(debounce_pending, event=event)
+            raise
+        if not reply_enabled:
+            aborted = True
+            if debounce_pending is not None:
+                aborted = await debounce_manager.abort(debounce_pending, event=event)
                 if debounce_manager.superseded_by_same_event(debounce_pending, event):
                     return
+            if aborted and forward_parse_task is not None and not forward_parse_task.done():
+                forward_parse_task.cancel()
             suppress_default_reply(event)
             self._record_no_reply(event, "session_reply_disabled", origin_key=origin_key,
                                   channel=channel, event_ref=event_ref, turn=event_ref)
@@ -1213,48 +1483,96 @@ class PrivateCompanionV2StagingPlugin(Star):
         core_reply_plan = None
         debounced_entries = None
         if debounce_pending is not None:
-            prepare_context = getattr(self.staging, "prepare_core_reply_context", None)
-            context_result = None
-            if callable(prepare_context):
-                try:
-                    context_result = await prepare_context(event, target, group_admission=None)
-                except Exception as error:
-                    logger.warning("[CompanionV2] 私聊防抖上下文读取失败，保留原核心回复 event_ref=%s error_type=%s",
-                                   event_ref, type(error).__name__)
-            if context_result is not None and context_result.failure is None:
-                core_reply_plan = context_result.unwrap()
-                policy = getattr(core_reply_plan, "debounce", None)
-            else:
-                policy = None
-            status = await debounce_manager.configure(debounce_pending, event, policy)
-            if status == "configuring":
-                status = await debounce_manager.wait_for_resolution(debounce_pending, event)
-            if status == "active":
-                status = await debounce_manager.wait_for_quiet(debounce_pending, event)
-                if status == "ready":
-                    debounced_entries = await debounce_manager.finish(debounce_pending, event)
-                    if debounced_entries is None:
-                        status = "superseded"
-                if status == "ready" and debounced_entries:
-                    merged_text = debounce_manager.combined(debounce_pending, debounced_entries)
-                    if not PrivateDebounce.replace_private_plain_text(event, merged_text):
-                        suppress_default_reply(event)
-                        self._record_no_reply(event, "private_debounce_merge_failed", origin_key=origin_key,
-                                              channel="private", event_ref=event_ref, stage="intake",
-                                              turn=event_ref)
-                        logger.warning("[CompanionV2] 私聊防抖合并失败 event_ref=%s", event_ref)
-                        return
-                    if core_reply_plan is not None:
-                        core_reply_plan = self._core_reply_plan_with_text(core_reply_plan, merged_text)
-            if status == "superseded":
-                self._suppress_debounced_private_event(
-                    event, target, event_ref, debounce_manager, debounce_pending)
-                return
-            if status in {"closed", "aborted", "finished"}:
-                self._suppress_debounced_private_event(
-                    event, target, event_ref, debounce_manager, debounce_pending,
-                    reason="private_debounce_cancelled")
-                return
+            try:
+                prepare_context = getattr(self.staging, "prepare_core_reply_context", None)
+                context_result = None
+                if callable(prepare_context):
+                    try:
+                        context_result = await prepare_context(event, target, group_admission=None)
+                    except Exception as error:
+                        logger.warning("[CompanionV2] 私聊防抖上下文读取失败，保留原核心回复 event_ref=%s error_type=%s",
+                                       event_ref, type(error).__name__)
+                if context_result is not None and context_result.failure is None:
+                    core_reply_plan = context_result.unwrap()
+                    policy = getattr(core_reply_plan, "debounce", None)
+                else:
+                    policy = None
+                burst_has_forwards = event_has_forward or any(
+                    event_has_top_level_forwards(item[0])
+                    for item in debounce_pending.pending.entries
+                )
+                effective_policy = forward_burst_debounce_policy(
+                    policy, has_forwards=burst_has_forwards)
+                status = await debounce_manager.configure(debounce_pending, event, effective_policy)
+                if status == "configuring":
+                    status = await debounce_manager.wait_for_resolution(debounce_pending, event)
+                if status == "active":
+                    status = await debounce_manager.wait_for_quiet(debounce_pending, event)
+                    if status == "ready":
+                        debounced_entries = await debounce_manager.finish(debounce_pending, event)
+                        if debounced_entries is None:
+                            status = "superseded"
+                    if status == "ready" and debounced_entries:
+                        merged_text = debounce_manager.combined(debounce_pending, debounced_entries)
+                        aggregated_forwards = await coalesce_debounced_forwards(
+                            event, debounced_entries,
+                            policy=forward_policy or resolve_forward_intake_policy(self.staging),
+                            native_context=getattr(self.staging, "context", None),
+                        )
+                        if not apply_debounced_private_merge(
+                                event,
+                                merged_text,
+                                has_forwards=aggregated_forwards is not None,
+                                preserve_components=trailing_image_coalesced,
+                        ):
+                            suppress_default_reply(event)
+                            self._record_no_reply(event, "private_debounce_merge_failed", origin_key=origin_key,
+                                                  channel="private", event_ref=event_ref, stage="intake",
+                                                  turn=event_ref)
+                            logger.warning("[CompanionV2] 私聊防抖合并失败 event_ref=%s", event_ref)
+                            return
+                        if core_reply_plan is not None:
+                            plan_text = combine_text_and_forward_summary(merged_text, aggregated_forwards)
+                            core_reply_plan = self._core_reply_plan_with_text(core_reply_plan, plan_text)
+                if status == "bypass" and forward_parse_task is not None:
+                    parsed = await await_event_forwards_parsed(
+                        event, policy=forward_policy,
+                        native_context=getattr(self.staging, "context", None),
+                    )
+                    if core_reply_plan is not None and parsed is not None:
+                        plan_text = combine_text_and_forward_summary(plain_text or "", parsed)
+                        core_reply_plan = self._core_reply_plan_with_text(core_reply_plan, plan_text)
+                if status == "superseded":
+                    if forward_parse_task is not None:
+                        await await_event_forwards_parsed(
+                            event, policy=forward_policy,
+                            native_context=getattr(self.staging, "context", None),
+                        )
+                    self._suppress_debounced_private_event(
+                        event, target, event_ref, debounce_manager, debounce_pending)
+                    return
+                if status == "finished":
+                    if forward_parse_task is not None:
+                        await await_event_forwards_parsed(
+                            event, policy=forward_policy,
+                            native_context=getattr(self.staging, "context", None),
+                        )
+                    self._suppress_debounced_private_event(
+                        event, target, event_ref, debounce_manager, debounce_pending,
+                        reason="private_debounce_cancelled")
+                    return
+                if status in {"closed", "aborted"}:
+                    if forward_parse_task is not None and not forward_parse_task.done():
+                        forward_parse_task.cancel()
+                    self._suppress_debounced_private_event(
+                        event, target, event_ref, debounce_manager, debounce_pending,
+                        reason="private_debounce_cancelled")
+                    return
+            except BaseException:
+                aborted = await debounce_manager.abort(debounce_pending, event=event)
+                if aborted and forward_parse_task is not None and not forward_parse_task.done():
+                    forward_parse_task.cancel()
+                raise
         if (channel == "group" and group_admission is not None
                 and group_admission.get("reason") != "repeat"):
             debounce_log.wake(
@@ -1270,12 +1588,14 @@ class PrivateCompanionV2StagingPlugin(Star):
         except Exception as error:
             logger.warning("[CompanionV2] V2 回复材料准备失败，继续 AstrBot 核心回复 event_ref=%s error_type=%s",
                          event_ref, type(error).__name__)
+            await self._guard_passthrough_core_reply(event, event_ref=event_ref, channel=channel)
             return
         if admission.failure is not None:
             failure = admission.failure
             if _can_continue_astrbot_core_reply(failure.code):
                 logger.warning("[CompanionV2] V2 回复材料暂不可用，继续 AstrBot 核心回复 event_ref=%s code=%s",
                                event_ref, failure.code)
+                await self._guard_passthrough_core_reply(event, event_ref=event_ref, channel=channel)
                 return
             suppress_default_reply(event)
             if failure.code == "private_access_dialogue_denied":
@@ -1342,7 +1662,12 @@ class PrivateCompanionV2StagingPlugin(Star):
         media = getattr(observer, "media", None)
         if callable(media):
             try:
-                media(event, prepared)
+                media(event, prepared, collection_only=True)
+            except TypeError:
+                try:
+                    media(event, prepared)
+                except Exception:
+                    pass
             except Exception:
                 pass
         if channel == "group" and group_admission is not None:
@@ -1387,20 +1712,45 @@ class PrivateCompanionV2StagingPlugin(Star):
                 and (prepared.get("group_trigger") or {}).get("bare_mention")
                 and not str(getattr(event, "message_str", "") or "").strip()):
             # AstrBot's aiocqhttp adapter strips the leading self-@ from
-            # message_str; give bare self-mentions the canonical SELF_MENTION
-            # placeholder and stay off streaming so V2 intake & decoration run.
-            event.message_str = SELF_MENTION
-            if getattr(event, "message_obj", None) is not None:
-                event.message_obj.message_str = SELF_MENTION
-            setter = getattr(event, "set_extra", None)
-            if callable(setter):
-                setter("enable_streaming", False)
+            # message_str; keep event.message_str clean via an explicit
+            # conversation-bound request so _apply_kb() never embeds
+            # "<提及自己>", falling back only if no session conversation can be bound.
+            if not await prepare_bare_mention_request(
+                    event, native_context=getattr(self.staging, "context", None)):
+                event.message_str = SELF_MENTION
+                if getattr(event, "message_obj", None) is not None:
+                    event.message_obj.message_str = SELF_MENTION
+        if get_parsed_forwards(event) is not None:
+            if (not str(getattr(event, "message_str", "") or "").strip()
+                    and not event_has_media_or_reply(event)):
+                if not await prepare_forward_only_request(
+                        event, native_context=getattr(self.staging, "context", None)):
+                    event.message_str = "[合并转发聊天记录]"
+                    if getattr(event, "message_obj", None) is not None:
+                        event.message_obj.message_str = "[合并转发聊天记录]"
+            claim_core_reply_forward_injection(event)
+        guard_outcome = await self._enter_core_reply_followup_guard(
+            event, event_ref=event_ref, channel=channel, prepared=prepared)
+        if guard_outcome.get("reason") in {"stopped", "closed"}:
+            if guard_outcome.get("reason") == "closed":
+                suppress_default_reply(event)
+            cleanup_reason = (
+                "wait_stopped" if guard_outcome.get("reason") == "stopped" else "wait_closed"
+            )
+            self._cleanup_captured_core_followup(
+                event, prepared, event_ref=event_ref, channel=channel, reason=cleanup_reason)
+            return
         event.is_wake = True
         event.is_at_or_wake_command = True
-        if channel == "private":
+        if (channel == "private" and not guard_outcome.get("had_active_turn")
+                and event_will_enter_astrbot_llm(event)
+                and (plain_text is not None or bool(str(prepared.get("text") or "").strip()))):
             entries = (debounced_entries if debounced_entries is not None else
                        ((event, str(prepared.get("text") or plain_text or ""),
                          getattr(event, "created_at", None)),))
+            if not any(len(entry) >= 2 and str(entry[1]).strip() for entry in entries):
+                entries = ((event, str(prepared.get("text") or event.message_str or "[合并转发聊天记录]"),
+                            getattr(event, "created_at", None)),)
             self._private_reply_followups().start(
                 target_key or getattr(target, "target_id", ""), event, event_ref, entries)
         logger.info("[CompanionV2] 交由 AstrBot 核心回复管线 event_ref=%s channel=%s",
@@ -1591,6 +1941,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         with measure_core_preparation(event, "prompt_injection", now=self.staging.now):
             inject_core_reply_perception_policy(event, req)
             inject_core_reply_prompt(event, req)
+            inject_core_reply_forwards(event, req, prepared=prepared)
         mark_core_reply_inflight(event)
         application = getattr(getattr(self.staging, "session", None), "application", None)
         observer = getattr(getattr(self.staging, "session", None), "core_reply_observations", None)
@@ -1599,7 +1950,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         if application is not None:
             try:
                 with measure_core_preparation(event, "tool_injection", now=self.staging.now):
-                    inject_core_reply_tools(event, req, application=application)
+                    await inject_core_reply_tools_async(event, req, application=application)
             except Exception as error:
                 logger.warning("[CompanionV2] V2 工具暂不可用，保留 AstrBot 核心工具 error_type=%s",
                                type(error).__name__)
@@ -1943,6 +2294,7 @@ class PrivateCompanionV2StagingPlugin(Star):
 
     @filter.on_agent_begin(priority=-1000000)
     async def observe_companion_core_agent_begin(self, event: AstrMessageEvent, run_context):
+        agent_presence_begin(event)
         from .astrbot_host.core_reply_media_prompt import finalize_core_reply_media_prompt
         finalize_core_reply_media_prompt(event, run_context)
         from .astrbot_host.core_reply_voice_authoring import prepare_core_voice_authoring
@@ -1959,6 +2311,9 @@ class PrivateCompanionV2StagingPlugin(Star):
         # declared. Installed last so it sees a round before the dispatch observer.
         install_core_reply_tool_guard(event, run_context)
         observe_core_agent_begin(event, run_context)
+        followup_guard = getattr(self, "_core_followup_guard", None)
+        if followup_guard is not None:
+            followup_guard.mark_agent_begin(event)
 
     @filter.on_agent_done()
     async def observe_companion_core_agent_done(self, event: AstrMessageEvent, run_context, response):
@@ -1969,12 +2324,47 @@ class PrivateCompanionV2StagingPlugin(Star):
         close_core_reply_tool_guard(event, run_context)
         restore_core_tool_dispatch(event, run_context)
         observe_core_agent_done(event, run_context, response)
+        agent_presence_done(event, response)
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
         prepared = state.get("prepared") if isinstance(state, dict) else None
         self._observe_core_phase(prepared, "completed" if getattr(response, "role", None) == "assistant" else "failed")
         # Empty/error results can end the runner without a final send hook.
         # A subsequent native delivery reopens the observation phase itself.
         finish_core_reply_tracking(event, log_completion=False)
+        followup_guard = getattr(self, "_core_followup_guard", None)
+        if followup_guard is not None:
+            followup_guard.finish_turn(event)
+        self._watch_empty_core_reply(event, state, prepared, response)
+
+    def _watch_empty_core_reply(self, event, state, prepared, response):
+        if (not isinstance(prepared, dict) or prepared.get("channel") != "private"
+                or not prepared.get("event_ref") or getattr(response, "role", None) != "assistant"
+                or getattr(response, "tools_call_name", None)
+                or is_core_sendable_message(getattr(response, "completion_text", ""))
+                or is_core_sendable_message(getattr(response, "result_chain", None))):
+            return
+
+        # An empty result can skip after_message_sent. Let the native message
+        # task finish first, so any remaining delivery can still be observed.
+        owner = state.get("_delivery_net_task")
+        if owner is None or owner.done():
+            return
+
+        def record_if_unsent(task):
+            if (task.cancelled() or event.is_stopped()
+                    or event.get_extra(CORE_REPLY_CONTEXT_EXTRA) is not state
+                    or state.get("prepared") is not prepared
+                    or state.get("silent_suppressed") or state.get("denial_notified")
+                    or state.get("_text_presentation_removed")
+                    or state.get("group_participation", {}).get("mode") == "skip"
+                    or state.get("send_attempts") or getattr(event, "_has_send_oper", False)):
+                return
+            event_ref = prepared["event_ref"]
+            self._record_no_reply(event, "core_reply_no_delivery", origin_key=prepared.get("origin_key"),
+                                  channel="private", event_ref=event_ref, stage="delivery",
+                                  turn=event_ref, code="empty_result")
+
+        owner.add_done_callback(record_if_unsent)
 
     @filter.on_using_llm_tool()
     async def observe_companion_core_tool_begin(self, event: AstrMessageEvent, tool, tool_args):
@@ -2026,6 +2416,9 @@ class PrivateCompanionV2StagingPlugin(Star):
     @filter.after_message_sent(priority=1000000)
     async def observe_companion_core_reply_sent(self, event: AstrMessageEvent):
         from .astrbot_host.core_reply_voice_authoring import restore_core_voice_authoring
+        followup_guard = getattr(self, "_core_followup_guard", None)
+        if followup_guard is not None:
+            followup_guard.finish_turn(event)
         self._private_reply_followups().finish(event)
         restore_core_voice_authoring(event)
         await close_core_reply_turn(event)
@@ -2115,7 +2508,7 @@ class PrivateCompanionV2StagingPlugin(Star):
         activate_core_reply_segmentation(event)
         prepare_core_result_decoration(event)
 
-    @filter.on_decorating_result(priority=999999)
+    @filter.on_decorating_result(priority=-1000001)
     async def suppress_companion_native_tool_repeat(self, event: AstrMessageEvent):
         """Check the complete final result before AstrBot splits or speaks it."""
         state = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
@@ -2221,6 +2614,12 @@ class PrivateCompanionV2StagingPlugin(Star):
                 await group_debounce_manager.close()
             except Exception as error:
                 logger.warning("[CompanionV2] 群聊防抖停机清理失败 error_type=%s", type(error).__name__)
+        followup_guard = getattr(self, "_core_followup_guard", None)
+        if followup_guard is not None:
+            try:
+                followup_guard.close()
+            except Exception as error:
+                logger.warning("[CompanionV2] 核心追发媒体保护停机清理失败 error_type=%s", type(error).__name__)
         settings_task = getattr(self, "_session_settings_warm_task", None)
         self._session_settings_warm_task = None
         if settings_task is not None and not settings_task.done():
@@ -2262,12 +2661,34 @@ class PrivateCompanionV2StagingPlugin(Star):
         if retire_reset_marker is not None:
             retire_reset_marker()
             self._retire_context_reset_marker = None
+        setup_api = (getattr(self.staging, "_setup_api", None)
+                     or getattr(getattr(self.staging, "web_api", None), "setup", None))
+        if setup_api is not None and callable(getattr(setup_api, "aclose", None)):
+            try:
+                await setup_api.aclose()
+            except Exception as error:
+                logger.warning("[CompanionV2] 设置测试任务停机清理失败 error_type=%s", type(error).__name__)
         try:
-            await self.staging.terminate()
-            from .astrbot_host.laya_client import cancel_laya_warmup
-            await cancel_laya_warmup()
-            logger.info("[CompanionV2] 共享宿主已停止" if self.staging.runtime is None
-                        else "[CompanionV2] 共享宿主正在收尾")
+            try:
+                await self.staging.terminate()
+                logger.info("[CompanionV2] 共享宿主已停止" if self.staging.runtime is None
+                            else "[CompanionV2] 共享宿主正在收尾")
+            finally:
+                try:
+                    from .astrbot_host.huawei_health.service import close_all_huawei_health_services
+                    await close_all_huawei_health_services()
+                except Exception as error:
+                    logger.warning("[CompanionV2] 华为健康服务停机清理失败 error_type=%s", type(error).__name__)
+                try:
+                    from .astrbot_host.laya_client import shutdown_laya_resources
+                    await shutdown_laya_resources()
+                except Exception as error:
+                    logger.warning("[CompanionV2] Laya 资源停机清理失败 error_type=%s", type(error).__name__)
+                try:
+                    from .astrbot_host.service_balance_script import shutdown_balance_script_workers
+                    shutdown_balance_script_workers()
+                except Exception as error:
+                    logger.warning("[CompanionV2] 余额脚本线程池停机清理失败 error_type=%s", type(error).__name__)
         finally:
             global _ACTIVE_EXTENSION_API
             if _ACTIVE_EXTENSION_API is getattr(self, "extension_api", None):

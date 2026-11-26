@@ -16,7 +16,7 @@ window.CompanionConfigEditors = (() => {
     model: "llm", "模型": "llm", llm_judge: "llm", "llm-judge": "llm",
   });
   const PROACTIVE_INTENSITY_ALIASES = Object.freeze({
-    "": "off", manual: "off", none: "off", default: "off", standard: "balanced",
+    "": "custom", manual: "custom", none: "custom", default: "custom", standard: "balanced",
     active: "high_private", private: "high_private", group: "high_group",
     online: "live", "直播": "live", "高频": "live",
   });
@@ -210,7 +210,7 @@ window.CompanionConfigEditors = (() => {
     {id: "switches", title: "状态与动作",
      help: "关闭总闸时下面所有项都不起作用：不再发任何空间请求，也不再为它花模型额度。",
      fields: ["enabled", "like_enabled", "comment_enabled", "publish_enabled",
-              "feed_recent_posts", "comment_recent_posts"]},
+              "feed_recent_posts", "comment_recent_posts", "owner_uin"]},
     {id: "throttle", title: "发布节流",
      help: "总闸与「允许在空间发说说」都打开后才生效。这几项限制的是频率与条数，不放宽任何一项能力开关。",
      fields: ["action_min_interval_minutes", "max_actions_per_tick", "daily_limits_enabled", "publish_max_daily"]},
@@ -232,6 +232,10 @@ window.CompanionConfigEditors = (() => {
   /* 每个主题的 helps 里那串「可选值」是各主题自己的那一份，所以逐主题拼；
      共用一句示例会把「只能用该主题自己的场景」说成另一个主题的场景。 */
   function qzoneAudit(values) {
+    if (typeof values.owner_uin === "string") {
+      const ownerUin = values.owner_uin.trim();
+      if (ownerUin && !/^\d{1,20}$/.test(ownerUin)) return "qzone_owner_uin_invalid";
+    }
     for (const topic of QZONE_TOPIC_SECTIONS) {
       const name = `${topic.prefix}_scenes`;
       const value = values[name];
@@ -374,11 +378,11 @@ window.CompanionConfigEditors = (() => {
     },
     "image.output": {
       title: "生图偏好",
-      note: "工具优先：每轮都开放图片工具；规则快判：仅当前消息命中明确要图表达时开放。群聊开关与生图权限只约束用户请求，主动生成不受影响；主动图库附图概率与上限只约束图库图片；AI 生图张数由「生图每日额度」管理。",
+      note: "主动生图使用角色的文生图服务，并计入「生图每日额度」。图库表情包在「表情配图」中设置。",
       scopeNote: "按角色生效",
       labels: {trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
         group_enabled:"允许群聊生图", request_permission:"生图权限",
-        proactive_probability:"主动图库附图概率", proactive_max_daily:"主动图库附图每日上限",
+        proactive_enabled:"允许主动生图", proactive_probability:"主动生图概率", proactive_max_daily:"主动生图每日上限",
         prompt_format:"表达方式", style:"画面风格",
         style_prompt:"自定义风格", negative_mode:"负面策略", negative_prompt:"自定义负面提示词",
         text2img_fixed_prompt:"文生图 · 固定提示词", text2img_negative_prompt:"文生图 · 负面提示词",
@@ -389,6 +393,9 @@ window.CompanionConfigEditors = (() => {
         allow_user_requests:"控制是否允许用户在对话中请求生图或改图（需与「非指令生图」非关闭同时生效）；关闭后只拦截对话中的用户请求，不影响主动生图。",
         group_enabled:"关闭后群聊不再向模型提供生图与改图工具；私聊请求和主动生成不受影响。",
         request_permission:"仅核心管理员：只有安装核心管理员可以请求生图或改图；所有人：当前会话中可正常回复的成员都可以请求。群聊请求还要开启「允许群聊生图」。",
+        style_prompt:"可填写画风或画师串等自定义风格词；当主路线为 NAI 直连时，画师串与默认负面提示词由 NAI 生图插件接管，不叠加此处风格。",
+        negative_mode:"控制默认负面提示词的组合方式；当主路线为 NAI 直连时，默认负面提示词由 NAI 生图插件接管。",
+        negative_prompt:"填写通用负面提示词；当主路线为 NAI 直连时，画师串与负面提示词由 NAI 生图插件接管。",
       },
       choices:{trigger_mode:{tool:"工具优先",rules:"规则快判",off:"关闭"},
         request_permission:{core_only:"仅核心管理员",everyone:"所有人"},
@@ -400,12 +407,13 @@ window.CompanionConfigEditors = (() => {
         selfie_fixed_prompt:2,selfie_negative_prompt:2,edit_fixed_prompt:2,edit_negative_prompt:2,
         scene_presets_json:7},
       order:["trigger_mode","allow_user_requests","group_enabled","request_permission",
-        "proactive_probability","proactive_max_daily",
+        "proactive_enabled","proactive_probability","proactive_max_daily",
         "prompt_format","style","style_prompt","negative_mode","negative_prompt",
         "text2img_fixed_prompt","text2img_negative_prompt","selfie_fixed_prompt","selfie_negative_prompt",
         "edit_fixed_prompt","edit_negative_prompt","scene_presets_json"],
-      sections:[{id:"triggers",title:"生图触发",fields:["trigger_mode","allow_user_requests",
-        "group_enabled","request_permission","proactive_probability","proactive_max_daily"]},
+      sections:[{id:"triggers",title:"对话生图",fields:["trigger_mode","allow_user_requests",
+        "group_enabled","request_permission"]},
+        {id:"proactive",title:"主动生图",fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
         {id:"style",title:"风格与策略",fields:["prompt_format","style","style_prompt","negative_mode","negative_prompt"]},
         {id:"prompts",title:"各类画面提示词",fields:["text2img_fixed_prompt","text2img_negative_prompt",
           "selfie_fixed_prompt","selfie_negative_prompt","edit_fixed_prompt","edit_negative_prompt"]},
@@ -579,6 +587,7 @@ window.CompanionConfigEditors = (() => {
         acquaintance_enabled: "启用熟人卡",
         acquaintance_card_chars: "卡片最长字数",
         cross_window_awareness_enabled: "启用跨窗口在场",
+        cross_window_cross_group_enabled: "启用跨群在场汇总",
         cross_window_continuity_enabled: "重复提问自然承接",
         cross_window_continuity_minutes: "承接回看分钟",
         cross_window_private_group_hours: "群活动回看小时",
@@ -600,6 +609,7 @@ window.CompanionConfigEditors = (() => {
         acquaintance_enabled: "熟人卡总开关；关闭后不再读取、记录或更新熟人卡，并一并停用跨窗口在场。",
         acquaintance_card_chars: "卡片过长会挤占上下文，建议只留关键内容。",
         cross_window_awareness_enabled: "关闭后不记录也不注入跨窗口在场；关闭熟人卡会一并关闭。",
+        cross_window_cross_group_enabled: "关闭后群聊不再汇总当前发言者在其他群的近期动态（避免与外接记忆插件在群聊双注入），仍保留私聊往来识别与私聊窗口的跨窗口在场。",
         cross_window_continuity_enabled: "对方刚在群里问过近似问题时，给角色一个自然接续提示；只使用对方本人和角色自己的内容。",
         cross_window_continuity_minutes: "只匹配这个时间内的近期群聊；建议保留 30 分钟。",
         cross_window_private_group_hours: "只回看当前私聊对象本人近期的群发言摘要。",
@@ -614,6 +624,7 @@ window.CompanionConfigEditors = (() => {
         private_group_context_chars: "摘要总字数上限；越长越占上下文，也越容易暴露私密细节。",
       },
       order: ["acquaintance_enabled", "acquaintance_card_chars", "cross_window_awareness_enabled",
+        "cross_window_cross_group_enabled",
         "cross_window_continuity_enabled", "cross_window_continuity_minutes",
         "cross_window_private_group_hours", "cross_window_max_items", "cross_window_attention_minutes",
         "cross_window_attention_wait_seconds", "cross_window_group_identity_enabled",
@@ -984,6 +995,7 @@ window.CompanionConfigEditors = (() => {
         sleep_window_minutes: "入睡窗口（分钟）",
         sleep_minutes: "睡眠时长（分钟）",
         reading_enabled: "启用阅读角",
+        reading_share_in_group: "群聊及其他窗口可提及书目摘要",
         derive_enabled: "从日记提取衍生材料",
         diary_style_prompt: "日记风格补充",
         dream_theme_candidates: "梦境题材参考",
@@ -1010,6 +1022,7 @@ window.CompanionConfigEditors = (() => {
         sleep_variation_minutes: "这是节律自然变化的最大范围，不是每天重新抽取一次。偏移会沿用前几天的趋势并逐步变化；同一角色、同一天在重启和窗口切换后保持一致。设为 0 即固定，最多 ±120 分钟。",
         sleep_window_minutes: "到达作息时刻后进入观察窗口；窗口内结合睡眠压力和近期负荷决定何时入睡，窗口结束仍未困倦时按计划开始。设为 0 表示到点入睡，最多 360 分钟。",
         reading_enabled: "只登记阅读角是否可用；读了什么、读到哪由角色记录。",
+        reading_share_in_group: "默认关闭。开启后，角色可在群聊或同一角色的其他私聊窗口自然提及已读书目名与阅读进度；不会透出书中原文、读后感、私聊内容、聊天对象或日记梦境。",
         derive_enabled: "从日记正文提取摘要、梦境一类衍生材料；关闭时只保存原正文。",
         diary_style_prompt: "补充日记的写法偏好；留空使用默认风格。",
         dream_theme_candidates: "作为可选参考写进梦境提示词，最多取前 6 项；用逗号或顿号分隔。不必全部用上。",
@@ -1036,7 +1049,7 @@ window.CompanionConfigEditors = (() => {
       audit: lifeAudit,
       order: ["enabled", "diary_enabled", "diary_time", "timezone",
               "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
-              "reading_enabled", "derive_enabled",
+              "reading_enabled", "reading_share_in_group", "derive_enabled",
               "diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
               "dream_intimate_theme_enabled", "dream_afterglow_mode",
               "enable_rest_reply_simulation", "rest_reply_mode", "rest_reply_probability",
@@ -1047,7 +1060,7 @@ window.CompanionConfigEditors = (() => {
          总闸关着时例程不登记；写作偏好只影响文本；休息判定只管回复时机。 */
       sections: [
         {id: "routine", title: "生活例程", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记，下面各项都不起作用。",
-         fields: ["enabled", "diary_enabled", "diary_time", "timezone", "reading_enabled", "derive_enabled"]},
+         fields: ["enabled", "diary_enabled", "diary_time", "timezone", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
         {id: "sleep", title: "睡眠作息", help: "角色共享作息；自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
          fields: ["sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"]},
         {id: "writing", title: "日记与梦境", help: "写作偏好，只影响日记与梦境的文本，不改变任何权限或事实。",
@@ -1235,6 +1248,7 @@ window.CompanionConfigEditors = (() => {
       title: "群聊参与",
       note: "决定角色在群里怎么旁听、何时接话，以及复读跟读的尺度。话题线只为当前群聊回复提供参考，不会单独唤醒或主动发言。",
       labels: {
+        mention_force_reply_enabled: "被 @ 或命中唤醒词时直接应答",
         enable_group_social_context: "启用群聊氛围参考",
         enable_group_topic_threads: "跟踪群聊话题线",
         group_topic_thread_max: "最多保留的话题线",
@@ -1293,7 +1307,7 @@ window.CompanionConfigEditors = (() => {
         enable_group_behavior_imitation: "允许在群聊真实回复中选择已学互动习惯与群内认证对象自然参与互动；只辅助本轮表达，不单独发起发言。",
         enable_group_behavior_feedback: "依据群成员在实际发送后的真实回应评估互动效果，用于修正后续互动习惯；没有回应不会记作欢迎。",
       },
-      order: ["enable_group_topic_threads", "group_topic_thread_max",
+      order: ["mention_force_reply_enabled", "enable_group_topic_threads", "group_topic_thread_max",
               "enable_group_social_context", "enable_group_mood_detection",
               "enable_group_roleplay_strength", "enable_group_moments",
               "enable_group_moment_portrait", "enable_group_joke_guard",
@@ -1310,6 +1324,7 @@ window.CompanionConfigEditors = (() => {
       /* 三条链各自独立：氛围参考有一层总闸，插话与跟读各有自己的总闸与预算。
          不分组的话，关掉总闸后调下面的数字会毫无反应，看着像坏了。 */
       sections: [
+        {id: "direct_address", title: "明确点名", fields: ["mention_force_reply_enabled"]},
         {id: "behavior", title: "行为模仿", help: "",
          fields: ["enable_group_behavior_learning", "enable_group_behavior_imitation",
                   "enable_group_behavior_feedback", "group_behavior_guidance"]},
@@ -1484,17 +1499,17 @@ window.CompanionConfigEditors = (() => {
         automatic_enabled: "关闭时资讯、天气、余额、屏幕这些自动契机都不再发起；提醒与约定由日程自己负责，不受这里影响。",
         note: "写成自己的话，作为联系偏好写进提示词；不改变权限、频率或去重。",
         interval_seconds: "两次主动开口之间的最短间隔；连续未回应的次数越多，实际间隔按下面的倍数放大。",
-        idle_seconds: "对方说完话后的这段安静时间里不会开口，避免刚聊完就又被找上。",
+        idle_seconds: "收到消息或送达回复后，重新计算这段安静时间。",
         event_max_age_seconds: "角色活动、日记、近期私聊材料和旧式关系线索只在这段时间内有效；不限制主动跟进或未完话头，也不覆盖日程、天气和预警来源的有效期。",
         max_contacts_24h: "按当前私聊窗口免打扰时区的本地自然日统计已确认发送的联系。待回执发送暂时占用，明确未发送、失败或取消后释放；模型跳过不计入实际联系。",
         unanswered_slowdown_start: "从这里开始，每多一次未回应就多放慢一档。",
         unanswered_pause_after: "连续未回应达到该次数后停止常规联系，直到对方再次开口；0 表示不暂停。",
         unanswered_max_interval_multiplier: "放慢的上限倍数，避免间隔无限增长。",
-        proactive_intensity_preset: "档位缩放间隔与安静门槛、限制一轮的条数、给一个长度提示；它不会放宽任何额度或权限。",
+        proactive_intensity_preset: "关闭档位暂停自动联系。自定义档位沿用已配置的间隔、等候和连发设置。",
         proactive_intensity_body_chars: "0 表示使用档位自带的长短提示。",
         enable_proactive_burst: "连发只接着一条普通话题继续：提醒、预警、问候与分享不会拖出一串消息。",
         proactive_burst_max_messages: "一轮的总条数上限；档位要求的条数更少时以档位为准。",
-        proactive_burst_gap_min_seconds: "每轮的间隔由这两个值确定性地抽一次，重启后不会重新抽。",
+        proactive_burst_gap_min_seconds: "启用连发后，回复送达到下一次主动联系也要满足此下限。",
         proactive_burst_gap_max_seconds: "比最小值小时按最小值处理。",
         proactive_hour_activity_enabled: "关闭时保持固定的时段网格，不做小时加权。",
         proactive_hour_activity_curve: "必须写满 24 个数字（0.05–2.00），按免打扰时区的小时对齐；数量不对会被拒绝，而不是悄悄回退到默认曲线。",
@@ -1512,7 +1527,7 @@ window.CompanionConfigEditors = (() => {
         dedup_sent_window_minutes: "这段时间内发过相同内容的联系不会重发。",
         dedup_weather_window_minutes: "天气问候、天气突变与官方预警共用这条更长的窗口。",
         dedup_min_shared_tokens: "短话题的判定门槛；共享词数不够就判为新话题。",
-        dedup_min_overlap_ratio: "较长话题按重叠比例判定；0 表示不看比例，只看共享词数。",
+        dedup_min_overlap_ratio: "比较长话题时参考词面重叠比例。设为 0 时按场景和语义判断。",
         dedup_policies: "逗号分隔的路线名，只能填 semantic、content_fingerprint、life_event、event_revision、event_anchor、conversation_anchor、daily_slot；写错或重复会被拒绝。",
         silence_min_confidence: "模型给出的把握低于这个门槛时，这次机会记为沉默而不发送；0 表示不设门槛。",
         silence_feedback_penalty: "被忽略或打断后，同类机会的权重按这个幅度下调。",
@@ -1570,7 +1585,7 @@ window.CompanionConfigEditors = (() => {
         news_daily_hot_read_enabled: "来源类型为热榜时，这个总闸决定热榜契机是否开启。",
         news_hot_sources: "逗号分隔，只能填 weibo 或 hackernews，且不能重复；留空会被拒绝。",
         news_hot_result_count: "每次读取热榜取前几条。",
-        web_exploration_enabled: "来源类型为搜索时，这个总闸决定探索契机是否开启。",
+        web_exploration_enabled: "独立按兴趣与近期节点执行后台网络探索，可与 RSS / B 站 / 热榜等资讯来源并行启用；来源类型设为搜索时也控制搜索资讯源。",
         web_exploration_interests: "写成一串兴趣词，作为搜索词与筛选参考；不改变任何外部发送。",
         web_exploration_min_interval_hours: "两次探索之间的最短间隔，避免反复抓取同一个主题。",
         web_exploration_result_count: "每次探索最多读取几条结果。",
@@ -1618,7 +1633,7 @@ window.CompanionConfigEditors = (() => {
       /* 枚举字段在注册表里都是 TEXT，取值合法性由 ContactField / NewsSource 校验；
          选项必须与后端常量一致，否则保存会被拒。 */
       choices: {
-        proactive_intensity_preset: {off: "不调整", balanced: "均衡", high_private: "私聊更主动",
+        proactive_intensity_preset: {off: "关闭自动联系", custom: "自定义", balanced: "均衡", high_private: "私聊更主动",
                                      high_group: "群聊更主动", live: "高频"},
         news_source_kind: {host: "默认数据源", disabled: "停用资讯源", bilibili: "B 站动态",
                            rss: "RSS / Atom", json: "HTTPS JSON", search: "网络搜索",
@@ -1674,6 +1689,7 @@ window.CompanionConfigEditors = (() => {
         publish_enabled: "允许在空间发说说",
         feed_recent_posts: "每次刷空间读取条数",
         comment_recent_posts: "回复前回看自己的说说条数",
+        owner_uin: "主人 QQ 号",
         action_min_interval_minutes: "两次同类公开动作最短间隔（分钟）",
         max_actions_per_tick: "单轮公开动作上限",
         daily_limits_enabled: "启用每日次数限制",
@@ -1702,6 +1718,7 @@ window.CompanionConfigEditors = (() => {
         publish_enabled: "关闭时不能发说说。发布同样是公开动作，还要受下面的间隔、每日上限与主题条件约束。",
         feed_recent_posts: "刷空间一次最多读多少条，好友动态与我的动态都在这个范围内，1 到 30。",
         comment_recent_posts: "回复前回看自己最近几条说说，用来判断上下文，1 到 20。",
+        owner_uin: "需要查看主人 QQ 空间动态时填写纯数字 QQ 号（不超过 20 位）；留空表示暂不指定。",
         action_min_interval_minutes: "点赞、回复、发说说共用这一条间隔，5 到 1440 分钟；调小只是允许更频繁，不代表会真的更频繁。",
         max_actions_per_tick: "一轮里最多做几个公开动作，1 到 5。调大不会放宽间隔，也不会放宽每日上限。",
         daily_limits_enabled: "开启时同时执行说说总数、各主题和生活说说的每日上限；关闭后每日次数不限，冷却间隔、内容去重和发布授权仍然生效。",
@@ -1925,7 +1942,7 @@ window.CompanionConfigEditors = (() => {
         for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
-        for (const key of ["labels", "helps", "rows", "inputs", "catalogs"]) {
+        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields"]) {
           if (view[key]) current = {...current, [key]:{...current[key], ...view[key]}};
         }
       }
@@ -1958,8 +1975,9 @@ window.CompanionConfigEditors = (() => {
       inputs: current.inputs || {},
       catalogs: current.catalogs || {},
       rows: current.rows || {},
-      /* 分段条、词条快选同样由 spec 声明；漏传时内核退回普通文本框。 */
+      /* 分段条、词条限制与词条快选同样由 spec/view 声明；漏传时内核退回默认值或普通文本框。 */
       segmentedChoices: current.segmentedChoices || [],
+      listFields: current.listFields || {},
       chipOptions: current.chipOptions || {},
       audit: current.audit || null,
       onStatus: current.onStatus || null,
@@ -2016,6 +2034,7 @@ window.CompanionConfigEditors = (() => {
     }
 
     return {
+      endpoint,
       /* 草稿由工作台自行从 sessionStorage 恢复。 */
       restore() {},
       paint() {
@@ -2042,8 +2061,11 @@ window.CompanionConfigEditors = (() => {
           .map(instance => instance.refresh()));
       },
       selectSection(id) { for (const instance of instances) instance.selectSection(id); },
-      setVisibleGroups(ids, preferredId) {
-        for (const instance of instances) instance.setVisibleGroups?.(ids, preferredId);
+      setVisibleGroups(ids, preferredId, options) {
+        for (const instance of instances) {
+          if (options === undefined) instance.setVisibleGroups?.(ids, preferredId);
+          else instance.setVisibleGroups?.(ids, preferredId, options);
+        }
       },
       saveField(kind, field, value) {
         const instance = instances.find(item => item.group === kind);

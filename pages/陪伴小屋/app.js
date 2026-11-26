@@ -63,11 +63,23 @@ const navGroups = [
 ];
 const navItems = navGroups.flatMap(([,items])=>items);
 const lifeTabs=[['home','house','首页'],['state','activity','状态'],['diary','notebook-pen','日记'],['directory','armchair','家具与能力'],['observation','scan-eye','生活观察']];
-let route='life', lifeTab='home', manageTab='host', selfPane='profile', libraryFilter='all', memoryView='list', memoryWorkspaceRoute='records';
+const MODEL_TABS=['fn','voice','image','search','laya','pricing','quota'];
+let route='life', lifeTab='home', manageTab='host', selfPane='profile', modelsPane='fn', libraryFilter='all', memoryView='list', memoryWorkspaceRoute='records';
 let navigationIntent=0;
 let outputTabId='visual';
 let selfProfileSection='identity';
-let personaRecreationMode=(()=>{try{const saved=localStorage.getItem('companion.persona-mode');return ['questionnaire','create','optimize'].includes(saved)?saved:'questionnaire';}catch{return 'questionnaire';}})();
+const PERSONA_MODE_IDS=['questionnaire','create','optimize'];
+function readPersonaRecreationMode(){
+  try{
+    const saved=typeof localStorage!=='undefined'&&localStorage?localStorage.getItem('companion.persona-mode'):null;
+    return PERSONA_MODE_IDS.includes(saved)?saved:'questionnaire';
+  }catch{return 'questionnaire';}
+}
+function savePersonaRecreationMode(mode){
+  if(!PERSONA_MODE_IDS.includes(mode))return;
+  try{if(typeof localStorage!=='undefined'&&localStorage)localStorage.setItem('companion.persona-mode',mode);}catch{}
+}
+let personaRecreationMode=readPersonaRecreationMode();
 let maintenancePane='';
 let dataPane='storage';
 let tokenTaskSettingsJump=0;
@@ -198,10 +210,11 @@ window.CompanionDisplayPreferences={
 function navHref(next,tab='',subtab=''){
   const path='#'+next+(tab&&tab!=='home'&&tab!=='host'?'/'+tab:'');
   const nested=next==='manage'&&tab==='governance'&&subtab&&subtab!=='profile'
+    ||next==='manage'&&tab==='models'&&subtab&&subtab!=='fn'&&MODEL_TABS.includes(subtab)
     ||next==='manage'&&tab==='expression'&&subtab
     ||next==='manage'&&tab==='learning'&&subtab
     ||next==='manage'&&tab==='maintenance'&&subtab&&subtab!=='overview'
-    ||next==='manage'&&tab==='data'&&['storage','backup','migration','port'].includes(subtab)
+    ||next==='manage'&&tab==='data'&&['storage','tuning','backup','migration','port'].includes(subtab)
     ||next==='life'&&tab==='diary'&&subtab&&subtab!=='archive';
   return nested?path+'/'+subtab:path;
 }
@@ -264,9 +277,10 @@ function navigationDestination(next,tab='',subtab=''){
   }else if(next==='manage'){
     tab=manageTabs.some(item=>item[0]===tab)?tab:'host';
     subtab=tab==='learning'?(['overview','strategy','review','chain','expression','behavior','semantic','reflection'].includes(subtab)?subtab:'overview')
+      :tab==='models'?(MODEL_TABS.includes(subtab)?subtab:'fn')
       :tab==='expression'?(['text','segment','style','cleanup','voice','components','checks','timing','platform','reaction','group'].includes(subtab)?subtab:'')
-      :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','patrol'].includes(subtab)?subtab:'')
-        :tab==='data'?(['storage','backup','migration','port'].includes(subtab)?subtab:'storage')
+      :tab==='maintenance'?(['diagnostics','delivery','reply-diagnostics','cache','efficiency','recent','prompts','system-prompts','logs','patrol'].includes(subtab)?subtab:'')
+        :tab==='data'?(['storage','tuning','backup','migration','port'].includes(subtab)?subtab:'storage')
         :tab==='memory'?(['records','settings'].includes(subtab)?subtab:'')
         :tab==='perception'?(['environment','models','news','screen','balance','recall','injection'].includes(subtab)?subtab:'')
         :tab==='governance'&&['profile','relationship','questionnaire','knowledge'].includes(subtab)?subtab:'profile';
@@ -294,12 +308,13 @@ function currentNavigationHref(){
     :'';
   const subtab=route==='life'
     ?(lifeTab==='state'?secondarySubtab():lifeWorkspaceTab)
-    :manageTab==='expression'?expressionRoute
-      :manageTab==='learning'?learningTab
-        :manageTab==='maintenance'?maintenancePane
-          :manageTab==='data'?dataPane
-            :manageTab==='memory'?secondarySubtab()
-              :manageTab==='perception'?secondarySubtab():selfPane;
+    :manageTab==='models'?modelsPane
+      :manageTab==='expression'?expressionRoute
+        :manageTab==='learning'?learningTab
+          :manageTab==='maintenance'?maintenancePane
+            :manageTab==='data'?dataPane
+              :manageTab==='memory'?secondarySubtab()
+                :manageTab==='perception'?secondarySubtab():selfPane;
   return navHref(route,route==='life'?lifeTab:manageTab,subtab);
 }
 function pageLeaveDecision(){
@@ -342,9 +357,13 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
   if(next==='library'||next==='activities'){furnitureFilter='extensions';furnitureQuery='';}
   const destination=navigationDestination(next,tab,subtab),shell=window.CompanionShell;
   const href=navHref(destination.next,destination.tab,destination.subtab);
-  const same=navigationInitialized&&currentNavigationHref()===href&&!shell?.furniture
+  const memorySubtabChanging=destination.next==='manage'&&destination.tab==='memory'&&destination.subtab&&destination.subtab!==memoryWorkspaceRoute;
+  const same=navigationInitialized&&currentNavigationHref()===href&&!shell?.furniture&&!memorySubtabChanging
     &&(destination.next==='manage'?shell?.section===destination.tab
       :!shell?.section&&shell?.view===(destination.tab==='home'?null:destination.tab));
+  const inPlaceModelsTab=navigationInitialized&&!shell?.furniture&&route==='manage'&&manageTab==='models'&&shell?.section==='models'
+    &&destination.next==='manage'&&destination.tab==='models'
+    &&typeof window.CompanionModelsPage?.selectTab==='function'&&Boolean(document.querySelector?.('#modelWorkspace'));
   const commit=()=>{
     closeDetail();route=destination.next;
     if(route==='life'){
@@ -354,6 +373,7 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
       }else shell?.selectView(lifeTab);
     }else{
       manageTab=destination.tab;
+      if(manageTab==='models')modelsPane=MODEL_TABS.includes(destination.subtab)?destination.subtab:'fn';
       maintenancePane=manageTab==='maintenance'?destination.subtab:'';
       if(manageTab==='data')dataPane=destination.subtab;
       selfPane=manageTab==='governance'?destination.subtab:'profile';
@@ -370,7 +390,10 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
       if(replace)history.replaceState(null,'',href);
       else if(location.hash!==href)history.pushState(null,'',href);
     }catch{}
-    if(!same){render();navigationInitialized=true;}
+    if(inPlaceModelsTab){
+      window.CompanionModelsPage.selectTab(modelsPane,{notify:false});
+      navigationInitialized=true;
+    }else if(!same){render();navigationInitialized=true;}
     /* 二级状态（感知分段、状态页图块）不在渲染函数里，渲染完再切一次，
        这样从地址栏进来也能落到同一屏。 */
     if(!same&&destination.next==='manage'&&destination.tab==='perception'&&destination.subtab)
@@ -383,9 +406,9 @@ function navigate(next,tab,subtab='',{replace=false,scroll=true}={}){
       requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${destination.subtab}"]`)?.click());
     if(!same&&destination.next==='life'&&destination.tab==='state'&&destination.subtab)
       requestAnimationFrame(()=>window.CompanionStatePage?.openFeature?.(destination.subtab));
-    if(scroll&&!same)window.scrollTo({top:0,behavior:'instant'});
+    if(scroll&&!same&&!inPlaceModelsTab)window.scrollTo({top:0,behavior:'instant'});
   };
-  if(same){commit();return true;}
+  if(same||inPlaceModelsTab){commit();return true;}
   return afterPageLeave(ticket,commit);
 }
 /* Cross-page modules and workspace iframes use this public entry point. */
@@ -397,6 +420,12 @@ function navigateToReplySection(next,tab,subtab,section){
   }
   if(navigation)requestAnimationFrame(()=>window.CompanionReplyPage?.selectSection?.(section,{scroll:true}));
   return navigation;
+}
+function onModelsTabChange(tab){
+  if(route!=='manage'||manageTab!=='models'||!MODEL_TABS.includes(tab))return;
+  modelsPane=tab;
+  const href=navHref('manage','models',modelsPane);
+  try{if(location.hash!==href)history.pushState(null,'',href);}catch{}
 }
 function onMaintenanceViewChange(view){
   if(route!=='manage'||manageTab!=='maintenance')return;
@@ -494,6 +523,10 @@ async function probeHost(){
     toast(error?.message||'配置接续失败，请在「开始使用」页查看状态后重试。');
     navigate('manage','setup');
   });
+  if(window.CompanionMemoryCompanionHint){
+    window.CompanionMemoryCompanionHint.subscribe(()=>renderShellSide());
+    void window.CompanionMemoryCompanionHint.load().then(()=>renderShellSide());
+  }
 }
 function onProductChanged(reason){
   if(reason?.kind==='browser-preferences'){updateHostChrome();if(reason.message)toast(reason.message);return;}
@@ -502,9 +535,9 @@ function onProductChanged(reason){
   if(arrangementDraft||reason?.kind==='host-mappings'&&($('.product-workspace-frame')||$('#legacyMigrationWorkspace'))){
     updateHostChrome();renderShellSide();return;
   }
-  if(reason?.kind==='state-refresh'){renderShellSide();renderHomeEnvironment();return;}
+  if(reason?.kind==='state-refresh'){renderShellSide();renderHomeEnvironment();syncFurniturePanelStatus();return;}
   if(reason?.kind==='integration-refresh'){
-    syncFurnitureScene();renderShellSide();
+    syncFurnitureScene();renderShellSide();syncFurniturePanelStatus();
     const grid=$('#directoryGrid');if(grid)grid.innerHTML=directoryCards();
     window.CompanionNativeExtensionPanel?.refreshStatus();
     return;
@@ -731,16 +764,23 @@ function renderStageBar(){
 function liteHomeSuspended(){
   return litePerformanceMode&&(document.hidden||Boolean(window.CompanionShell?.section));
 }
-let shellSideHost=null,shellSideStateCard='',shellSideAge='',shellSideSchedule='';
+function memoryCompanionHintCard(){
+  const api=window.CompanionMemoryCompanionHint;
+  if(!api)return '';
+  const status=api.current();
+  if(!status||!api.shouldShowBanner(status))return '';
+  return api.renderCard(status,{compact:true,allowDismiss:true,context:'home'});
+}
+let shellSideHost=null,shellSideHint='',shellSideStateCard='',shellSideAge='',shellSideSchedule='';
 function renderShellSide(){
   const host=$('#shellSide');
   if(!host||liteHomeSuspended())return;
   host.setAttribute('aria-label',arrangementDraft?'布置房间工作台':'此刻的状态与今日安排');
   if(arrangementDraft)return;
-  const nextStateCard=stateCard(),nextAge=product.stateAge?.()||'',nextSchedule=scheduleCard();
+  const nextHint=memoryCompanionHintCard(),nextStateCard=stateCard(),nextAge=product.stateAge?.()||'',nextSchedule=scheduleCard();
   const rendered=host===shellSideHost&&Boolean(host.innerHTML)&&!host.innerHTML.includes('id="roomEditor"');
-  if(rendered&&nextStateCard===shellSideStateCard&&nextAge===shellSideAge&&nextSchedule===shellSideSchedule)return;
-  if(rendered&&nextStateCard===shellSideStateCard){
+  if(rendered&&nextHint===shellSideHint&&nextStateCard===shellSideStateCard&&nextAge===shellSideAge&&nextSchedule===shellSideSchedule)return;
+  if(rendered&&nextHint===shellSideHint&&nextStateCard===shellSideStateCard){
     const ageNode=host.querySelector?.('[data-home-state-age]');
     const agendaHost=host.querySelector?.('[data-home-agenda-clock]');
     const ageCompatible=nextAge===shellSideAge||(Boolean(ageNode)&&Boolean(nextAge));
@@ -753,18 +793,21 @@ function renderShellSide(){
         agendaHost.innerHTML=nextSchedule;
         const current=agendaHost.querySelector?.('.home-agenda-scroll');
         if(current){current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
+        window.CompanionHomeSidebar?.syncScrollFade?.(agendaHost);
       }
       shellSideAge=nextAge;
       shellSideSchedule=nextSchedule;
       return;
     }
   }
-  host.innerHTML=homeStateBand()+homeScheduleBand();
+  host.innerHTML=nextHint+homeStateBand()+homeScheduleBand();
   shellSideHost=host;
+  shellSideHint=nextHint;
   shellSideStateCard=nextStateCard;
   shellSideAge=nextAge;
   shellSideSchedule=nextSchedule;
   icons(host);
+  window.CompanionHomeSidebar?.syncScrollFade?.(host);
 }
 let homeAgendaClockTimer=null;
 function refreshHomeStateAge(){
@@ -791,6 +834,7 @@ async function refreshHomeAgendaClock(refresh=false){
     shellSideSchedule=next;
     const current=host.querySelector('.home-agenda-scroll');
     if(current){current.scrollTop=scrollTop;if(restoreFocus)current.focus({preventScroll:true});}
+    window.CompanionHomeSidebar?.syncScrollFade?.(host);
   }
 }
 function armHomeAgendaClock(){
@@ -812,7 +856,8 @@ function armHomeAgendaClock(){
  * 看不出这页到底在管什么。现在补上。 */
 function panelHead(title,subtitle,icon,extra='',titleActions=''){
   const copy=`<div class="shell-panel-copy"><h2>${title}</h2>${subtitle?`<p>${subtitle}</p>`:''}</div>`;
-  return `<header class="shell-panel-head">${I(icon)}${copy}${titleActions}${extra?`<span class="panel-spacer"></span>${extra}`:''}</header>`;
+  const actions=`${titleActions}${extra}`;
+  return `<header class="shell-panel-head">${I(icon)}${copy}${actions?`<div class="shell-panel-actions">${actions}</div>`:''}</header>`;
 }
 
 /* 家具说明视图。速览条选中的家具，面板直接承载它的工作区（2026-09-29 设计稿）：
@@ -820,32 +865,200 @@ function panelHead(title,subtitle,icon,extra='',titleActions=''){
    还没有真实工作区的（创作书架/见闻电台/衣柜陈设）保留说明卡与真实入口，
    不放假工作区。 */
 const FURNITURE_WORKSPACES={desk:['life','archive'],bed:['life','sleep']};
+function furnitureStatusChip(id,label,tone=''){
+  return `<span class="pill${tone?' '+tone:''}" data-furniture-status-chip="${escapeHTML(id)}">${escapeHTML(label)}</span>`;
+}
+function furniturePanelStatus(id,entry){
+  const connectionState=product.connection?.()?.state||'';
+  const checking=connectionState==='checking';
+  const catalog=product.directory?.();
+  const currentRole=product.role?.();
+  const data=product.data||{};
+  if(id==='wardrobe'){
+    if(product.capability?.('image'))return capabilityStatus('image');
+    if(checking)return ['读取中…','gray'];
+    return ['基础陈设','gray'];
+  }
+  if(entry?.cap){
+    if(!product.manifest&&checking)return ['读取中…','gray'];
+    return capabilityStatus(entry.cap);
+  }
+  if(id==='desk'||id==='bed'){
+    const life=data.life;
+    if(life&&typeof life==='object'){
+      const sleeping=id==='bed'&&(Boolean(life.sleep_schedule?.active_wake_at)
+        ||data.state?.body_sleep?.state==='sleeping'
+        ||(Array.isArray(life.activities)&&life.activities.some(item=>item.kind==='sleep'&&item.state==='active')));
+      if(sleeping)return ['睡眠中','lavender'];
+      const host=life.host_state;
+      if(host==='stopped'||host==='new')return ['未启动','gray'];
+      if(host==='draining')return ['正在停止','amber'];
+      const routineEnabled=Boolean(life.config?.enabled);
+      if(id==='bed'){
+        const autoSleep=Boolean(life.config?.sleep_enabled||life.sleep_schedule?.enabled);
+        if(host==='running')return routineEnabled?(autoSleep?['运行中 · 已启用','']:['运行中 · 手动作息','']):['运行中 · 日程未启','gray'];
+        return routineEnabled?(autoSleep?['已启用','']:['手动作息','gray']):['未启用','gray'];
+      }
+      if(host==='running')return routineEnabled?['运行中 · 已启用','']:['运行中 · 日程未启','gray'];
+      return routineEnabled?['已启用','']:['未启用','gray'];
+    }
+    if(product.unavailableCode?.('life'))return ['读取待核对','amber'];
+    if(checking||(catalog&&currentRole?.life_api&&!data.life))return ['读取中…','gray'];
+    if(catalog&&!currentRole?.life_api)return ['未绑定工作区','gray'];
+    return ['配置未知','gray'];
+  }
+  if(id==='calendar'){
+    const stateData=data.state;
+    if(stateData&&typeof stateData==='object'){
+      const settings=stateData.settings||{};
+      if(settings.calendar_enabled===false)return ['日程已关闭','gray'];
+      if(settings.schedule_simulation_mode==='continuous')return ['连续日程 · 运行中',''];
+      if(settings.planning_enabled)return ['自动规划 · 已启用',''];
+      return ['手动日程 · 已启用',''];
+    }
+    if(product.unavailableCode?.('state'))return ['读取待核对','amber'];
+    if(checking||(catalog&&currentRole?.state_api&&!data.state))return ['读取中…','gray'];
+    if(catalog&&!currentRole?.state_api)return ['未绑定工作区','gray'];
+    return ['配置未知','gray'];
+  }
+  if(id==='garden'){
+    const growth=data.growth;
+    if(growth&&typeof growth==='object'){
+      const items=Array.isArray(growth.items)?growth.items:[];
+      const activeCount=items.filter(item=>item.state==='active').length;
+      if(activeCount>0)return [`进行中 ${activeCount} 项`,''];
+      if(items.length>0)return [`已记录 ${items.length} 项`,''];
+      return ['已就绪 · 暂无记录','gray'];
+    }
+    if(product.unavailableCode?.('growth'))return ['读取待核对','amber'];
+    if(checking||(catalog&&currentRole?.growth_api&&!data.growth))return ['读取中…','gray'];
+    if(catalog&&!currentRole?.growth_api)return ['未绑定工作区','gray'];
+    return ['配置未知','gray'];
+  }
+  if(id==='radio'){
+    if(catalog)return ['基础能力 · 可用',''];
+    if(checking)return ['读取中…','gray'];
+    return product.hosted?.()?['待连接','amber']:['配置未知','gray'];
+  }
+  return ['配置未知','gray'];
+}
+function syncFurniturePanelStatus(){
+  const chipEl=$('#shellPanel [data-furniture-status-chip]');
+  if(!chipEl)return;
+  const id=chipEl.dataset?.furnitureStatusChip;
+  if(!id)return;
+  const entry=directory.find(item=>item.station===id)||null;
+  const [label,tone]=furniturePanelStatus(id,entry);
+  chipEl.textContent=label;
+  chipEl.className=`pill${tone?' '+tone:''}`;
+}
+function renderWardrobeFurniturePanel(){
+  const [statusLabel,statusTone]=furniturePanelStatus('wardrobe',null);
+  const head=panelHead('衣柜陈设','每日穿搭、参考素材与衣柜陈设','door-open',
+    furnitureStatusChip('wardrobe',statusLabel,statusTone)+button('回到小屋','data-shell-home'));
+  const outfitSrc=outfitImageSrc();
+  const imageCap=product.capability?.('image');
+  const imageState=imageCap?capabilityStatus('image')[0]:'基础陈设';
+  const currentRoleLabel=product.roleLabel?.()||'当前角色';
+  const visual=outfitSrc
+    ? `<img class="furniture-wardrobe-thumb" src="${escapeHTML(outfitSrc)}" alt="当前穿搭图">`
+    : `<span class="furniture-brief-symbol" aria-hidden="true">${I('shirt')}</span>`;
+  return head+`<div class="shell-panel-body">
+    <div class="furniture-brief furniture-brief-structured">
+      <div class="furniture-brief-card">
+        <div class="furniture-brief-lead">
+          ${visual}
+          <div class="furniture-brief-copy">
+            <h3>穿搭与形象陈设</h3>
+            <p>管理角色参考图、每日穿搭图与外观风格，或在 3D 小屋中重新摆放衣柜位置。</p>
+          </div>
+        </div>
+        <dl class="furniture-brief-meta">
+          <div><dt>当前角色</dt><dd>${escapeHTML(currentRoleLabel)}</dd></div>
+          <div><dt>图像与穿搭能力</dt><dd>${escapeHTML(imageState)}</dd></div>
+        </dl>
+      </div>
+      <div class="furniture-brief-actions">
+        <button class="primary" type="button" data-go="manage" data-manage="output" data-output-target="materials">${I('shirt')}<span>参考素材与衣柜</span>${I('arrow-up-right')}</button>
+        <button type="button" data-detail="arrange">${I('armchair')}<span>布置衣柜</span></button>
+      </div>
+    </div>
+  </div>`;
+}
+function renderShelfFurnitureBrief(entry,actions){
+  const item=product.extension?.('content')||product.capability?.('content');
+  const [statusLabel]=furniturePanelStatus('shelf',entry);
+  const readyLabel=item?.runtime_ready===true?'已就绪':item?.runtime_ready===false?'尚未就绪':'待核对';
+  const authLabel=item?.authorization?.ready===true?'已授权':item?.authorization?.ready===false?'待授权':'点开核对';
+  const summary=item?.reason||'装配 Content 内置拓展后，可在此查看角色的原稿、在架作品与版本状态。';
+  return `<div class="furniture-brief furniture-brief-structured">
+    <div class="furniture-brief-card">
+      <div class="furniture-brief-lead">
+        <span class="furniture-brief-symbol" aria-hidden="true">${I(entry.icon)}</span>
+        <div class="furniture-brief-copy">
+          <h3>Content 原稿与作品库</h3>
+          <p>${escapeHTML(summary)}</p>
+        </div>
+      </div>
+      <dl class="furniture-brief-meta furniture-brief-meta-3">
+        <div><dt>装配状态</dt><dd>${escapeHTML(statusLabel)}</dd></div>
+        <div><dt>运行就绪</dt><dd>${escapeHTML(readyLabel)}</dd></div>
+        <div><dt>角色授权</dt><dd>${escapeHTML(authLabel)}</dd></div>
+      </dl>
+    </div>
+    <div class="furniture-brief-actions">${actions.join('')}</div>
+  </div>`;
+}
+function renderRadioFurnitureBrief(entry,actions){
+  return `<div class="furniture-brief furniture-brief-structured">
+    <div class="furniture-brief-card">
+      <div class="furniture-brief-lead">
+        <span class="furniture-brief-symbol" aria-hidden="true">${I(entry.icon)}</span>
+        <div class="furniture-brief-copy">
+          <h3>资讯与日常发现</h3>
+          <p>管理外部新闻源、热点话题与网页阅读发现；对话与主动分享会参考已启用的资讯配置。</p>
+        </div>
+      </div>
+      <div class="furniture-brief-tiles">
+        <button type="button" class="furniture-brief-tile" data-detail="discoveries">
+          <span class="furniture-brief-tile-icon" aria-hidden="true">${I('newspaper')}</span>
+          <span class="furniture-brief-tile-copy"><strong>新闻与网页感知</strong><small>配置资讯源、检索范围与阅读能力</small></span>
+          <span class="furniture-brief-tile-arrow" aria-hidden="true">${I('chevron-right')}</span>
+        </button>
+        <button type="button" class="furniture-brief-tile" data-go="manage" data-manage="contact">
+          <span class="furniture-brief-tile-icon" aria-hidden="true">${I('sparkles')}</span>
+          <span class="furniture-brief-tile-copy"><strong>主动触发与热点</strong><small>调整资讯分享、每日热点与联系节奏</small></span>
+          <span class="furniture-brief-tile-arrow" aria-hidden="true">${I('chevron-right')}</span>
+        </button>
+      </div>
+    </div>
+    <div class="furniture-brief-actions">${actions.join('')}</div>
+  </div>`;
+}
 function renderFurniturePanel(id){
-  if(id==='wardrobe')return panelHead('衣柜陈设','','door-open',button('回到小屋','data-shell-home'))
-    +`<div class="shell-panel-body"><div class="furniture-brief-actions">${button(I('armchair')+' 布置衣柜','data-detail="arrange"')}${button(I('shirt')+' 参考素材与衣柜','data-go="manage" data-manage="output" data-output-target="materials"')}</div></div>`;
+  if(id==='wardrobe')return renderWardrobeFurniturePanel();
   const entry=directory.find(item=>item.station===id);
   if(!entry)return renderHomePanel();
-  const status=capabilityStatus(entry.cap)[0];
+  const [statusLabel,statusTone]=furniturePanelStatus(id,entry);
   const head=panelHead(entry.name,entry.text,entry.icon,
-    chip(status)+button('回到小屋','data-shell-home'));
+    furnitureStatusChip(id,statusLabel,statusTone)+button('回到小屋','data-shell-home'));
   if(id==='calendar')return head+`<div class="shell-panel-body">${renderRoleState('','planning')}</div>`;
   if(id==='garden')return head+`<div class="shell-panel-body">${product.growthMarkup()}</div>`;
   const ws=FURNITURE_WORKSPACES[id]?product.workspace(...FURNITURE_WORKSPACES[id]):'';
   if(ws)return head+`<div class="shell-panel-body">${ws}</div>`;
   const actions=[];
-  if(entry.tab)actions.push(`<button data-life="${entry.tab}">打开${entry.name} ${I('arrow-up-right')}</button>`);
-  else if(entry.detail)actions.push(`<button class="primary" data-detail="${entry.detail}">打开${entry.name} ${I('arrow-up-right')}</button>`);
+  if(entry.tab)actions.push(`<button type="button" data-life="${entry.tab}">打开${entry.name} ${I('arrow-up-right')}</button>`);
+  else if(entry.detail)actions.push(`<button type="button" class="primary" data-detail="${entry.detail}">打开${entry.name} ${I('arrow-up-right')}</button>`);
   if(entry.cap&&['screen','reality','image','together','game','live','content'].includes(entry.cap)){
     const section=({content:'output',image:'output',screen:'perception',reality:'perception'})[entry.cap]||'action';
-    actions.push(`<button data-go="manage" data-manage="${section}">相关配置 ${I('arrow-up-right')}</button>`);
+    const targetAttr=entry.cap==='content'?' data-output-target="creation"':'';
+    actions.push(`<button type="button" data-go="manage" data-manage="${section}"${targetAttr}>相关配置 ${I('arrow-up-right')}</button>`);
   }
-  actions.push(`<button data-detail="arrange">在房间里移动它 ${I('arrow-right')}</button>`);
-  return head
-    +`<div class="shell-panel-body">
-        <div class="furniture-brief">
-          <div class="furniture-brief-actions">${actions.join('')}</div>
-        </div>
-      </div>`;
+  actions.push(`<button type="button" data-detail="arrange">在房间里移动它 ${I('arrow-right')}</button>`);
+  const body=id==='shelf'?renderShelfFurnitureBrief(entry,actions)
+    :id==='radio'?renderRadioFurnitureBrief(entry,actions)
+      :`<div class="furniture-brief"><div class="furniture-brief-actions">${actions.join('')}</div></div>`;
+  return head+`<div class="shell-panel-body">${body}</div>`;
 }
 
 /* 默认面板（没选家具也没选分区）：小屋总览。
@@ -874,10 +1087,13 @@ function renderSectionPanel(id){
     all:renderAllFunctionsPage,
     data:renderData}[id];
   if(!renderer)return renderHomePanel();
-  const diagnosticsLink = id === 'expression' || id === 'decision'
-    ? '<a class="text-button reply-diagnostics-link" href="#manage/maintenance/reply-diagnostics">查看本会话回复诊断</a>' : '';
+  const headerActions = id === 'expression' || id === 'decision'
+    ? '<a class="text-button reply-diagnostics-link" href="#manage/maintenance/reply-diagnostics">查看本会话回复诊断</a>'
+    : id === 'maintenance' && maintenancePane !== 'patrol' && maintenancePane !== 'reply-diagnostics'
+      ? `<button class="button small shell-panel-secondary-action" type="button" data-maint-open-patrol>${I('clipboard-check')}<span>每日巡视设置</span></button>`
+      : '';
   const icon=id==='phone'?'smartphone':id==='mobile'?'link-2':'settings-2';
-  return panelHead(heading,subtitle,icon,button('回到小屋','data-shell-home'),diagnosticsLink)
+  return panelHead(heading,subtitle,icon,button('回到小屋','data-shell-home'),headerActions)
     +`<div class="shell-panel-body">${renderer()}</div>`;
 }
 
@@ -926,14 +1142,16 @@ function panelScope(){
   if(section==='host')return {kind:'accounts',label:'全部账号'};
   if(section==='maintenance'&&maintenancePane==='reply-diagnostics')return {kind:'window',requiresWindow:true,concreteOnly:true};
   if(section==='data'&&dataPane==='port')return {kind:'window'};
-  if(section==='data'&&['storage','backup'].includes(dataPane)||section==='mobile'
+  if(section==='data'&&['storage','tuning','backup'].includes(dataPane)||section==='mobile'
     ||section==='learning'&&learningTab==='semantic')return {kind:'global',label:'全局'};
   if((section==='memory'||route==='memories')&&memoryWorkspaceRoute==='records')
     return {kind:'window',requiresWindow:true};
+  if(window.CompanionShell?.view==='diary')return {kind:'window',privateOnly:true};
   if(['decision','models','identity-feelings','perception','contact','understanding'].includes(section)
     ||section==='expression'&&['expression-text','expression-voice','expression-platform'].includes(expressionModule)
     ||window.CompanionShell?.view==='state')return {kind:'window'};
   if(section==='learning'&&learningTab==='chain')return {kind:'window',privateOnly:true,requiresWindow:true};
+  if(section==='learning'&&learningTab==='expression')return {kind:'window'};
   return null;
 }
 function roleContextMarkup(){
@@ -979,6 +1197,7 @@ function paintPanel(){
      只在来源确实是导航时移动焦点——面板内部的刷新（轮询、保存回执）不该抢焦点。 */
   const fromRail=Boolean(document.activeElement?.closest?.('.rail'));
   const commit=()=>{
+    product.unmountWorkspace?.();
     unmountConfigEditors();
     host.innerHTML=furniture?renderFurniturePanel(furniture)
       :section?renderSectionPanel(section)
@@ -1032,10 +1251,11 @@ function mountPanelWorkspaces(){
     ?window.CompanionContactPage?.mount(contactHost)
     :window.CompanionContactPage?.unmount());
   const learningHost=$('#learningWorkspace');
-  const growthSources=learningReviewSources({scopeKey:learningTab==='chain'?'growth':null});
+  const readGrowthSources=()=>learningReviewSources({scopeKey:learningTab==='chain'?'growth':null});
+  const growthSources=readGrowthSources();
   guarded('学习与反思',()=>learningHost
     ?growthSources.length
-      ?window.CompanionLearningPage?.mount(learningHost,{sources:growthSources,layout:'chain',recordFocus:learningRecordFocus})
+      ?window.CompanionLearningPage?.mount(learningHost,{sources:growthSources,getSources:readGrowthSources,layout:'chain',recordFocus:learningRecordFocus})
       :window.CompanionLearningPage?.unmount()
     :window.CompanionLearningPage?.unmount());
   const learningOverviewHost=$('#learningOverviewWorkspace');
@@ -1044,14 +1264,15 @@ function mountPanelWorkspaces(){
     ?window.CompanionBehaviorPage?.mount(behaviorHost,{api:roleConfigApi(product.role?.())})
     :window.CompanionBehaviorPage?.unmount());
   guarded('学习总览',()=>learningOverviewHost
-    ?window.CompanionLearningOverviewPage?.mount(learningOverviewHost,{sources:learningReviewSources({includeGroups:true}),semantic:{global:true}})
+    ?window.CompanionLearningOverviewPage?.mount(learningOverviewHost,{sources:learningReviewSources({includeGroups:true}),semantic:{global:true},getSources:()=>learningReviewSources({includeGroups:true})})
     :window.CompanionLearningOverviewPage?.unmount());
   const learningReviewHost=$('#learningReviewWorkspace');
   guarded('学习审阅中心',()=>learningReviewHost
-    ?window.CompanionLearningReviewPage?.mount(learningReviewHost,{sources:learningReviewSources({includeGroups:true})})
+    ?window.CompanionLearningReviewPage?.mount(learningReviewHost,{sources:learningReviewSources({includeGroups:true}),getSources:()=>learningReviewSources({includeGroups:true})})
     :window.CompanionLearningReviewPage?.unmount());
   const selfReviewHost=$('#selfReviewWorkspace');
   const reviewSources=learningReviewSources();
+  reviewSources.getSources=()=>learningReviewSources();
   guarded('每日复盘',()=>selfReviewHost
     ?window.CompanionSelfReviewPage?.mount(selfReviewHost,{sources:reviewSources,state:'active'})
     :window.CompanionSelfReviewPage?.unmount());
@@ -1077,6 +1298,7 @@ function mountPanelWorkspaces(){
   guarded('本会话回复诊断',()=>diagnosticsHost
     ?window.CompanionReplyDiagnostics?.mount(diagnosticsHost)
     :window.CompanionReplyDiagnostics?.unmount());
+  if(!$('#setupGuideHost')&&!$('#legacyMigrationWorkspace'))guarded('首次配置引导卸载',()=>unmountSetupGuide());
   const roleStateHost=$('#roleStateWorkspace');
   const roleWeatherHost=$('#perceptionRoleWeatherWorkspace');
   const stateHost=roleWeatherHost||roleStateHost;
@@ -1108,7 +1330,7 @@ function mountPanelWorkspaces(){
     :window.CompanionUnderstandingPage?.unmount());
   const expressionHost=$('#expressionWorkspace');
   if(expressionHost){
-    const selected=learningScope('expression');
+    const selected=learningScope('expression',product.selection())||learningScope('expression');
     guarded('表达学习',()=>selected
       ?window.CompanionExpressionLearningPage?.mount(expressionHost,{replyApi:selected.role.reply_api,
         scopeKind:selected.target.scope_kind,scopeKey:selected.key,
@@ -1116,23 +1338,28 @@ function mountPanelWorkspaces(){
       :window.CompanionExpressionLearningPage?.unmount());
   }else guarded('表达学习卸载',()=>window.CompanionExpressionLearningPage?.unmount());
   const expressionSignalsHost=$('#expressionSignalsWorkspace');
-  const expressionSources=learningExpressionSources();
+  const readExpressionSources=()=>learningExpressionSources();
+  const expressionSources=readExpressionSources();
   guarded('表达规则',()=>expressionSignalsHost&&expressionSources.length
-    ?window.CompanionExpressionSignalsPage?.mount(expressionSignalsHost,{sources:expressionSources})
+    ?window.CompanionExpressionSignalsPage?.mount(expressionSignalsHost,{sources:expressionSources,getSources:readExpressionSources})
     :window.CompanionExpressionSignalsPage?.unmount());
   const expressionSamplesHost=$('#expressionSamplesWorkspace');
   guarded('表达学习素材',()=>expressionSamplesHost&&expressionSources.length
-    ?window.CompanionExpressionSamplesPage?.mount(expressionSamplesHost,{sources:expressionSources})
+    ?window.CompanionExpressionSamplesPage?.mount(expressionSamplesHost,{sources:expressionSources,getSources:readExpressionSources})
     :window.CompanionExpressionSamplesPage?.unmount());
   if($('#setupGuideHost'))guarded('首次配置引导',()=>mountSetupGuide());
-  const legacyMigrationHost=$('#legacyMigrationWorkspace');
-  if(legacyMigrationHost)guarded('旧版资料迁入',()=>window.CompanionSetup?.mountMigration(legacyMigrationHost));
+  else if($('#legacyMigrationWorkspace'))guarded('旧版资料迁入',()=>window.CompanionSetup?.mountMigration($('#legacyMigrationWorkspace')));
   /* 备份与还原。它只在「资料与维护」与「治理与维护」两页出现，
      两道 renderData() 各自会插入挂载点，这里按容器是否存在探测，
      不存在就不挂——与上面几行同一个做法。 */
   if($('#backupWorkspace'))guarded('备份与还原',()=>window.CompanionBackupPage?.mount($('#backupWorkspace')));
+  else guarded('备份与还原卸载',()=>window.CompanionBackupPage?.unmount?.());
   if($('#storageWorkspace'))guarded('插件存储管理',()=>window.CompanionStoragePage?.mount($('#storageWorkspace')));
- if($('#configPortWorkspace'))guarded('配置导入导出',()=>window.CompanionConfigPortPage?.mount($('#configPortWorkspace')));
+  else guarded('插件存储管理卸载',()=>window.CompanionStoragePage?.unmount?.());
+  if($('#tuningWorkspace'))guarded('性能调优',()=>window.CompanionTuningPage?.mount($('#tuningWorkspace')));
+  else guarded('性能调优卸载',()=>window.CompanionTuningPage?.unmount?.());
+  if($('#configPortWorkspace'))guarded('配置导入导出',()=>window.CompanionConfigPortPage?.mount($('#configPortWorkspace')));
+  else guarded('配置导入导出卸载',()=>window.CompanionConfigPortPage?.unmount?.());
   guarded('配置分区',()=>renderConfigEditors());
   guarded('产出预览',()=>mountOutputPreviewImage());
   guarded('产出后端',()=>$('.output-page')?window.CompanionOutputPage?.mount($('.output-page')):window.CompanionOutputPage?.unmount());
@@ -1140,7 +1367,9 @@ function mountPanelWorkspaces(){
   guarded('参考素材与衣柜',()=>imageMaterialsHost
     ?window.CompanionImageMaterialsPage?.mount(imageMaterialsHost)
     :window.CompanionImageMaterialsPage?.unmount());
-  if($('#modelWorkspace'))guarded('模型与连接',()=>window.CompanionModelsPage?.mount($('#modelWorkspace')));
+  if($('#modelWorkspace'))guarded('模型与连接',()=>window.CompanionModelsPage?.mount($('#modelWorkspace'),
+    route==='manage'&&manageTab==='models'?{initialTab:modelsPane,onTabChange:onModelsTabChange}:{}));
+  else guarded('模型与连接卸载',()=>window.CompanionModelsPage?.unmount?.());
   const mobileConnectionHost=$('#mobileConnectionWorkspace');
   if(mobileConnectionHost)guarded('手机端连接',()=>
     window.CompanionNativeExtensionPanel?.mount(mobileConnectionHost,{extensionId:'reality',onlyGroup:'mobile'}));
@@ -1160,9 +1389,11 @@ function mountPanelWorkspaces(){
   });
   guarded('内置能力面板',()=>window.CompanionNativeExtensionPanel?.prune());
   if($('#perceptionOverviewWorkspace'))guarded('感知上下文',()=>window.CompanionPerceptionOverviewPage?.mount($('#perceptionOverviewWorkspace')));
+  else guarded('感知上下文卸载',()=>window.CompanionPerceptionOverviewPage?.unmount?.());
   if($('#nativeEnvironmentWorkspace'))guarded('原生感知',()=>window.CompanionNativePerceptionPage?.mount({
     environment:$('#nativeEnvironmentWorkspace'),calendar:$('#nativeCalendarWorkspace'),
     model:$('#nativeModelWorkspace'),news:$('#nativeNewsWorkspace')}));
+  else guarded('原生感知卸载',()=>window.CompanionNativePerceptionPage?.unmount?.());
   guarded('华为运动健康',()=>$('#huaweiHealthWorkspace')
     ?window.CompanionHuaweiHealthPage?.mount($('#huaweiHealthWorkspace'))
     :window.CompanionHuaweiHealthPage?.unmount());
@@ -1219,13 +1450,16 @@ function syncStageSpace(){
     const scene=$('#stageScene'),strip=$('#stageFurniture'),body=$('.shell-body');
     if(!scene||!strip||!body||window.CompanionShell?.section||arrangementDraft)return;
     const number=value=>parseFloat(value)||0;
-    const regionStyle=getComputedStyle(scene.parentElement);
+    const region=scene.parentElement,regionStyle=getComputedStyle(region);
+    const bodyStyle=getComputedStyle(body);
     const stripStyle=getComputedStyle(strip),sceneStyle=getComputedStyle(scene);
-    const reserved=scene.getBoundingClientRect().top+window.scrollY
+    const topChrome=(scene.getBoundingClientRect().top-region.getBoundingClientRect().top)+number(bodyStyle.paddingTop);
+    const reserved=topChrome
       +strip.getBoundingClientRect().height+number(regionStyle.rowGap)
       +number(sceneStyle.marginBottom)+number(stripStyle.marginTop)+number(stripStyle.marginBottom)
-      +number(getComputedStyle(body).paddingBottom);
+      +number(bodyStyle.paddingBottom);
     scene.style.setProperty('--shell-stage-chrome',`${Math.ceil(reserved)}px`);
+    window.CompanionHomeSidebar?.syncScrollFade?.();
   });
 }
 
@@ -1326,7 +1560,7 @@ function renderHomeEnvironment(){
   const host=$('[data-home-environment]');
   if(!host||!window.CompanionHomeEnvironment)return;
   if(liteHomeSuspended()){
-    window.CompanionHomeEnvironment.suspend();
+    window.CompanionHomeEnvironment?.suspend?.();
     return;
   }
   const current=product.role();
@@ -1471,7 +1705,8 @@ function render(){
   unmountSetupGuide();
   window.CompanionBackupPage?.unmount();
   window.CompanionStoragePage?.unmount();
- window.CompanionConfigPortPage?.unmount();
+  window.CompanionTuningPage?.unmount();
+  window.CompanionConfigPortPage?.unmount();
   /* Release editor registrations before replacing their DOM. */
   unmountConfigEditors();
   if(arrangementDraft)finishRoomEditor(false);
@@ -1808,10 +2043,10 @@ function refreshHomeCapabilities(){
 function scheduleCard(){return product.scheduleCard();}
 function stateCard(){return product.stateCard();}
 /* 右栏延续 V1 的状态摘要与日程时间线；标题和导航仍由小屋外壳负责。 */
-function sideBand(title,body,action,meta=""){return `<section class="home-band home-side-band"><header class="home-band-head"><h2>${title}</h2>${meta}${action}</header>${body}</section>`;}
+function sideBand(title,body,action,meta="",extraClass=""){const cls=extraClass?`home-band home-side-band ${extraClass}`:'home-band home-side-band';return `<section class="${cls}"><header class="home-band-head"><h2>${title}</h2>${meta}${action}</header>${body}</section>`;}
 function stateAgeMarkup(){const age=product.stateAge?.()||"";return age?`<span class="home-side-age" data-home-state-age>${escapeHTML(age)}</span>`:"";}
 function homeStateBand(){return sideBand('此刻的状态',stateCard(),'<button type="button" class="text-button home-side-action" data-go="life" data-life-target="state">查看与更新</button>',stateAgeMarkup());}
-function homeScheduleBand(){return sideBand('今日安排',`<div data-home-agenda-clock>${scheduleCard()}</div>`,'<button type="button" class="text-button home-side-action" data-shell-furniture="calendar">翻开日历</button>');}
+function homeScheduleBand(){return sideBand('今日安排',`<div data-home-agenda-clock>${scheduleCard()}</div>`,'<button type="button" class="text-button home-side-action" data-shell-furniture="calendar">翻开日历</button>','','home-schedule-band');}
 const observationFilters=[['records','日记与梦境'],['timeline','生活轨迹'],['state','状态变化'],['impact','交互影响']];
 /* 生活观察。
  *
@@ -2169,7 +2404,7 @@ function activatePerceptionTab(destination,{focus=false,scroll=false,modelTab=''
     tab.setAttribute('aria-selected',String(active));
     tab.tabIndex=active?0:-1;
   });
-  if(id==='config-models'&&selectedSubpanel?.id==='perception-detail-model-route'&&['fn','voice','image'].includes(modelTab)){
+  if(id==='config-models'&&selectedSubpanel?.id==='perception-detail-model-route'&&['fn','voice','image','search','laya','pricing','quota'].includes(modelTab)){
     panel.querySelector(`#modelWorkspace [data-model-tab="${modelTab}"]`)?.click();
   }
   window.CompanionPerceptionOverviewPage?.select?.(`${id}${selectedSubpanel?':'+selectedSubpanel.id:''}`,{modelTab,itemId});
@@ -2489,7 +2724,8 @@ const QZONE_CREDENTIAL_SOURCES={runtime:'取自当前 Bot 登录',manual:'取自
 const QZONE_CREDENTIAL_FAILED_STATES=['failed','manual_failed'];
 const QZONE_STATUS_REASONS={qzone_not_installed:'还没有安装',qzone_package_changed:'安装的不是内置的那个版本',
   qzone_not_active:'安装被暂停或丢弃了',qzone_role_disabled:'当前角色没有启用',
-  qzone_consent_missing:'还没有授权任何能力',qzone_grant_missing:'缺少身份授权'};
+  qzone_consent_missing:'还没有授权任何能力',qzone_grant_missing:'缺少身份授权',
+  qzone_conversation_changed:'QQ 空间发布授权属于此私聊的另一个对话'};
 /* 本地结果状态。done/replayed/already/used 都是「这一类动作已经做过了」——
  * 后端在动态引用上记了账，同一个引用再点一次必然被拒，所以按钮要停在那里，
  * 而不是让用户点出一个注定失败的请求。 */
@@ -2506,6 +2742,7 @@ const QZONE_ERRORS={
   qzone_not_active:'这个扩展已被暂停或丢弃，请先在能力目录里恢复。',
   qzone_role_disabled:'当前角色没有启用 QQ 空间。',
   qzone_consent_missing:'这个对象还没有授权任何 QQ 空间能力。',
+  qzone_conversation_changed:'QQ 空间发布授权属于此私聊的另一个对话，请为当前对话授权。',
   qzone_grant_missing:'当前对象缺少 QQ 空间的身份授权。',
   qzone_access_changed:'安装设置已经变化，已重新读取，请再操作一次。',
   capability_operation_unresolved:'上一次安装操作的结果还没有确认，请先核对当前状态。',
@@ -2586,7 +2823,8 @@ function qzoneUsable(status){
 }
 function qzoneCapabilityGranted(status,capability){
   const consented=status?.consented&&typeof status.consented==='object'?status.consented:{};
-  return status?.invoke_granted===true&&consented[capability]===true;
+  return status?.invoke_granted===true&&consented[capability]===true
+    &&(capability!=='qzone.post.publish'||status.publish_granted===true);
 }
 function qzoneAuthorizationComplete(status){
   return QZONE_CAPABILITIES.every(([capability])=>qzoneCapabilityGranted(status,capability));
@@ -2719,8 +2957,11 @@ function qzoneGate(kind){
   if(!status)return {ok:false,reason:'还没有读到 QQ 空间的当前状态。'};
   const capability={feed:'qzone.feed.read',like:'qzone.post.like',
     comment:'qzone.post.comment',publish:'qzone.post.publish'}[kind];
-  if(capability&&!qzoneCapabilityGranted(status,capability))
-    return {ok:false,reason:'当前私聊目标尚未授权这项 QQ 空间能力，请先授权。'};
+  if(capability&&!qzoneCapabilityGranted(status,capability)){
+    const conversationChanged=status.reason==='qzone_conversation_changed';
+    return {ok:false,reason:conversationChanged?QZONE_ERRORS.qzone_conversation_changed
+      :'当前私聊目标尚未授权这项 QQ 空间能力，请先授权。'};
+  }
   const runtime=status.runtime&&typeof status.runtime==='object'?status.runtime:null;
   const settings=runtime?.settings&&typeof runtime.settings==='object'?runtime.settings:{};
   if(!Object.keys(settings).length){
@@ -3084,8 +3325,7 @@ function qzoneCredentialMarkup(credential){
   </div>`;
 }
 function qzoneConsentMarkup(status){
-  const consented=status.consented&&typeof status.consented==='object'?status.consented:{};
-  const granted=QZONE_CAPABILITIES.filter(([id])=>consented[id]===true);
+  const granted=QZONE_CAPABILITIES.filter(([id])=>qzoneCapabilityGranted(status,id));
   const flags=[['已安装',status.installed===true],['包版本一致',status.active===true],
     ['角色已启用',status.role_enabled===true],['身份授权',status.invoke_granted===true]];
   return `<div class="action-qzone-status-row">
@@ -3148,11 +3388,13 @@ function qzoneStateText(status){
   if(status.invoke_granted!==true)return '缺少身份授权';
   const consented=status.consented&&typeof status.consented==='object'?status.consented:{};
   if(!QZONE_CAPABILITIES.some(([id])=>consented[id]===true))return '尚未授权能力';
+  if(consented['qzone.post.publish']===true&&status.publish_granted!==true)return '缺少发布授权';
   return '已启用';
 }
 function qzoneStatusMarkup(status,full){
   const blocked=typeof qzoneStatus()?.runtime?.blocked_reason==='string'&&qzoneStatus().runtime.blocked_reason.trim();
-  const tone=status.installed!==true?'is-off':qzoneUsable(status)&&!blocked?'is-ok':'is-warn';
+  const tone=status.installed!==true?'is-off':qzoneUsable(status)&&qzoneAuthorizationComplete(status)&&!blocked
+    ?'is-ok':'is-warn';
   const reason=QZONE_STATUS_REASONS[status.reason]||'';
   return `<div class="action-qzone-status">
     <p class="action-qzone-state"><span class="action-qzone-chip ${tone}">${escapeHTML(qzoneStateText(status))}</span>`
@@ -3177,11 +3419,13 @@ function qzoneInstallMarkup(installed){
     </div>
   </div>`;
 }
-function qzoneAuthorizationMarkup(){
+function qzoneAuthorizationMarkup(status){
+  const reauthorize=status.reason==='qzone_conversation_changed'||status.reason==='qzone_grant_missing';
+  const label=reauthorize?'为当前对话重新授权':'授权四项能力';
   return `<div class="action-qzone-empty">
-    <p class="action-qzone-empty-copy">${I('shield-check')}<span>当前私聊目标尚未授权 QQ 空间能力。授权会开放读取动态、点赞、回复和发说说；公开动作仍受下方开关控制。</span></p>
+    <p class="action-qzone-empty-copy">${I('shield-check')}<span>为当前对话授权后可读取动态、点赞、回复和发说说。公开动作仍受下方开关控制。</span></p>
     <div class="action-qzone-row">
-      <button class="button small primary" type="button" data-qzone-action="authorize" ${qzoneState.busy?'disabled':''}>${I('shield-check')}<span>${qzoneActing('authorize')?'正在授权…':'授权四项能力'}</span></button>
+      <button class="button small primary" type="button" data-qzone-action="authorize" ${qzoneState.busy?'disabled':''}>${I('shield-check')}<span>${qzoneActing('authorize')?'正在授权…':label}</span></button>
     </div>
   </div>`;
 }
@@ -3480,7 +3724,7 @@ function qzoneBody(){
   return `${qzoneNoticeMarkup()}
     ${qzoneBlockedMarkup()}
     ${qzoneStatusMarkup(status,usable||installed)}
-    ${usable?(qzoneAuthorizationComplete(status)?'':qzoneAuthorizationMarkup()):qzoneInstallMarkup(installed)}
+    ${usable?(qzoneAuthorizationComplete(status)?'':qzoneAuthorizationMarkup(status)):qzoneInstallMarkup(installed)}
     ${installed?qzoneSuggestionBlockMarkup():''}
     ${installed?qzoneConfigMarkup():''}
     ${usable?qzoneFeedBlockMarkup(qzoneGate('feed'),qzoneGate('like'),qzoneGate('comment')):''}
@@ -3909,7 +4153,7 @@ function activateExpressionModule(id,{focus=false}={}){
   /* 旧的「节奏时机」链接仍可打开，但它归入文字页的分段设置，
      页面不再为同一组分段控件保留第二个入口。 */
   if(id==='expression-timing')id='expression-text';
-  const tabs=$$('[data-expression-module]');
+  const tabs=$$('[role="tab"][data-expression-module]');
   const target=tabs.find(tab=>tab.dataset.expressionModule===id);
   const panel=document.getElementById(`expression-panel-${id}`);
   if(!target||!panel)return false;
@@ -4033,14 +4277,14 @@ const SELF_PROFILE_SECTIONS=[
 ];
 /* 档案章节的页眉说明：章节切换时由 selectSelfProfileSection 就地更新。 */
 const SELF_CHAPTER_COPY={
-  identity:['01 / IDENTITY','身份','姓名、种族、生日、年龄感、职业与关键经历。写在这里的设定会进入新对话，并在同角色的窗口共享。'],
-  appearance:['02 / APPEARANCE','外貌','发型、瞳色、服饰与能稳定辨认角色的识别点；图像识别线索用于头像、截图和水印。'],
-  personality:['03 / PERSONALITY','性格','性格描述、日常习惯与稳定反应；写得越具体，角色在陌生场景里越不容易走样。'],
-  voice:['04 / VOICE','口吻','自称、说话方式、情绪表达与口吻示例；这些是表达参考，不会覆盖原人格和边界。'],
-  motivations:['05 / MOTIVATION','动机','重视的事、核心欲望、长期目标与爱好；用来解释角色为什么做选择。'],
-  boundaries:['06 / BOUNDARY','边界','互动边界与禁忌。它们优先于习惯和表达偏好，不被群聊里的临时要求覆盖。'],
-  world:['07 / WORLD','世界','角色所在的世界、时代、基调与场景；世界知识用于理解设定，不替代现实事实。'],
-  expression_learning:['08 / EXPRESSION','表达学习范围','限定从哪些私聊/群聊与对象学习表达；只影响表达样本，不改变身份、关系和授权。'],
+  identity:['第 01 章','基础身份','姓名、种族、生日、年龄感、职业与关键经历。写在这里的设定会进入新对话，并在同角色的窗口共享。'],
+  appearance:['第 02 章','外貌与识别','发型、瞳色、服饰与能稳定辨认角色的识别点；图像识别线索用于头像、截图和水印。'],
+  personality:['第 03 章','性格与习惯','性格描述、日常习惯与稳定反应；写得越具体，角色在陌生场景里越不容易走样。'],
+  voice:['第 04 章','表达口吻','自称、说话方式、情绪表达与口吻示例；这些是表达参考，不会覆盖原人格和边界。'],
+  motivations:['第 05 章','内在动机','重视的事、核心欲望、长期目标与爱好；用来解释角色为什么做选择。'],
+  boundaries:['第 06 章','互动边界','互动边界与禁忌。它们优先于习惯和表达偏好，不被群聊里的临时要求覆盖。'],
+  world:['第 07 章','世界与场景','角色所在的世界、时代、基调与场景；世界知识用于理解设定，不替代现实事实。'],
+  expression_learning:['第 08 章','表达学习范围','限定从哪些私聊或群聊对象学习表达；只影响表达样本，不改变身份、关系和授权。'],
 };
 function selfChapterIntroMarkup(section){
   const [kicker,title,detail]=SELF_CHAPTER_COPY[section]||SELF_CHAPTER_COPY.identity;
@@ -4180,7 +4424,7 @@ function renderMaintenancePageOriginal(){
     <section class="content-panel" aria-labelledby="reply-diagnostics-heading"><h3 id="reply-diagnostics-heading">当前会话的回复诊断</h3>
       <div id="replyDiagnosticsWorkspace">${consoleLoading('正在打开回复诊断…')}</div></section></div>`;
   if(maintenancePane==='patrol')return `<div class="maintenance-page"><nav class="maint-subnav" aria-label="治理与维护二级导航"><button type="button" data-go="manage" data-manage="maintenance">返回运行诊断</button><button type="button" aria-current="page">每日巡视</button></nav><section id="roleStateWorkspace" data-state-section="patrol" aria-label="每日巡视维护设置"></section></div>`;
-  return `<div class="maintenance-page"><div class="maintenance-settings-entry"><button class="button small" type="button" data-maint-open-patrol>${I('clipboard-check')}每日巡视设置</button></div><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section></div>`;
+  return `<div class="maintenance-page"><section id="maintenanceWorkspace" aria-label="运行诊断与排障"></section></div>`;
 }
 function renderExpressionLearning(){
   return `<section id="expressionWorkspace" aria-label="表达学习设置">${consoleLoading('正在读取表达学习设置…')}</section>`;
@@ -4234,10 +4478,98 @@ function outputConfigView(kind,overrides={}){
   const definition=window.CompanionConfigEditors?.spec?.[kind]||{};
   return {note:'',navigationLimit:0,helps:Object.fromEntries(Object.keys(definition.helps||{}).map(key=>[key,''])),...overrides};
 }
+let learningPolicyDockCleanup=null;
 function unmountConfigEditors(){
+  if(learningPolicyDockCleanup){learningPolicyDockCleanup();learningPolicyDockCleanup=null;}
   for(const mount of configEditorMounts)mount?.unmount?.();
   configEditorMounts=[];
   roleProfileConfigMount=null;
+}
+function mountLearningPolicyDock(){
+  const dock=$('#learningPolicySaveDock');
+  if(!dock)return;
+  const groups=new Set(['role.growth.skills','expression.learning']);
+  let busy=false,inner=null,countEl=null,namesEl=null,discardBtn=null,saveBtn=null;
+  const dirtyPolicies=()=>(window.CompanionWorkbench?.dirtyEditors?.()||[]).filter(item=>groups.has(item.group));
+  const ensureInner=()=>{
+    if(inner&&inner.parentNode===dock)return;
+    const wrap=document.createElement('div');
+    wrap.className='learning-policy-dock-inner';
+    const copy=document.createElement('div');
+    copy.className='learning-policy-dock-copy';
+    const dot=document.createElement('span');
+    dot.className='learning-policy-dock-dot';
+    dot.setAttribute('aria-hidden','true');
+    countEl=document.createElement('strong');
+    namesEl=document.createElement('span');
+    copy.appendChild(dot);copy.appendChild(countEl);copy.appendChild(namesEl);
+    const actions=document.createElement('div');
+    actions.className='learning-policy-dock-actions';
+    discardBtn=document.createElement('button');
+    discardBtn.type='button';discardBtn.className='button small';
+    discardBtn.dataset.policyDock='discard';discardBtn.textContent='放弃修改';
+    saveBtn=document.createElement('button');
+    saveBtn.type='button';saveBtn.className='button small primary';
+    saveBtn.dataset.policyDock='save';
+    actions.appendChild(discardBtn);actions.appendChild(saveBtn);
+    wrap.appendChild(copy);wrap.appendChild(actions);
+    dock.textContent='';
+    dock.appendChild(wrap);
+    inner=wrap;
+  };
+  const sync=()=>{
+    if(!dock.isConnected)return;
+    const dirty=dirtyPolicies();
+    if(!dirty.length&&!busy){
+      dock.hidden=true;
+      dock.classList.remove('is-visible');
+      if(inner){
+        inner.remove?.();
+        dock.textContent='';
+        inner=countEl=namesEl=discardBtn=saveBtn=null;
+      }
+      return;
+    }
+    ensureInner();
+    const count=dirty.reduce((sum,item)=>sum+(Array.isArray(item.fields)?item.fields.length:0),0);
+    const names=dirty.map(item=>item.title).join('、');
+    if(countEl)countEl.textContent=busy?'正在保存修改…':`已修改 ${count||dirty.length} 项`;
+    if(namesEl){namesEl.textContent=names;namesEl.hidden=!names;}
+    if(discardBtn)discardBtn.disabled=busy;
+    if(saveBtn){
+      saveBtn.textContent=busy?'保存中…':dirty.length>1?'保存全部更改':'保存更改';
+      saveBtn.disabled=busy;
+    }
+    dock.hidden=false;
+    dock.classList.add('is-visible');
+  };
+  const onClick=async event=>{
+    const btn=event.target?.closest?.('[data-policy-dock]');
+    if(!btn||busy)return;
+    const action=btn.dataset.policyDock;
+    const targets=dirtyPolicies();
+    if(!targets.length){sync();return;}
+    if(action==='discard'){
+      for(const item of targets)item.discard?.();
+      sync();
+      return;
+    }
+    if(action==='save'){
+      busy=true;sync();
+      try{
+        for(const item of targets)await item.save?.();
+      }finally{
+        busy=false;sync();
+      }
+    }
+  };
+  dock.addEventListener('click',onClick);
+  window.addEventListener('companion:workbench-state',sync);
+  sync();
+  learningPolicyDockCleanup=()=>{
+    dock.removeEventListener('click',onClick);
+    window.removeEventListener('companion:workbench-state',sync);
+  };
 }
 function renderConfigEditors(){
   unmountConfigEditors();
@@ -4288,15 +4620,33 @@ function renderConfigEditors(){
      与私聊默认权限同页，缺挂载点会让这组字段在页面上完全点不到。 */
   if($('#relayConfigWorkspace'))configEditorMounts.push(mountConfigEditor('relayConfigWorkspace',['relay']));
   if($('#growthConfigWorkspace'))configEditorMounts.push(mountConfigEditor('growthConfigWorkspace',['role.growth.skills'],{
-    'role.growth.skills':outputConfigView('role.growth.skills',{title:'技能与日程影响',presentation:'journal',
+    'role.growth.skills':{
+      title:'技能与日程影响',
+      note:'按角色保存，控制技能成长提案、自定义领域及排定日程时的参考权重。',
+      scopeNote:'全会话共享',
+      presentation:'policy',
+      navigationLimit:0,
+      resetKey:'reset',
       labels:{enabled:'启用技能域',custom_skills:'自定义技能域',schedule_influence_strength:'日程影响强度'},
-      inputs:{custom_skills:'word-list'},listFields:{custom_skills:{maxItems:8,maxLength:24}},
-    }),
+      helps:{schedule_influence_strength:'决定已激活的技能与成长目标在排定每日日程时的参考强度。'},
+      inputs:{custom_skills:'word-list'},
+      listFields:{custom_skills:{maxItems:8,maxLength:24,trim:true,placeholder:'输入技能领域后按 Enter 添加…'}},
+    },
   }));
   if($('#expressionLearningConfigWorkspace'))configEditorMounts.push(mountConfigEditor(
     'expressionLearningConfigWorkspace',['expression.learning'],{
-      'expression.learning':outputConfigView('expression.learning',{presentation:'journal',navigationLimit:0}),
+      'expression.learning':{
+        title:'表达学习策略',
+        note:'按角色保存，控制表达学习强度、采样门槛与每轮回复中的规则注入上限。',
+        scopeNote:'全会话共享',
+        presentation:'policy',
+        navigationLimit:0,
+        resetKey:'reset',
+        segmentedChoices:['learning_mode'],
+        helps:{learning_mode:'轻量更克制，均衡适合日常，深入会更积极归纳语气与句式。'},
+      },
     }));
+  if($('#learningPolicySaveDock'))mountLearningPolicyDock();
   if($('#knowledgeConfigWorkspace'))configEditorMounts.push(mountConfigEditor('knowledgeConfigWorkspace',['knowledge'],{
     knowledge:{sectionIds:['import','inject'],presentation:'journal',navigationLimit:0}
   }));
@@ -4347,9 +4697,7 @@ function renderConfigEditors(){
       'device.phone':{navigationLimit:0,onStatus:status=>setup?.phoneSetup?.syncStatus(status)}
     });
     if(editor)configEditorMounts.push(editor);
-    const role=product.role();
-    const configApi=role?.config_api||(role?.reply_api?.endsWith('/reply')?role.reply_api.slice(0,-6)+'/config':'');
-    window.CompanionPhoneSetup?.mount(setup,{editor,configApi});
+    window.CompanionPhoneSetup?.mount(setup,{editor});
   }
    /* proactive.contact（160 项、四层）同样长期是「编辑器与声明都在、却没有挂载点」
       的缺口——它连编辑器与声明都没有。主动联系页保留完整直接配置；感知页按来源
@@ -4373,32 +4721,74 @@ function renderConfigEditors(){
   }
 }
 document.addEventListener('companion:role-profile-updated',()=>roleProfileConfigMount?.read?.());
+const PERSONA_HUB_MODES=[
+  {id:'questionnaire',label:'规范人格',kicker:'结构化核对',icon:'notebook-pen',
+    summary:'按字段整理、补齐已有设定，逐项审核后保存底稿。',
+    steps:['选人格或粘贴文本','按字段核对并选强度','生成基础稿审核保存']},
+  {id:'create',label:'创建人格',kicker:'从零共创',icon:'sparkles',
+    summary:'从一个想法出发，通过五阶段对话聊出性格、经历与说话方式。',
+    steps:['选模型并说出想法','五阶段推敲角色细节','整理成稿保存或复制']},
+  {id:'optimize',label:'拟人优化',kicker:'基于现有人设',icon:'sliders-horizontal',
+    summary:'载入现有人设，围绕“哪里不像”逐段微调，保留原来的她。',
+    steps:['载入人设指出痛点','逐段优化性格与口吻','对照原文确认后保存']},
+];
+function personaGuideStepsMarkup(mode){
+  const item=PERSONA_HUB_MODES.find(entry=>entry.id===mode)||PERSONA_HUB_MODES[0];
+  return item.steps.map((step,index)=>`<li><span>0${index+1}</span><p>${step}</p></li>`).join('');
+}
+function syncPersonaModeUI(mode){
+  if(!PERSONA_MODE_IDS.includes(mode))return;
+  document.querySelectorAll('[role="tab"][data-persona-recreation]').forEach(button=>{
+    const active=button.dataset.personaRecreation===mode;
+    button.classList.toggle('is-active',active);
+    button.setAttribute('aria-selected',String(active));
+    button.setAttribute('tabindex',active?'0':'-1');
+    const badge=button.querySelector('.persona-mode-current');
+    if(badge)badge.textContent=active?'当前':'';
+  });
+  document.querySelectorAll('[data-persona-switch]').forEach(button=>{
+    const active=button.dataset.personaSwitch===mode;
+    button.classList.toggle('is-active',active);
+    button.setAttribute('aria-pressed',String(active));
+  });
+  const panel=document.getElementById('persona-workspace-panel');
+  if(panel)panel.setAttribute('aria-labelledby','persona-mode-'+mode);
+  const stepsEl=document.getElementById('persona-guide-steps');
+  if(stepsEl)stepsEl.innerHTML=personaGuideStepsMarkup(mode);
+}
+function switchPersonaMode(mode,focusSelector){
+  if(!PERSONA_MODE_IDS.includes(mode))return;
+  personaRecreationMode=mode;
+  savePersonaRecreationMode(mode);
+  paintPanel();
+  product.mountWorkspace();
+  if(focusSelector)requestAnimationFrame(()=>document.querySelector(focusSelector)?.focus({preventScroll:true}));
+}
 function renderPersonaPage(){
-  const modes=[
-    {id:'questionnaire',label:'规范人格',kicker:'结构化核对',icon:'notebook-pen',
-      summary:'把已有设定按字段整理、补齐、校对，生成可保存的底稿。',
-      best:'适合：已有完整人设，想统一格式或补齐字段。',
-      steps:['选择 AstrBot 人格，或粘贴一份人格文本。','按字段核对并选择整理强度。','生成基础稿，审核后保存版本。']},
-    {id:'create',label:'创建人格',kicker:'从零共创',icon:'sparkles',
-      summary:'从一个想法开始，和助手逐步聊出性格、经历、关系与说话方式。',
-      best:'适合：还没有完整人设，或想重新设计一个角色。',
-      steps:['选一个模型，可以直接说出一个念头。','按五个阶段推敲，随时让助手给方向。','整理成稿，保存草稿或复制到 AstrBot。']},
-    {id:'optimize',label:'拟人优化',kicker:'基于现有人设',icon:'sliders-horizontal',
-      summary:'选一份现有人设，带着“哪里不像”逐段推敲，保留原来的她。',
-      best:'适合：已有人设，但说话、反应或关系处理不够像。',
-      steps:['载入现有人设，指出最想改的地方。','围绕身份、性格、说话方式逐段优化。','对照原文确认，再保存或复制正文。']},
-  ];
-  const current=modes.find(mode=>mode.id===personaRecreationMode)||modes[0];
+  const current=PERSONA_HUB_MODES.find(mode=>mode.id===personaRecreationMode)||PERSONA_HUB_MODES[0];
   const workspace=current.id==='questionnaire'?product.workspace('persona'):product.workspace('designer',current.id);
-  const cards=modes.map(mode=>{
+  const quickTabs=PERSONA_HUB_MODES.map(mode=>{
     const active=mode.id===current.id;
-    return `<button type="button" role="tab" id="persona-mode-${mode.id}" class="persona-mode-card${active?' is-active':''}" data-persona-recreation="${mode.id}" aria-selected="${active}" aria-controls="persona-workspace-panel"><span class="persona-mode-icon">${I(mode.icon)}</span><span class="persona-mode-copy"><small>${mode.kicker}</small><strong>${mode.label}</strong><span>${mode.summary}</span><em>${mode.best}</em></span><span class="persona-mode-current" aria-hidden="true">${active?'当前':''}</span></button>`;
+    return `<button type="button" class="persona-bar-tab${active?' is-active':''}" data-persona-switch="${mode.id}" aria-pressed="${active}">${I(mode.icon)}<span>${mode.label}</span></button>`;
   }).join('');
-  const steps=current.steps.map((step,index)=>`<li><span>0${index+1}</span><p>${step}</p></li>`).join('');
+  const cards=PERSONA_HUB_MODES.map(mode=>{
+    const active=mode.id===current.id;
+    return `<button type="button" role="tab" id="persona-mode-${mode.id}" class="persona-mode-card${active?' is-active':''}" data-persona-recreation="${mode.id}" aria-selected="${active}" tabindex="${active?'0':'-1'}" aria-controls="persona-workspace-panel"><span class="persona-mode-icon">${I(mode.icon)}</span><span class="persona-mode-copy"><span class="persona-mode-title"><strong>${mode.label}</strong><small>${mode.kicker}</small></span><span class="persona-mode-summary">${mode.summary}</span></span><span class="persona-mode-current" aria-hidden="true">${active?'当前':''}</span></button>`;
+  }).join('');
   return `<div class="persona-hub">
-    <header class="persona-hub-head"><div class="persona-hub-title"><span class="persona-hub-mark">${I('notebook-pen')}</span><div><p class="persona-hub-kicker">角色 · 人格</p><h2>人格处理</h2><p>按你手上有多少设定选择入口。三种方式共用同一个角色，先产出可核对的底稿/草稿，不会直接覆盖 AstrBot 人设。</p></div></div><span class="persona-hub-badge">三种方式 · 一个角色</span></header>
+    <header class="persona-hub-bar" aria-label="人格处理导航">
+      <div class="persona-hub-bar-lead">
+        <button type="button" class="persona-hub-back" data-self-pane="profile">${I('arrow-left')}<span>返回自我页</span></button>
+        <span class="persona-hub-divider" aria-hidden="true"></span>
+        <div class="persona-hub-bar-title"><h2>人格处理</h2><span class="persona-hub-role">${roleName()}</span></div>
+      </div>
+      <div class="persona-bar-switch" role="group" aria-label="快捷切换人格处理方式">${quickTabs}</div>
+    </header>
     <div class="persona-mode-grid" role="tablist" aria-label="人格处理方式">${cards}</div>
-    <section class="persona-guide" aria-live="polite"><div class="persona-guide-copy"><span class="persona-guide-kicker">当前路径 · ${current.kicker}</span><h3>${current.label}</h3><p>${current.summary}</p><small>${current.best}</small></div><ol class="persona-steps">${steps}</ol><details class="persona-helper"><summary>不知道选哪个？</summary><p>已有完整人格文本、想按字段核对 → 规范人格；只有零散想法、想从零聊出来 → 创建人格；已有人设、但说话或反应不够像 → 拟人优化。</p><p class="persona-helper-note">创建人格与拟人优化共用同一套 5 阶段共创，规范人格是 5 步结构化审核；三种入口都不会直接覆盖 AstrBot 人设，切换入口也不会丢已有草稿。</p></details></section>
+    <section class="persona-guide" aria-live="polite">
+      <ol class="persona-steps" id="persona-guide-steps">${personaGuideStepsMarkup(current.id)}</ol>
+      <details class="persona-helper"><summary>怎么选？</summary><div class="persona-helper-body"><p>已有完整文本、想按字段校对 → <strong>规范人格</strong>；只有想法、想从零聊出来 → <strong>创建人格</strong>；已有人设、但口吻不像 → <strong>拟人优化</strong>。</p><p class="persona-helper-note">三种入口都只产出可核对的底稿/草稿，不会直接覆盖当前 AstrBot 线上人设。</p></div></details>
+    </section>
     <section class="persona-workspace" id="persona-workspace-panel" role="tabpanel" aria-labelledby="persona-mode-${current.id}">${workspace}</section>
   </div>`;
 }
@@ -4406,13 +4796,10 @@ document.addEventListener('companion:persona-mode-change',event=>{
   const mode=event.detail?.mode;
   if(!['create','optimize'].includes(mode))return;
   personaRecreationMode=mode;
+  savePersonaRecreationMode(mode);
   // A restored draft already lives in the iframe. Update the entry without
   // remounting it and interrupting the restore operation.
-  document.querySelectorAll('[data-persona-recreation]').forEach(button=>{
-    const active=button.dataset.personaRecreation===mode;
-    button.classList.toggle('is-active',active);
-    button.setAttribute('aria-pressed',String(active));
-  });
+  syncPersonaModeUI(mode);
 });
 function renderHostWorkspace(){return product.workspace("host");}
 function renderAppearancePageOriginal(){
@@ -4498,8 +4885,8 @@ const allFunctionsGroups=[
     ['maintenance','settings-2','治理与维护','运行诊断、缓存、效率与巡护',[
       ['诊断','diagnostics'],['缓存','cache'],['效率','efficiency'],['最近','recent'],
       ['提示词','prompts'],['巡护','patrol']]],
-    ['data','database','资料与维护','存储、备份与迁移',[
-      ['存储','storage'],['备份','backup'],['迁移','migration']]],
+    ['data','database','资料与维护','存储、性能调优、备份与迁移',[
+      ['存储','storage'],['性能调优','tuning'],['备份','backup'],['迁移','migration']]],
   ]],
 ];
 function renderAllFunctionsPage(){
@@ -4508,28 +4895,12 @@ function renderAllFunctionsPage(){
      而宿主给插件页的 asset token 只有 60 秒有效期，晚一点打开就只剩 Token 过期。 */
   return renderAllFeatureBoard();
 }
-function filterAllFunctions(value){
-  const query=normalizeSearchText(value).trim();
-  let visible=0;
-  document.querySelectorAll?.('.all-function-fold').forEach(section=>{
-    let shown=0;
-    section.querySelectorAll?.('.all-function-card').forEach(card=>{
-      const hit=!query||(card.dataset.allSearch||'').includes(query);
-      card.hidden=!hit;
-      if(hit)shown+=1;
-    });
-    section.hidden=shown===0;
-    if(query)section.open=true;
-    visible+=shown;
-  });
-  const count=document.querySelector?.('[data-all-filter-count]');
-  if(count)count.textContent=query?`${visible} 个入口`:'';
-}
-/* 全部功能：以 config-editor.js 为单一文案真源，收录配置总线的全部真实布尔开关，
-   按 V2 功能领域归组，复合键索引避免重名覆盖；行内切换、按作用域分流保存，
-   复杂配置仍点击进入对应完整配置详情。 */
+/* 全部功能：以 config-editor.js 与各专题模块为文案真源，收录配置总线的全部真实布尔开关
+   及常用专题/全局核心布尔开关，按 V2 功能领域归组，复合键索引避免重名覆盖；
+   配置总线开关支持行内切换与按作用域分流保存，专题开关展示实时状态并一键直达编辑。 */
 const allFeatureDomainOrder=[
   '跨窗口与跨群递话',
+  '表达、语音与平台互动',
   '群聊参与与行为',
   '日记、睡眠与休息',
   '生活节奏与防打扰',
@@ -4543,34 +4914,42 @@ const allFeatureDomainOrder=[
 ];
 const allFeatureDomainNotes={
   '跨窗口与跨群递话':'跨私聊与群聊向外递话、接收他人递话与发送前确认规则。',
+  '表达、语音与平台互动':'文字分段与表达风格、语音朗读总闸与戳一戳互动回应开关。',
   '群聊参与与行为':'群聊话题线、氛围参考、主动插话、复读处理与互动习惯学习。',
-  '日记、睡眠与休息':'每日日记、角色作息入睡、休息时段回复判定与书架阅读。',
+  '日记、睡眠与休息':'每日日记、角色状态与作息入睡、休息时段回复判定与书架阅读。',
   '生活节奏与防打扰':'忙碌时回复顺延，以及主动联系总闸、节律、免打扰与各类契机开关。',
   'QQ 空间互动':'QQ 空间动态点赞、评论回复、说说发布、生活说说与各主题条件开关。',
   '图像、穿搭与创作':'对话生图与群图审核、角色参考图、衣柜穿搭与原生创作。',
-  '学习与成长':'私聊与群聊表达学习、样本复核及技能成长模拟。',
+  '学习与成长':'私聊与群聊表达学习、记忆整理策略、每日复盘及技能成长模拟。',
   '用户关系与准入':'熟人卡、跨窗口在场、新用户默认权限与未绑定陌生号婉拒。',
-  '理解、知识与感知':'网页链接理解、撤回原文转写、屏幕解读及世界知识与成员资料注入。',
-  '全局检索与预算':'插件安装全局的表情检索策略与每日 Token 软限额总闸。',
+  '理解、知识与感知':'图片/视频/文件/网页理解、撤回转写、屏幕解读、历法感知、手机操作授权与世界知识。',
+  '全局检索与预算':'插件安装全局的表情检索策略、性能模式、自动备份与每日模型预算总闸。',
   '其他功能':'来自配置但暂未归入固定分组的开关。',
 };
 const allFeatureDomainSections={
   '跨窗口与跨群递话':['relay'],
-  '群聊参与与行为':['group_participation'],
-  '日记、睡眠与休息':['life','library'],
-  '生活节奏与防打扰':['busy_gate','proactive.contact'],
+  '表达、语音与平台互动':['reply_expression','host_voice_poke'],
+  '群聊参与与行为':['group_participation','reply_group_decision'],
+  '日记、睡眠与休息':['life','library','role_state_extra'],
+  '生活节奏与防打扰':['busy_gate','proactive.contact','reply_private_decision'],
   'QQ 空间互动':['qzone'],
   '图像、穿搭与创作':['image.output','image_review','quota','photo.reference','wardrobe','content.authoring'],
-  '学习与成长':['expression.learning','role.growth.skills'],
+  '学习与成长':['expression.learning','role.growth.skills','memory_extra','self_review_extra'],
   '用户关系与准入':['person','private_access','private_access_installation','role_profile','relationship_profile'],
-  '理解、知识与感知':['web_understanding','recall','screen','knowledge'],
-  '全局检索与预算':['reaction','budget'],
+  '理解、知识与感知':['web_understanding','recall','screen','knowledge','device.phone','reply_understanding','perception_native_extra','host_forward_extra'],
+  '全局检索与预算':['reaction','budget','plugin_global_extra'],
 };
 const allFeatureDomainOf=Object.fromEntries(
   Object.entries(allFeatureDomainSections).flatMap(([domain,sections])=>sections.map(section=>[section,domain]))
 );
 const ALL_FEATURE_INSTALLATION_SECTIONS=new Set(['proactive.contact','reaction','budget','private_access_installation']);
-const allFeaturesState={roleKey:'',ticket:0,loading:false,loaded:false,attempted:false,error:'',notice:'',sections:{},endpoints:{},draft:{},saving:false,domain:'all',status:'all'};
+const ALL_FEATURE_NATIVE_EXTENSIONS=[
+  {id:'game',name:'游戏棋桌',icon:'dices',desc:'聊天内游戏、网页房间与棋类引擎',defaultBoolCount:27,detail:'cap-game'},
+  {id:'live',name:'直播与表演',icon:'mic-vocal',desc:'VTube Studio、Live2D、OBS 与字幕表演',defaultBoolCount:59,detail:'cap-live'},
+  {id:'reality',name:'现实触及',icon:'radio-tower',desc:'本机语音叫醒、摄像头、米家家居与手机端',defaultBoolCount:19,detail:'cap-reality'},
+  {id:'together',name:'一起房间',icon:'phone',desc:'实时语音房间、一起看视频与一起读小说',defaultBoolCount:17,detail:'cap-together'},
+];
+const allFeaturesState={roleKey:'',ticket:0,loading:false,loaded:false,attempted:false,error:'',notice:'',sections:{},endpoints:{},draft:{},extraRows:[],extensionsMeta:[],saving:false,domain:'all',status:'all',query:''};
 function pluginRelativePath(path){
   const prefix='/astrbot_plugin_private_companion/';
   return typeof path==='string'&&path.startsWith(prefix)?path.slice(prefix.length):'';
@@ -4632,6 +5011,7 @@ function allFeatureRows(section,sectionName=''){
       endpoint,
       isInstallation,
       scopeLabel:isInstallation?'所有角色共用':'当前角色/窗口',
+      editable:true,
     };
   });
 }
@@ -4640,7 +5020,19 @@ function allFeatureIndex(){
   for(const [name,section] of Object.entries(allFeaturesState.sections||{})){
     for(const row of allFeatureRows(section,name))index[row.key]=row;
   }
+  for(const row of (allFeaturesState.extraRows||[]))index[row.key]=row;
   return index;
+}
+function allFeatureGroupHeaderLinks(domain,sections){
+  const links=[];
+  if(domain==='跨窗口与跨群递话'&&Object.hasOwn(sections,'relay')){
+    links.push({
+      label:'递话目标与规则',
+      title:'私聊目标、群聊白名单、确认、字数与成员权限',
+      attrs:'data-go="manage" data-manage="identity-access" data-page-anchor="identity-relay"',
+    });
+  }
+  return links;
 }
 function allFeatureBoardGroups(){
   const sections=allFeaturesState.sections||{};
@@ -4660,19 +5052,18 @@ function allFeatureBoardGroups(){
     const target=buckets.get(domain)||buckets.get('其他功能');
     target.push(...allFeatureRows(sections[name],name));
   }
-  if(Object.hasOwn(sections,'relay')){
-    buckets.get('跨窗口与跨群递话').push({
-      key:'relay.relay-settings',
-      field:'relay-settings',
-      name:'relay',
-      label:'递话目标与规则',
-      help:'私聊目标、群聊白名单、确认、字数与成员权限',
-      scopeLabel:'当前角色/窗口',
-      link:true,
-    });
+  for(const extra of (allFeaturesState.extraRows||[])){
+    const domain=extra.domain||allFeatureDomainOf[extra.name]||'其他功能';
+    const target=buckets.get(domain)||buckets.get('其他功能');
+    target.push(extra);
   }
   return allFeatureDomainOrder
-    .map(domain=>({domain,note:allFeatureDomainNotes[domain]||'',rows:buckets.get(domain)||[]}))
+    .map(domain=>({
+      domain,
+      note:allFeatureDomainNotes[domain]||'',
+      headerLinks:allFeatureGroupHeaderLinks(domain,sections),
+      rows:buckets.get(domain)||[],
+    }))
     .filter(group=>group.rows.length>0);
 }
 function allFeatureDirty(group,field,value){
@@ -4704,17 +5095,161 @@ function updateAllFeatureSaveState(){
   button.disabled=allFeaturesState.saving||count===0;
   button.textContent=allFeaturesState.saving?'正在保存…':count?`保存更改（${count}）`:'保存更改';
 }
+function extractDedicatedAllFeatureRows({replyPayload,statePayload,memoryPayload,perceptionPayload,hostOptionsPayload,selfReviewPayload,catalogPayload}){
+  const extras=[];
+  const seen=new Set();
+  const pushRow=(row)=>{
+    if(!row?.key||seen.has(row.key))return;
+    seen.add(row.key);
+    extras.push(row);
+  };
+  /* 1. 表达与回复 + 媒体理解 + 决策 (reply_api: {settings, configuration_token, ...}) */
+  if(replyPayload?.settings&&typeof replyPayload.settings==='object'){
+    const replyFields=replyPayload.fields&&typeof replyPayload.fields==='object'?replyPayload.fields:null;
+    const metaByField=new Map((window.CompanionReplyPage?.searchEntries?.()||[]).map(item=>[item.field,item]));
+    const understandingSections=new Set(['media_permissions','context_image','native_image','image_narration','video_narration','file_understanding','forwards']);
+    const groupDecisionSections=new Set(['wakeup_direct','wakeup_interest','wakeup_members','group_continuation','wakeup_cold_group','wakeup_fatigue','group_air_guard','group_content_safety']);
+    const privateDecisionSections=new Set(['private_debounce','silence_policy','private_closing']);
+    for(const [field,rawValue] of Object.entries(replyPayload.settings)){
+      if(replyFields&&replyFields[field]?.kind!=='boolean')continue;
+      if(typeof rawValue!=='boolean')continue;
+      const info=metaByField.get(field);
+      if(!info?.label)continue;
+      const domain=understandingSections.has(info.section)?'理解、知识与感知'
+        :groupDecisionSections.has(info.section)?'群聊参与与行为'
+        :privateDecisionSections.has(info.section)?'生活节奏与防打扰'
+        :'表达、语音与平台互动';
+      pushRow({
+        key:`reply.${field}`,name:'reply_expression',field,domain,
+        label:info.label,help:info.help||`${info.sectionTitle||'表达与回复'}专题开关`,
+        groupTitle:info.sectionTitle||'表达与回复',
+        scopeLabel:'表达/理解专题',sourceTag:'专题页',
+        value:Boolean(rawValue),editable:false,
+        jumpEntry:info,
+      });
+    }
+  }
+  /* 2. 角色状态与日程 (state_api) */
+  if(statePayload?.settings&&typeof statePayload.settings==='object'){
+    const stateEntries=window.CompanionStateMaintenance?.searchEntries?.()||[];
+    for(const info of stateEntries){
+      if(!(info.field in statePayload.settings)||typeof statePayload.settings[info.field]!=='boolean')continue;
+      pushRow({
+        key:`role_state.${info.field}`,name:'role_state_extra',field:info.field,
+        domain:info.field.includes('weather')?'理解、知识与感知':'日记、睡眠与休息',
+        label:info.label,help:info.help||`${info.sectionTitle||'角色状态'}专题开关`,
+        groupTitle:info.sectionTitle||'角色状态',
+        scopeLabel:'角色状态专题',sourceTag:'专题页',
+        value:Boolean(statePayload.settings[info.field]),editable:false,
+        jumpEntry:info,
+      });
+    }
+  }
+  /* 3. 原生感知 (perception_native_api) */
+  if(perceptionPayload&&typeof perceptionPayload==='object'){
+    const envSet=perceptionPayload.environment?.settings||{};
+    const modelSet=perceptionPayload.model?.settings||{};
+    const newsSet=perceptionPayload.news?.settings||{};
+    const percEntries=window.CompanionNativePerceptionPage?.searchEntries?.()||[];
+    for(const info of percEntries){
+      const rawVal=info.field in modelSet?modelSet[info.field]
+        :info.field in newsSet?newsSet[info.field]
+        :info.field in envSet?envSet[info.field]:undefined;
+      if(typeof rawVal!=='boolean')continue;
+      pushRow({
+        key:`perception_native.${info.field}`,name:'perception_native_extra',field:info.field,
+        domain:'理解、知识与感知',label:info.label,help:info.help||`${info.sectionTitle||'感知'}专题开关`,
+        groupTitle:info.sectionTitle||'感知',scopeLabel:'感知专题',sourceTag:'专题页',
+        value:Boolean(rawVal),editable:false,jumpEntry:info,
+      });
+    }
+  }
+  /* 4. 记忆整理 (memory_api/settings: {fields, values}) */
+  const memValues=memoryPayload?.values||memoryPayload?.settings;
+  if(memValues&&typeof memValues==='object'){
+    const memFields=memoryPayload.fields&&typeof memoryPayload.fields==='object'?memoryPayload.fields:null;
+    const memEntries=new Map((window.CompanionMemorySettingsSection?.searchEntries?.()||[]).map(item=>[item.field,item]));
+    for(const [field,rawValue] of Object.entries(memValues)){
+      if(memFields&&memFields[field]?.kind!=='boolean')continue;
+      if(typeof rawValue!=='boolean')continue;
+      const info=memEntries.get(field);
+      if(!info?.label)continue;
+      pushRow({
+        key:`memory_settings.${field}`,name:'memory_extra',field,domain:'学习与成长',
+        label:info.label,help:info.help||`${info.sectionTitle||'记忆整理'}专题开关`,
+        groupTitle:info.sectionTitle||'整理策略',scopeLabel:'记忆整理专题',sourceTag:'专题页',
+        value:Boolean(rawValue),editable:false,jumpEntry:info,
+      });
+    }
+  }
+  /* 5. 宿主选项 (host-options: {voice_reply, poke, forward_intake}) */
+  if(hostOptionsPayload&&typeof hostOptionsPayload==='object'){
+    const hostEntries=window.CompanionHostOptionsPage?.searchEntries?.()||[];
+    const bucketMap={
+      voice_reply:hostOptionsPayload.voice_reply||hostOptionsPayload.voice,
+      poke:hostOptionsPayload.poke,
+      forward_intake:hostOptionsPayload.forward_intake,
+    };
+    for(const info of hostEntries){
+      const src=bucketMap[info.group];
+      if(!src||typeof src[info.field]!=='boolean')continue;
+      pushRow({
+        key:`host_options.${info.group}.${info.field}`,
+        name:info.group==='forward_intake'?'host_forward_extra':'host_voice_poke',
+        field:`${info.group}.${info.field}`,
+        domain:info.group==='forward_intake'?'理解、知识与感知':'表达、语音与平台互动',
+        label:info.label,help:info.help||`${info.groupTitle||'宿主选项'}全局开关`,
+        groupTitle:info.groupTitle||'宿主选项',scopeLabel:'全局专题',sourceTag:'全局专题',
+        value:Boolean(src[info.field]),editable:false,jumpEntry:info,
+      });
+    }
+  }
+  /* 6. 每日自我复盘 (self-review/settings) */
+  if(selfReviewPayload&&typeof selfReviewPayload.enabled==='boolean'){
+    pushRow({
+      key:'self_review.enabled',name:'self_review_extra',field:'self_review_enabled',
+      domain:'学习与成长',label:'启用每日自我复盘',
+      help:'开启后角色每天从近期执行与互动记录中提炼待确认的改进建议。',
+      groupTitle:'每日复盘',scopeLabel:'学习与反思专题',sourceTag:'专题页',
+      value:Boolean(selfReviewPayload.enabled),editable:false,
+      jumpEntry:{group:'self.review',section:'reflection',field:'self_review_enabled',label:'启用每日自我复盘',
+        location:{next:'manage',tab:'learning',subtab:'reflection',root:'#selfReviewWorkspace',selector:'[data-review-enabled]'}},
+    });
+  }
+  /* 7. 插件全局 _conf_schema.json 核心布尔开关（去重已在上面展示的 poke/segmentation/soft_limit） */
+  if(Array.isArray(catalogPayload?.plugin_config)){
+    const globalAllow=new Set([
+      'performance.enabled','storage.auto_backup_enabled','multi_host.enabled',
+      'model.fallback_on_refusal','model.streaming','runtime.enable_daily_model_hard_limit',
+    ]);
+    for(const item of catalogPayload.plugin_config){
+      if(!globalAllow.has(item.path)||typeof item.current_value!=='boolean')continue;
+      const loc=window.CompanionSearchRegistry?.pluginConfigLocation?.(item)||{next:'manage',tab:'host'};
+      pushRow({
+        key:`plugin_global.${item.path}`,name:'plugin_global_extra',field:item.path,
+        domain:'全局检索与预算',label:item.label||item.path,
+        help:item.hint||'插件全局配置项（AstrBot 插件配置 / 陪伴小屋联动）',
+        groupTitle:item.section_title||'插件全局配置',scopeLabel:'插件全局配置',sourceTag:'插件配置',
+        value:Boolean(item.current_value),editable:false,
+        jumpEntry:{group:`plugin_config.${item.section||'global'}`,section:item.section||'global',field:item.path,label:item.label||item.path,location:loc},
+      });
+    }
+  }
+  return extras;
+}
 async function loadAllFeatures(){
   const roleKey=window.CompanionProduct?.scopeKey?.()||'';
   if(allFeaturesState.loading&&allFeaturesState.roleKey===roleKey)return;
   const ticket=(allFeaturesState.ticket=(allFeaturesState.ticket||0)+1);
-  const endpoint=pluginRelativePath(window.CompanionProduct?.role?.()?.config_api);
+  const roleObj=window.CompanionProduct?.role?.()||{};
+  const endpoint=pluginRelativePath(roleObj.config_api);
   allFeaturesState.loading=true;allFeaturesState.attempted=true;allFeaturesState.error='';allFeaturesState.loaded=false;
   if(allFeaturesState.roleKey!==roleKey){
     allFeaturesState.roleKey=roleKey;
     allFeaturesState.sections={};
     allFeaturesState.endpoints={};
     allFeaturesState.draft={};
+    allFeaturesState.extraRows=[];
     allFeaturesState.notice='';
   }
   if(manageTab==='all')paintPanel();
@@ -4747,6 +5282,36 @@ async function loadAllFeatures(){
       for(const [field,meta] of Object.entries(section.fields||{}))
         if(meta?.kind==='boolean'&&field in (section.settings||{}))
           allFeaturesState.draft[name][field]=Boolean(section.settings[field]);
+    }
+    /* Optional supplementary reads for dedicated workbenches & global plugin booleans:
+       only fire when the role exposes dedicated APIs or when hosted() is available,
+       keeping minimal /config-only callers clean and deterministic. */
+    const replyPath=pluginRelativePath(roleObj.reply_api);
+    const statePath=pluginRelativePath(roleObj.state_api);
+    const memoryPath=pluginRelativePath(roleObj.memory_api);
+    const percPath=pluginRelativePath(roleObj.perception_native_api);
+    const growthPath=pluginRelativePath(roleObj.growth_api);
+    const hasExtras=Boolean(replyPath||statePath||memoryPath||percPath||growthPath||window.CompanionProduct?.hosted?.());
+    if(hasExtras){
+      const safeGet=route=>route?window.CompanionProduct.request('GET',route).catch(()=>null):Promise.resolve(null);
+      const [replyPayload,statePayload,memoryPayload,perceptionPayload,hostOptionsPayload,selfReviewPayload,catalogPayload]=await Promise.all([
+        safeGet(replyPath),
+        safeGet(statePath),
+        safeGet(memoryPath?`${memoryPath}/settings`:''),
+        safeGet(percPath),
+        safeGet(window.CompanionProduct?.hosted?.()?'host-options':''),
+        safeGet(growthPath?`${growthPath}/self-review/settings`:''),
+        typeof ensureSearchCatalog==='function'?ensureSearchCatalog().catch(()=>null):safeGet(window.CompanionProduct?.hosted?.()?'search/catalog':''),
+      ]);
+      if(ticket!==allFeaturesState.ticket)return;
+      allFeaturesState.extraRows=extractDedicatedAllFeatureRows({
+        replyPayload,statePayload,memoryPayload,perceptionPayload,hostOptionsPayload,selfReviewPayload,catalogPayload,
+      });
+      if(Array.isArray(catalogPayload?.native_extensions)){
+        allFeaturesState.extensionsMeta=catalogPayload.native_extensions;
+      }
+    }else{
+      allFeaturesState.extraRows=[];
     }
     allFeaturesState.loaded=true;
   }catch(error){
@@ -4798,6 +5363,139 @@ async function saveAllFeatures(){
   }
   finally{allFeaturesState.saving=false;updateAllFeatureSaveState();}
 }
+function allFeatureRowIsOn(row){
+  return row.editable===false?Boolean(row.value):Boolean(allFeaturesState.draft?.[row.name]?.[row.field]);
+}
+function allFeatureFuzzyFilter(rows,rawQuery){
+  const query=String(rawQuery??'').trim();
+  if(!query)return rows.map(row=>({row,reason:'',matchedTerms:[]}));
+  const engine=window.CompanionSearchEngine;
+  if(engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
+    const prepared=engine.prepare(rows,{
+      getTitle:r=>r.label,
+      getDesc:r=>r.help,
+      getKey:r=>`${r.field} ${r.key}`,
+      getAliases:r=>[r.groupTitle,r.domain,r.scopeLabel,r.sourceTag].filter(Boolean),
+      getGroup:r=>r.domain||r.groupTitle||'',
+    });
+    return engine.search(prepared,query).map(hit=>({
+      row:hit.item,
+      reason:hit.reason||'',
+      matchedTerms:hit.matchedTerms||[],
+    }));
+  }
+  const norm=normalizeSearchText(query);
+  const terms=norm.split(/[\s,，;；、\/|]+/).filter(Boolean);
+  return rows.filter(row=>{
+    const hay=normalizeSearchText([row.label,row.help,row.field,row.key,row.groupTitle,row.scopeLabel,row.domain,row.name].join(' '));
+    return terms.every(term=>hay.includes(term));
+  }).map(row=>({row,reason:'',matchedTerms:terms}));
+}
+function allFeatureHighlight(text,matchedTerms){
+  const engine=window.CompanionSearchEngine;
+  if(engine&&typeof engine.highlight==='function')return engine.highlight(text,matchedTerms,escapeHTML);
+  const raw=String(text??'');
+  const terms=(Array.isArray(matchedTerms)?matchedTerms:[]).filter(Boolean);
+  if(!terms.length)return escapeHTML(raw);
+  const escRe=s=>String(s).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+  const pattern=new RegExp(`(${terms.map(escRe).join('|')})`,'gi');
+  return raw.split(pattern).map((part,idx)=>idx%2?`<mark>${escapeHTML(part)}</mark>`:escapeHTML(part)).join('');
+}
+function renderAllFeatureExtensionsStrip(rawQuery=''){
+  const norm=s=>typeof normalizeSearchText==='function'?normalizeSearchText(s):String(s??'').normalize('NFKC').toLocaleLowerCase();
+  const extMeta=new Map((allFeaturesState.extensionsMeta||[]).map(item=>[item.id,item]));
+  const query=norm(rawQuery).trim();
+  const cards=ALL_FEATURE_NATIVE_EXTENSIONS.map(ext=>{
+    const meta=extMeta.get(ext.id);
+    const boolCount=meta?.bool_count||ext.defaultBoolCount;
+    const runtimeExt=window.CompanionProduct?.extension?.(ext.id);
+    const statusText=runtimeExt?.state?window.CompanionProduct?.statusLabel?.(runtimeExt.state)||'可配置':'专属面板';
+    const matchesQuery=!query||norm(`${ext.name} ${ext.id} ${ext.desc}`).includes(query)
+      ||(window.CompanionSearchEngine?.search?.(
+        window.CompanionSearchEngine.prepare([ext],{getTitle:x=>x.name,getDesc:x=>x.desc,getKey:x=>x.id}),
+        rawQuery).length>0);
+    if(query&&!matchesQuery)return '';
+    return `<button type="button" class="all-feature-ext-card" data-detail="${escapeHTML(ext.detail)}">
+      <span class="all-feature-ext-icon" aria-hidden="true">${I(ext.icon)}</span>
+      <span class="all-feature-ext-body">
+        <strong>${escapeHTML(ext.name)}</strong>
+        <small>${escapeHTML(ext.desc)}</small>
+        <span class="all-feature-ext-meta"><span class="all-feature-ext-count">${boolCount} 项开关</span><span class="all-feature-ext-status">${escapeHTML(statusText)}</span><span class="all-feature-open-hint">打开配置 ↗</span></span>
+      </span>
+    </button>`;
+  }).filter(Boolean).join('');
+  if(!cards)return '';
+  const totalExtBools=ALL_FEATURE_NATIVE_EXTENSIONS.reduce((sum,ext)=>sum+(extMeta.get(ext.id)?.bool_count||ext.defaultBoolCount),0);
+  return `<section class="all-feature-extensions" aria-label="原生扩展独立设置">
+    <header><div><b>原生扩展功能</b><p>4 项原生扩展共含 ${totalExtBools} 个细项开关，各自在专属面板管理，不计入上方功能开关总数。</p></div><small>4 项扩展</small></header>
+    <div class="all-feature-ext-grid">${cards}</div>
+  </section>`;
+}
+function renderAllFeatureSectionsMarkup(board,domain,status,rawQuery){
+  const domainHit=row=>domain==='all'||row.domain===domain;
+  const statusHit=row=>status==='all'||(status==='enabled'?allFeatureRowIsOn(row):!allFeatureRowIsOn(row));
+  const query=String(rawQuery??'').trim();
+  const baseRows=board.flatMap((group,index)=>group.rows
+    .map(row=>({...row,domain:group.domain,groupIndex:index}))
+    .filter(row=>domainHit(row)&&statusHit(row)));
+  const hits=allFeatureFuzzyFilter(baseRows,query);
+  const hitMap=new Map(hits.map((h,rank)=>[h.row.key,{...h,rank}]));
+  const visibleBoard=board.map((group,index)=>{
+    const matchedRows=group.rows
+      .map(row=>({...row,domain:group.domain}))
+      .filter(row=>hitMap.has(row.key))
+      .map(row=>({row,hit:hitMap.get(row.key)}));
+    if(query)matchedRows.sort((a,b)=>a.hit.rank-b.hit.rank);
+    return {...group,index,matchedRows};
+  }).filter(group=>group.matchedRows.length>0);
+
+  if(!visibleBoard.length){
+    const emptyHtml=query
+      ?`<div class="all-functions-empty" role="status">
+          <p>在当前「全部功能」开关中未找到「<strong>${escapeHTML(query)}</strong>」。</p>
+          <div class="all-functions-empty-actions">
+            <button type="button" class="button small" data-all-feature-clear-filter>清空筛选</button>
+            <button type="button" class="button small primary" data-all-feature-global-search>带此词搜全站配置</button>
+          </div>
+        </div>`
+      :`<div class="all-functions-empty" role="status"><p>没有符合当前筛选条件的功能开关。</p></div>`;
+    return {markup:emptyHtml+renderAllFeatureExtensionsStrip(query),visibleCount:0};
+  }
+
+  const sections=visibleBoard.map(({domain:domName,note,headerLinks,matchedRows,index})=>{
+    const id='all-feature-'+index;
+    const headerLinkMarkup=(headerLinks||[]).map(link=>
+      `<button type="button" class="all-feature-header-link" ${link.attrs} title="${escapeHTML(link.title||link.label)}"><span>${escapeHTML(link.label)}</span>${I('arrow-up-right')}</button>`
+    ).join('');
+    const rowsHtml=matchedRows.map(({row,hit})=>{
+      const checked=allFeatureRowIsOn(row);
+      const dirty=row.editable!==false&&allFeatureDirty(row.name,row.field,checked);
+      const terms=hit?.matchedTerms||[];
+      const reasonBadge=hit?.reason?`<span class="all-feature-match-badge">${escapeHTML(hit.reason)}</span>`:'';
+      const labelHtml=allFeatureHighlight(row.label,terms);
+      const fieldHtml=allFeatureHighlight(row.field,terms);
+      const helpHtml=row.help?`<small>${allFeatureHighlight(row.help,terms)}</small>`:'';
+      if(row.editable===false){
+        return `<div class="all-feature-row all-feature-row-external${checked?' is-on':' is-off'}" data-all-feature-key="${escapeHTML(row.key)}">
+          <span class="all-feature-indicator" aria-label="${checked?'已开启':'已关闭'}" title="此项由专题页管理，点击右侧直达编辑"><span class="all-feature-indicator-dot" aria-hidden="true"></span></span>
+          <button type="button" class="all-feature-copy" data-all-feature-jump-setting="${escapeHTML(row.key)}">
+            <strong>${labelHtml}${reasonBadge}</strong><code>${fieldHtml}</code>${helpHtml}
+            <span class="all-feature-meta"><span class="all-feature-state">${checked?'已开启':'已关闭'}</span><span class="all-feature-source-badge">${escapeHTML(row.scopeLabel||'专题页')}</span><span class="all-feature-open-hint">前往调整 ›</span></span>
+          </button></div>`;
+      }
+      return `<div class="all-feature-row${checked?' is-on':' is-off'}${dirty?' is-dirty':''}" data-all-feature-key="${escapeHTML(row.key)}">
+        <label class="all-feature-toggle" aria-label="${escapeHTML(row.label)}"><input type="checkbox" data-all-feature-toggle data-all-feature-group="${escapeHTML(row.name)}" data-all-feature-field="${escapeHTML(row.field)}" ${checked?'checked':''}><span class="all-feature-toggle-visual" aria-hidden="true"></span></label>
+        <button type="button" class="all-feature-copy" data-all-feature-open="${escapeHTML(row.name)}" data-all-feature-open-field="${escapeHTML(row.field)}">
+          <strong>${labelHtml}${reasonBadge}</strong><code>${fieldHtml}</code>${helpHtml}
+          <span class="all-feature-meta"><span class="all-feature-state">${checked?'已开启':'已关闭'}</span><span class="all-feature-scope">${escapeHTML(row.scopeLabel||'当前角色/窗口')}</span><span class="all-feature-open-hint">查看配置 ›</span></span>
+        </button></div>`;
+    }).join('');
+    return `<section class="all-feature-domain" id="${id}">
+      <header><div><b>${escapeHTML(domName)}</b>${note?`<p>${escapeHTML(note)}</p>`:''}</div><div class="all-feature-domain-tools">${headerLinkMarkup}<small>${matchedRows.length} 项</small></div></header>
+      <div class="all-feature-list">${rowsHtml}</div></section>`;
+  }).join('');
+  return {markup:sections+renderAllFeatureExtensionsStrip(query),visibleCount:hits.length};
+}
 function renderAllFeatureBoard(){
   const currentRoleKey=window.CompanionProduct?.scopeKey?.()||'';
   if(allFeaturesState.loaded&&allFeaturesState.roleKey&&currentRoleKey&&allFeaturesState.roleKey!==currentRoleKey){
@@ -4806,7 +5504,7 @@ function renderAllFeatureBoard(){
   if(!allFeaturesState.loaded&&!allFeaturesState.loading&&!allFeaturesState.attempted)setTimeout(loadAllFeatures,0);
   const dirtyCount=allFeatureDirtyCount();
   const head=`<header class="all-functions-head"><div><p class="eyebrow">配置与功能</p><h1>全部功能</h1>
-    <p>按功能领域整理配置总线的全部功能开关（含当前角色/窗口与安装全局共用开关）；行内修改，页面内保存；复杂配置点击条目进入详情编辑，表达/状态/记忆等专用开关请在对应专题页调整。</p></div>
+    <p>按功能领域整理配置总线与各专题页的全部核心布尔开关（含当前角色/窗口与安装全局开关）；总线开关支持行内切换与页内保存，专题开关实时显示状态并一键直达编辑。</p></div>
     <div class="all-functions-actions">${button('回到小屋','data-shell-home','small')}
       ${button('重新读取','data-all-feature-reload','small')}
       ${button(dirtyCount?`保存更改（${dirtyCount}）`:'保存更改',`data-all-feature-save ${dirtyCount?'':'disabled'}`,'small primary')}</div></header>`;
@@ -4818,61 +5516,35 @@ function renderAllFeatureBoard(){
   const domainNames=[...new Set(board.map(group=>group.domain))];
   const domain=allFeaturesState.domain&&domainNames.includes(allFeaturesState.domain)?allFeaturesState.domain:'all';
   const status=allFeaturesState.status||'all';
+  const query=String(allFeaturesState.query||'');
   const allRows=board.flatMap(group=>group.rows.map(row=>({...row,domain:group.domain})));
-  const switchRows=allRows.filter(row=>!row.link);
-  const isOn=row=>Boolean(allFeaturesState.draft?.[row.name]?.[row.field]);
-  const statusHit=row=>status==='all'||(!row.link&&(status==='enabled'?isOn(row):!isOn(row)));
-  const domainHit=row=>domain==='all'||row.domain===domain;
-  const visibleRows=allRows.filter(row=>domainHit(row)&&statusHit(row));
-  const enabledCount=switchRows.filter(isOn).length;
+  const enabledCount=allRows.filter(allFeatureRowIsOn).length;
+  const disabledCount=allRows.length-enabledCount;
   const domainCounts=Object.fromEntries(domainNames.map(name=>[name,allRows.filter(row=>row.domain===name).length]));
-  const statusCounts={all:allRows.length,enabled:switchRows.filter(isOn).length,disabled:switchRows.filter(row=>!isOn(row)).length};
+  const statusCounts={all:allRows.length,enabled:enabledCount,disabled:disabledCount};
   const summary=`<div class="all-functions-summary">
-    <section class="all-functions-summary-card is-on"><span>已开启</span><b>${enabledCount} / ${switchRows.length}</b><small>当前功能开关</small></section>
+    <section class="all-functions-summary-card is-on"><span>已开启</span><b>${enabledCount} / ${allRows.length}</b><small>当前功能开关</small></section>
     <section class="all-functions-summary-card"><span>未保存</span><b>${dirtyCount}</b><small>${dirtyCount?'保存后按作用域写入':'与已保存一致'}</small></section>
     <section class="all-functions-summary-card"><span>功能领域</span><b>${domainNames.length}</b><small>按使用场景分组</small></section></div>`;
   const domainChips=[['all','全部领域',allRows.length],...domainNames.map(name=>[name,name,domainCounts[name]])]
     .map(([id,label,count])=>`<button type="button" class="all-functions-chip${domain===id?' is-active':''}" data-all-feature-domain="${escapeHTML(id)}" aria-pressed="${domain===id}"><span>${escapeHTML(label)}</span><small>${count}</small></button>`).join('');
   const statusChips=[['all','全部状态'],['enabled','已开启'],['disabled','已关闭']]
     .map(([id,label])=>`<button type="button" class="all-functions-chip${status===id?' is-active':''}" data-all-feature-status="${id}" aria-pressed="${status===id}"><span>${label}</span><small>${statusCounts[id]}</small></button>`).join('');
-  const visibleBoard=board.map((group,index)=>({...group,index,
-    rows:group.rows.filter(row=>domainHit({...row,domain:group.domain})&&statusHit({...row,domain:group.domain}))}))
-    .filter(group=>group.rows.length);
-  const sections=visibleBoard.map(({domain,note,rows:groupRows,index})=>{
-    const id='all-feature-'+index;
-    const rows=groupRows.map(row=>{
-      const search=normalizeSearchText([row.label,row.help,row.field,row.key,row.groupTitle,row.scopeLabel,domain,row.name].join(' '));
-      if(row.link)return `<button type="button" class="all-feature-row all-feature-link" data-all-feature-search="${escapeHTML(search)}"
-        data-go="manage" data-manage="identity-access" data-page-anchor="identity-relay">
-        <span class="all-feature-link-icon">${I('arrow-up-right')}</span>
-        <span class="all-feature-copy"><strong>${escapeHTML(row.label)}</strong>${row.help?`<small>${escapeHTML(row.help)}</small>`:''}
-          <span class="all-feature-meta"><span class="all-feature-state">设置</span><span class="all-feature-scope">${escapeHTML(row.scopeLabel||domain)}</span></span></span></button>`;
-      const checked=Boolean(allFeaturesState.draft?.[row.name]?.[row.field]);
-      const dirty=allFeatureDirty(row.name,row.field,checked);
-      return `<div class="all-feature-row${checked?' is-on':' is-off'}${dirty?' is-dirty':''}" data-all-feature-search="${escapeHTML(search)}">
-        <label class="all-feature-toggle" aria-label="${escapeHTML(row.label)}"><input type="checkbox" data-all-feature-toggle data-all-feature-group="${escapeHTML(row.name)}" data-all-feature-field="${escapeHTML(row.field)}" ${checked?'checked':''}><span class="all-feature-toggle-visual" aria-hidden="true"></span></label>
-        <button type="button" class="all-feature-copy" data-all-feature-open="${escapeHTML(row.name)}" data-all-feature-open-field="${escapeHTML(row.field)}">
-          <strong>${escapeHTML(row.label)}</strong><code>${escapeHTML(row.field)}</code>${row.help?`<small>${escapeHTML(row.help)}</small>`:''}
-          <span class="all-feature-meta"><span class="all-feature-state">${checked?'已开启':'已关闭'}</span><span class="all-feature-scope">${escapeHTML(row.scopeLabel||'当前角色/窗口')}</span><span class="all-feature-open-hint">查看配置 ›</span></span>
-        </button></div>`;
-    }).join('');
-    return `<section class="all-feature-domain" id="${id}">
-      <header><div><b>${escapeHTML(domain)}</b>${note?`<p>${escapeHTML(note)}</p>`:''}</div><small>${groupRows.length} 项</small></header>
-      <div class="all-feature-list">${rows}</div></section>`;
-  }).join('');
-  const nav=board.map(({domain},index)=>`<button type="button" data-all-feature-jump="all-feature-${index}">${escapeHTML(domain)}</button>`).join('');
+  const {markup:resultsMarkup,visibleCount}=renderAllFeatureSectionsMarkup(board,domain,status,query);
+  const nav=board.map(({domain:domName},index)=>`<button type="button" data-all-feature-jump="all-feature-${index}">${escapeHTML(domName)}</button>`).join('');
   return `<div class="all-functions-page">${head}
     ${allFeaturesState.notice?`<p class="all-functions-notice" role="status">${escapeHTML(allFeaturesState.notice)}</p>`:''}
     ${summary}
     <div class="all-functions-filter">
       <div class="all-functions-filter-line"><span>功能领域</span><div class="all-functions-chips">${domainChips}</div></div>
       <div class="all-functions-filter-line"><span>当前状态</span><div class="all-functions-chips">${statusChips}</div></div>
-      <label class="all-functions-search"><span>筛选功能</span>
-        <input type="search" data-all-feature-filter placeholder="功能名、说明或字段键" autocomplete="off" />
-        <small data-all-feature-count>${visibleRows.length} 项</small></label>
+      <div class="all-functions-search"><label for="allFeatureFilterInput">筛选功能</label>
+        <input id="allFeatureFilterInput" type="search" data-all-feature-filter value="${escapeHTML(query)}" placeholder="功能名、说明、别名、拼音或字段键…" autocomplete="off" />
+        <button type="button" class="button small all-functions-search-clear" data-all-feature-clear-filter ${query.trim()?'':'hidden'}>清空</button>
+        <small data-all-feature-count>${visibleCount} 项</small></div>
     </div>
     <nav class="all-functions-section-nav" aria-label="功能领域">${nav}</nav>
-    ${visibleBoard.length?sections:'<div class="all-functions-empty" role="status">没有符合当前筛选的功能开关。</div>'}
+    <div id="allFeatureResultsHost" class="all-functions-results-host">${resultsMarkup}</div>
   </div>`;
 }
 function openAllFeatureDetail(group, field=''){
@@ -4884,6 +5556,7 @@ function openAllFeatureDetail(group, field=''){
   const body=`<p class="all-feature-detail-note">${escapeHTML(spec.note||'修改后会回到「全部功能」页显示；复杂字段在下方完整配置中编辑。')}</p>`
     +configEditors(id,[group],title);
   if(!openDetailDialog(title,body))return;
+  document.querySelector?.('#detailDialog')?.classList?.add('detail-dialog-settings');
   const targetSection=field?(spec.sections||[]).find(item=>Array.isArray(item.fields)&&item.fields.includes(field)):null;
   const views=targetSection?.id?{[group]:{initialSection:targetSection.id}}:{};
   allFeatureDialogMount?.unmount?.();
@@ -4909,18 +5582,21 @@ function openAllFeatureDetail(group, field=''){
 }
 
 function filterAllFeatures(value){
-  const query=normalizeSearchText(value).trim();
-  let visible=0;
-  document.querySelectorAll?.('.all-feature-domain').forEach(section=>{
-    let shown=0;
-    section.querySelectorAll?.('.all-feature-row').forEach(row=>{
-      const hit=!query||(row.dataset.allFeatureSearch||'').includes(query);
-      row.hidden=!hit;if(hit)shown+=1;
-    });
-    section.hidden=shown===0;if(query)section.open=true;visible+=shown;
-  });
+  allFeaturesState.query=String(value??'');
+  const board=allFeatureBoardGroups();
+  const domainNames=[...new Set(board.map(group=>group.domain))];
+  const domain=allFeaturesState.domain&&domainNames.includes(allFeaturesState.domain)?allFeaturesState.domain:'all';
+  const status=allFeaturesState.status||'all';
+  const {markup,visibleCount}=renderAllFeatureSectionsMarkup(board,domain,status,allFeaturesState.query);
+  const host=document.querySelector?.('#allFeatureResultsHost');
+  if(host){
+    host.innerHTML=markup;
+    if(typeof icons==='function')icons();
+  }
   const count=document.querySelector?.('[data-all-feature-count]');
-  if(count)count.textContent=query?`${visible} 项`:'';
+  if(count)count.textContent=`${visibleCount} 项`;
+  const clearBtn=document.querySelector?.('[data-all-feature-clear-filter]');
+  if(clearBtn)clearBtn.hidden=!allFeaturesState.query.trim();
 }
 /* 分发表只保留 manageTabs 里的十六个页签。
    growth/base/state/reply/preferences 五个死键已删——它们既不在侧栏、
@@ -4959,18 +5635,18 @@ function renderUnderstanding(){
       <div class="understanding-stats" data-understanding-stats="overview" aria-live="polite"></div>
       <div class="understanding-shortcuts">
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="decision">
-          <span><strong>群聊回应理解</strong></span>${I('arrow-up-right')}
+          <span><strong>群聊回应理解</strong><small>调整群聊唤醒、旁听与回应判断</small></span>${I('arrow-up-right')}
         </button>
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="identity">
-          <span><strong>关系站位</strong></span>${I('arrow-up-right')}
+          <span><strong>关系站位</strong><small>查看角色与私聊、群聊成员关系</small></span>${I('arrow-up-right')}
         </button>
         <button type="button" class="understanding-shortcut" data-understanding-scroll="permissions">
-          <span><strong>角色级理解许可</strong></span>${I('arrow-up-right')}
+          <span><strong>角色级理解许可</strong><small>定位到下方私聊与群聊许可开关</small></span>${I('arrow-up-right')}
         </button>
       </div>
       <section id="understandingPermissions" class="understanding-permissions" aria-label="适用范围">
         <header class="understanding-panel-heading">
-          <div><span>子面板 06</span><h3>适用范围</h3></div>
+          <div><span>角色级默认</span><h3>适用范围</h3></div>
           <span class="understanding-scope-badge">角色级 · 与角色共用</span>
         </header>
         <div data-understanding-editor-slot="overview"><div id="contextImageWorkspace" class="understanding-editor-workspace"></div></div>
@@ -4981,10 +5657,10 @@ function renderUnderstanding(){
       <div data-understanding-editor-slot="image"></div>
       <div class="understanding-shortcuts understanding-shortcuts-two">
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="decision">
-          <span><strong>身份与现实承诺护栏</strong></span>${I('arrow-up-right')}
+          <span><strong>身份与现实承诺护栏</strong><small>管理看图与现实承诺的安全边界</small></span>${I('arrow-up-right')}
         </button>
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="models">
-          <span><strong>识图模型</strong></span>${I('arrow-up-right')}
+          <span><strong>识图模型</strong><small>配置图像理解与视觉转述路由</small></span>${I('arrow-up-right')}
         </button>
       </div>
     </section>
@@ -4993,7 +5669,7 @@ function renderUnderstanding(){
       <div data-understanding-editor-slot="video"></div>
       <div class="understanding-shortcuts understanding-shortcuts-one">
         <button type="button" class="understanding-shortcut" data-go="manage" data-manage="models">
-          <span><strong>视频转述模型</strong></span>${I('arrow-up-right')}
+          <span><strong>视频转述模型</strong><small>配置原生视频理解与抽帧视觉模型</small></span>${I('arrow-up-right')}
         </button>
       </div>
     </section>
@@ -5006,12 +5682,20 @@ function renderUnderstanding(){
       <div data-understanding-editor-slot="web">${configEditors('webUnderstandingWorkspace',['web_understanding'],'网页理解')}</div>
     </section>
     <section class="understanding-panel" role="tabpanel" data-understanding-panel="forwards" hidden>
-      <div class="understanding-stats" data-understanding-stats="forwards" aria-live="polite"></div>
-      <button type="button" class="understanding-shortcut understanding-host-link" data-go="manage" data-manage="host">
-        <span><strong>转发摄取上限</strong></span>${I('arrow-up-right')}
-      </button>
+      <div class="understanding-stats understanding-stats-compact" data-understanding-stats="forwards" aria-live="polite"></div>
+      <section class="understanding-card understanding-forward-window-card" aria-label="当前窗口合并转发改写">
+        <header class="understanding-panel-heading">
+          <div><span>当前窗口</span><h3>合并转发改写开关</h3></div>
+          <span class="understanding-scope-badge">可按窗口覆盖 · 可继承角色默认</span>
+        </header>
+        <div data-understanding-editor-slot="forwards"></div>
+      </section>
       <div id="forwardIntakeWorkspace" class="understanding-forward-workspace"></div>
-      <div data-understanding-editor-slot="forwards"></div>
+      <div class="understanding-shortcuts understanding-shortcuts-one">
+        <button type="button" class="understanding-shortcut understanding-host-link" data-go="manage" data-manage="host">
+          <span><strong>账号与会话</strong><small>检查宿主连接、V2 初始化与运行状态</small></span>${I('arrow-up-right')}
+        </button>
+      </div>
     </section>
   </div>`;
 }
@@ -5135,9 +5819,8 @@ function learningChoices(key){
     .filter(role=>matchesCottageRole(target,role)&&learningRoleApi(target,role,key))
     .map(role=>({target,role:{...role,bot_id:target.bot_id}})));
 }
-function learningScope(key){
+function learningScope(key,selection=key==='expression'?product.roleSelection?.():product.selection()){
   const choices=learningChoices(key);
-  const selection=key==='expression'?product.roleSelection?.():product.selection();
   const found=choices.find(item=>item.target.target_id===selection?.target_id&&item.role.role_id===selection?.role_id);
   return found?{...found,key:JSON.stringify([key,found.target.bot_id,found.target.target_id,found.role.role_id])}:null;
 }
@@ -5187,8 +5870,8 @@ window.addEventListener('companion:learning-open',async event=>{
 function renderLearningPage(){
   const sections=[['overview','总览'],['strategy','角色策略'],['review','审阅中心'],['chain','成长链路'],['expression','表达学习'],['behavior','行为模仿'],['semantic','语义目录'],['reflection','每日复盘']];
   const titles=Object.fromEntries(sections);
-  const nav=`<nav class="learning-hub-nav" aria-label="学习与反思">${sections.map(([key,label],index)=>
-    `<a class="learning-hub-tab${learningTab===key?' is-active':''}" href="${navHref('manage','learning',key)}" ${learningTab===key?'aria-current="page"':''}><span>${String(index+1).padStart(2,'0')} ${label}</span></a>`).join('')}</nav>`;
+  const nav=`<nav class="learning-hub-nav" aria-label="学习与反思"><div class="learning-hub-tabs">${sections.map(([key,label])=>
+    `<a class="learning-hub-tab${learningTab===key?' is-active':''}" href="${navHref('manage','learning',key)}" ${learningTab===key?'aria-current="page"':''}><span>${label}</span></a>`).join('')}</div></nav>`;
   let content='';
   if(learningTab==='overview'){
     content=`<section id="learningOverviewWorkspace" class="learning-overview-workspace" aria-label="学习总览">${consoleLoading('正在读取学习状态…')}</section>`;
@@ -5196,11 +5879,14 @@ function renderLearningPage(){
     content=`<div class="learning-policy-workspaces">
       ${configEditors('growthConfigWorkspace',['role.growth.skills'],'成长与技能')}
       ${configEditors('expressionLearningConfigWorkspace',['expression.learning'],'表达学习策略')}
+      <div id="learningPolicySaveDock" class="learning-policy-dock" role="region" aria-label="未保存的角色策略更改" hidden></div>
     </div>`;
   }else if(learningTab==='review'){
     content=`<section id="learningReviewWorkspace" class="learning-review-workspace" aria-label="学习审阅中心">${consoleLoading('正在汇总待审阅内容…')}</section>`;
   }else if(learningTab==='expression'){
+    const group=learningScope('expression',product.selection())?.target.scope_kind==='group';
     content=learningExpressionSources().length?`
+        ${group?renderExpressionLearning():''}
         <section id="expressionSignalsWorkspace" class="expression-signals-workspace" aria-label="表达规则库">${consoleLoading('正在读取表达规则…')}</section>
         <section id="expressionSamplesWorkspace" class="expression-samples-workspace" aria-label="表达学习观察素材">${consoleLoading('正在读取观察素材…')}</section>`
       :`<div class="learning-hub-empty" role="status">暂无表达学习记录</div>`;
@@ -5306,19 +5992,22 @@ function renderHostPageOriginal(){
 function renderDataOriginal(){
   const pages=[
     ['storage','01','database','存储位置与清理策略'],
-    ['backup','02','archive','备份与还原'],
-    ['migration','03','arrow-right-left','旧版资料迁入'],
-    ['port','04','archive','配置导入导出'],
+    ['tuning','02','gauge','性能调优'],
+    ['backup','03','archive','备份与还原'],
+    ['migration','04','arrow-right-left','旧版资料迁入'],
+    ['port','05','archive','配置导入导出'],
   ];
   const navigation=`<nav class="data-page-nav" aria-label="资料与维护子页面">${pages.map(([id,index,icon,label])=>
     `<a href="#manage/data/${id}"${dataPane===id?' aria-current="page"':''}><span class="data-page-nav-index">${index}</span>${I(icon)}<span class="data-page-nav-label">${label}</span></a>`).join('')}</nav>`;
   let content='';
-  if(dataPane==='backup'){
-    content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head"><span>02</span><h3 id="data-page-title">备份与还原</h3></header><div id="backupWorkspace">${consoleLoading('正在读取快照列表…')}</div></section>`;
+  if(dataPane==='tuning'){
+    content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head"><span>02</span><h3 id="data-page-title">性能调优</h3></header><div id="tuningWorkspace">${consoleLoading('正在识别本机硬件与性能策略…')}</div></section>`;
+  }else if(dataPane==='backup'){
+    content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head"><span>03</span><h3 id="data-page-title">备份与还原</h3></header><div id="backupWorkspace">${consoleLoading('正在读取快照列表…')}</div></section>`;
   }else if(dataPane==='migration'){
     /* 迁入工作区自带页面抬头；这里保留一份仅供读屏与路由锚点的标题，
-       避免视觉上出现「03 旧版资料迁入」和抬头标题两份。 */
-    content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head sr-only"><span>03</span><h3 id="data-page-title">旧版资料迁入</h3></header><div id="legacyMigrationWorkspace"></div></section>`;
+       避免视觉上出现「04 旧版资料迁入」和抬头标题两份。 */
+    content=`<section class="data-page-view" aria-labelledby="data-page-title"><header class="data-page-view-head sr-only"><span>04</span><h3 id="data-page-title">旧版资料迁入</h3></header><div id="legacyMigrationWorkspace"></div></section>`;
   }else if(dataPane==='port'){
     content=`<div id="configPortWorkspace"></div>`;
   }else{
@@ -5508,9 +6197,11 @@ function showDetail(id){
   openDetailDialog('这件事在别处',`<p>这个入口指向的工作区还没有读到。可以先去下面这几处：</p><div class="dialog-actions">${button('日记与生活','data-life="diary"')}${button('事实与经历','data-go="memories"')}${button('能力目录','data-home-section="furniture"')}</div>`);
 }
 /* 弹窗的统一出口。所有分支都从这里渲染，免得每条分支各写一遍头部。 */
+let detailCloseTimer=0;
 function openDetailDialog(title,body){
   const dialog=$('#detailDialog');
   if(!dialog||!dialog.classList||!$('#dialogContent'))return false;
+  if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}
   identityDialogMount?.unmount?.();
   identityDialogMount=null;
   allFeatureDialogMount?.unmount?.();
@@ -5534,47 +6225,151 @@ function openDetailDialog(title,body){
 }
 
 const searchIndex=[
-  ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone'],
-  ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile'],
-  ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation'],['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture'],
-  ['跨窗口与跨群递话','私聊与群聊目标、确认和成员权限','corner-up-right','manage','identity-access'],
-  ['首页与小屋','生活总览、观察与家具能力','house','life','home'],['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary'],['关系网','只查看用户与群聊之间的连接关系','network','manage','identity'],['用户','用户目录、逐人资料与私聊默认权限','users-round','manage','identity-people'],['群聊','群聊目录、群内成员与成员线索','messages-square','manage','identity-groups'],['共同经历','本插件事实、原话与经历记录','orbit','manage','memory'],['作品与相册','原稿、照片与收藏','images','home-section','furniture'],['一起活动','共读、棋桌与通话','coffee','home-section','furniture'],['能力目录','可选拓展当前能不能用','blocks','home-section','furniture'],
-  ['感知','环境、消息与媒体来源','scan-eye','manage','perception'],['决策','本轮上下文与群聊参与判断','brain','manage','decision'],['行动','生活行为与社交发布','play','manage','action'],['产出','图像生成与创作作品','shapes','manage','output'],['表达','文本、语音、表情与投递','message-square-more','manage','expression'],['自我','世界知识、角色设定与自身档案','user-round','manage','governance'],
-  ['开始使用','首次连接、选择对象与决定是否发送','rocket','manage','setup'],['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','persona'],['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance'],['主动联系','主动契机、联系节奏与免打扰','heart-handshake','manage','contact'],['事实与经历','本插件事实、原话与群词义','orbit','manage','memory'],['模型与连接','公共模型与任务路由','sliders-horizontal','manage','models'],['运行诊断','运行状态与排障','settings-2','manage','maintenance'],['便签','下次去书店，找一本植物随笔','sticky-note',null,'notes'],['窗边的一页','照片与相关经历','image',null,'photo-window'],['创作书架','Content 能力状态','library-big',null,'cap-content'],['现实触及','Reality 设备与授权','radio','manage','perception'],
+  ['首页与小屋','生活总览、观察与家具能力','house','life','home',{aliases:['首页','小屋','总览']}],
+  ['状态与日程','身体与心情状态、生理期、睡眠与日程规划','activity','life','state',{aliases:['角色状态','日程','生理期','能量','健康','心情']}],
+  ['日记与生活','日记、睡眠、阅读与作息配置','notebook-pen','life','diary',{aliases:['日记','睡眠','阅读','作息','梦境']}],
+  ['生活观察','日记、梦境、生活轨迹、状态与交互影响','scan-eye','home-section','observation',{aliases:['轨迹','观察']}],
+  ['家具与能力','基础生活与拓展家具，启用状态和连接','armchair','home-section','furniture',{aliases:['能力目录','拓展','一起活动','共读','棋桌']}],
+  ['自我','角色档案、外貌口吻、相处资料与世界知识','user-round','manage','governance',{subtab:'profile',aliases:['角色档案','人设','角色设定']}],
+  ['相处资料','核心用户称呼、关系定位与相处方式','heart-handshake','manage','governance',{subtab:'relationship',aliases:['关系资料','核心用户']}],
+  ['人格处理','规范人格、创建人格与拟人优化','notebook-pen','manage','governance',{subtab:'questionnaire',aliases:['人格问卷','创建人格','拟人优化']}],
+  ['世界知识','世界设定、导入来源与注入上限','book-open-text','manage','governance',{subtab:'knowledge',aliases:['世界观','知识库']}],
+  ['关系网','查看用户与群聊之间的连接关系','network','manage','identity',{aliases:['人物关系']}],
+  ['用户','用户目录、逐人资料与私聊默认权限','users-round','manage','identity-people',{aliases:['用户目录','私聊权限','陌生号']}],
+  ['群聊','群聊目录、群内成员与成员线索','messages-square','manage','identity-groups',{aliases:['群聊目录','群成员','成员线索']}],
+  ['跨窗口与跨群递话','私聊与群聊目标、确认和成员权限','corner-up-right','manage','identity-access',{aliases:['访问规则','递话','转告']}],
+  ['关系与情感','角色关系记录、好感与情感状态','heart-handshake','manage','identity-feelings',{aliases:['情感','好感','关系记录']}],
+  ['事实与经历','本插件事实、原话、经历与冷归档','orbit','manage','memory',{subtab:'records',aliases:['记忆','共同经历','事实','冷归档']}],
+  ['整理策略','事实反思、对话情节与习惯学习设置','sliders-horizontal','manage','memory',{subtab:'settings',aliases:['记忆设置','反思设置','习惯学习']}],
+  ['学习与反思','成长进展、表达学习、行为学习与每日复盘','graduation-cap','manage','learning',{subtab:'overview',aliases:['复盘','成长','表达学习','行为学习','学习总览']}],
+  ['角色学习策略','技能成长与表达学习的角色级策略','sliders-horizontal','manage','learning',{subtab:'strategy',aliases:['角色策略','技能策略','自定义技能域','表达学习策略']}],
+  ['审阅中心','集中审阅待确认的成长、表达与记忆提案','clipboard-check','manage','learning',{subtab:'review',aliases:['学习审阅','待审阅','审阅','审核中心']}],
+  ['成长链路','查看与推进角色的成长记录与技能阶段','git-branch','manage','learning',{subtab:'chain',aliases:['成长记录','技能成长','成长进展']}],
+  ['表达学习','管理表达规则库与观察素材样本','sparkles','manage','learning',{subtab:'expression',aliases:['表达规则库','观察素材','表达样本','说话习惯']}],
+  ['行为模仿','群聊行为模仿策略与习得互动习惯','users','manage','learning',{subtab:'behavior',aliases:['行为学习','群聊习惯','模仿策略']}],
+  ['语义目录','全局语义模型策略与观察素材分类','library','manage','learning',{subtab:'semantic',aliases:['全局语义策略','语义素材']}],
+  ['每日复盘','角色每日自我复盘开关与历史复盘记录','history','manage','learning',{subtab:'reflection',aliases:['自我复盘','每日反思','插件复盘','self_review']}],
+  ['感知','时空环境、模型能力、现实触及、健康与撤回记录','scan-eye','manage','perception',{aliases:['环境','历法','撤回','余额','健康感知']}],
+  ['现实触及','屏幕读取、手机摄像头授权与米家家居','radio','manage','perception',{perceptionTab:'config-screen',aliases:['屏幕','摄像头','米家','设备授权']}],
+  ['理解','图片、视频、文件、网页与合并转发理解','brain-circuit','manage','understanding',{understandingTab:'overview',aliases:['图片理解','视频理解','文件理解','网页理解','合并转发']}],
+  ['决策','本轮唤醒、回复节奏、安全防护与群聊参与判断','brain','manage','decision',{decisionView:'overview',aliases:['群聊参与','唤醒','插话','安全防护']}],
+  ['行动','QQ 空间动态互动、发说说与拓展行动能力','play','manage','action',{aliases:['QQ 空间','说说','好友动态','空间']}],
+  ['主动联系','主动契机、联系节律盘、晨间唤醒与开口闸门','heart-handshake','manage','contact',{contactView:'dial',aliases:['节律盘','免打扰','晨间唤醒','契机','开口闸门']}],
+  ['表达','文字风格与分段、语音朗读、表情配图与平台动作','message-square-more','manage','expression',{subtab:'text',aliases:['文字风格','分段','语音朗读','表情配图','平台动作','戳一戳']}],
+  ['产出','图像生成触发、额度审核与模型路线','shapes','manage','output',{outputTab:'visual',aliases:['生图','图像生成','生图触发']}],
+  ['产出图库','查看、导出与管理当前角色已生成的图片','images','manage','output',{outputTab:'gallery',aliases:['相册','图库','生图相册']}],
+  ['参考素材与衣柜','参考图、衣柜穿搭与素材管理','shirt','manage','output',{outputTab:'materials',aliases:['参考图','衣柜','穿搭','素材']}],
+  ['创作与作品','Content 作品库、原生创作与作品预览','book-open','manage','output',{outputTab:'creation',aliases:['作品库','创作书架','Content','原稿','小说']}],
+  ['模型与连接','功能任务路由、主备模型与后台任务预算','sliders-horizontal','manage','models',{subtab:'fn',aliases:['任务模型','功能模型','模型路由','模型管理','陪伴通用模型','备用模型']}],
+  ['语音模型','TTS 语音服务、发音人音色与试听','audio-lines','manage','models',{subtab:'voice',aliases:['TTS','发音人','音色','语音服务']}],
+  ['生图模型','在线生图、ComfyUI 与 SD WebUI 连接','image','manage','models',{subtab:'image',aliases:['ComfyUI','SD WebUI','文生图','改图','画图']}],
+  ['联网搜索模型','DeepSeek 与外置联网搜索服务配置','globe','manage','models',{subtab:'search',aliases:['联网搜索','搜索服务','DeepSeek 搜索','网页搜索']}],
+  ['计价与汇率','模型单价配置、币种显示与实时汇率','coins','manage','models',{subtab:'pricing',aliases:['模型单价','单价','汇率','费用','价格','成本']}],
+  ['额度看板','多站点余额监控、指定主站、双单位切换与陪伴余额感知联动','wallet-cards','manage','models',{subtab:'quota',aliases:['多站点余额','中转站余额','NewAPI 额度','神人站','余额看板','指定主站','主站','主站点','切换主站','账户余额','quota']}],
+  ['Laya 决策模型','Laya 决策接口、连接测试与运行日志','cpu','manage','models',{subtab:'laya',aliases:['Laya','外置决策']}],
+  ['治理与维护','Token 费用统计、运行诊断、投递排障与缓存状态','settings-2','manage','maintenance',{aliases:['运行诊断','运行状态','排障','Token 统计','费用统计']}],
+  ['每日巡视','每日状态巡视时刻、记录与保留时长','scan-heart','manage','maintenance',{subtab:'patrol',aliases:['巡视','状态巡视']}],
+  ['回复诊断','当前会话最近回复的组成、耗时与诊断详情','stethoscope','manage','maintenance',{subtab:'reply-diagnostics',aliases:['消息诊断','回复排障']}],
+  ['资料与维护','插件存储空间占用、数据库体检与一键瘦身','database','manage','data',{subtab:'storage',aliases:['存储管理','插件存储','数据清理','数据库瘦身','数据库体检','一键瘦身','VACUUM']}],
+  ['性能调优','五档性能预设（自动/省内存/平衡/高性能/兼容稳妥）与高级微调','gauge','manage','data',{subtab:'tuning',aliases:['性能档位','省内存','低配机','平衡推荐','高性能','兼容稳妥','机械硬盘','HDD','卡顿','防卡顿']}],
+  ['备份与还原','创建、校验与还原插件数据备份','archive','manage','data',{subtab:'backup',aliases:['备份','还原','恢复']}],
+  ['旧版资料迁入','从旧版数据目录迁入角色与历史资料','folder-input','manage','data',{subtab:'migration',aliases:['迁移','旧版数据']}],
+  ['配置导入导出','导出脱敏配置快照或从文件导入','arrow-up-down','manage','data',{subtab:'port',aliases:['导出配置','导入配置']}],
+  ['账号与会话','陪伴通用模型（全局默认）、Bot 账号、角色映射与窗口绑定','power','manage','host',{aliases:['Bot 账号','角色映射','会话','私聊目标','陪伴通用模型','共享启动模型','插件启动模型','全局默认模型']}],
+  ['开始使用','首次连接、陪伴通用模型、选择对象与快速配置','rocket','manage','setup',{aliases:['首次连接','引导','新手配置','陪伴通用模型','快速配置']}],
+  ['手机使用','ADB 设备、输入方式与操作范围','smartphone','manage','phone',{aliases:['ADB','手机操作','安卓']}],
+  ['手机端连接','陪伴终端配对、网关与上报','link-2','manage','mobile',{aliases:['陪伴终端','配对','网关','手机上报']}],
+  ['外观与设置','主题、密度、圆角、字号与动效','palette','manage','appearance',{aliases:['主题','字号','圆角','动效','深色模式']}],
+  ['全部功能','全局功能开关地图与分域总览','layout-grid','manage','all',{aliases:['全部功能地图','功能开关','功能总览']}],
 ];
 const configSearchLocations={
   'device.phone':{next:'manage',tab:'phone',root:'#phoneAdbWorkspace'},
-  quota:{next:'manage',tab:'output',root:'#imageControlWorkspace'},image_review:{next:'manage',tab:'output',root:'#imageControlWorkspace'},
-  'image.output':{next:'manage',tab:'output',root:'#imageOutputWorkspace'},
+  quota:{next:'manage',tab:'output',outputTab:'visual',root:'#imageControlWorkspace'},
+  image_review:{next:'manage',tab:'output',outputTab:'visual',root:'#imageControlWorkspace'},
+  'image.output':{next:'manage',tab:'output',outputTab:'visual',root:'#imageOutputWorkspace'},
   reaction:{next:'manage',tab:'expression',expressionModule:'expression-reaction',root:'#reactionConfigWorkspace'},
-  busy_gate:{next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace'},budget:{next:'manage',tab:'models',root:'#budgetConfigWorkspace'},
-  recall:{next:'manage',tab:'perception',root:'#recallConfigWorkspace'},screen:{next:'manage',tab:'perception',root:'#screenConfigWorkspace'},
+  busy_gate:{next:'manage',tab:'contact',contactView:'gates',root:'#replyGateConfigWorkspace'},
+  budget:{next:'manage',tab:'models',modelsTab:'fn',root:'#budgetConfigWorkspace'},
+  recall:{next:'manage',tab:'perception',perceptionTab:'config-recall:perception-detail-recalls',root:'#recallConfigWorkspace'},
+  screen:{next:'manage',tab:'perception',perceptionTab:'config-screen:perception-detail-screen',root:'#screenConfigWorkspace'},
   web_understanding:{next:'manage',tab:'understanding',understandingTab:'web',root:'#webUnderstandingWorkspace'},
-  person:{next:'manage',tab:'identity-people',identitySettings:'person',root:'#personConfigWorkspace'},private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace'},private_access_installation:{next:'manage',tab:'identity-people',identitySettings:'stranger-access',root:'#identityStrangerAccessSettingsWorkspace'},
+  person:{next:'manage',tab:'identity-people',identitySettings:'person',root:'#personConfigWorkspace'},
+  private_access:{next:'manage',tab:'identity-people',identitySettings:'private-access',root:'#privateAccessWorkspace'},
+  private_access_installation:{next:'manage',tab:'identity-people',identitySettings:'stranger-access',root:'#identityStrangerAccessSettingsWorkspace'},
   relay:{next:'manage',tab:'identity-access',root:'#relayConfigWorkspace'},
   role_growth:{next:'manage',tab:'identity-people',identitySettings:'person'},
   'role.growth.skills':{next:'manage',tab:'learning',subtab:'strategy',root:'#growthConfigWorkspace'},
   'expression.learning':{next:'manage',tab:'learning',subtab:'strategy',root:'#expressionLearningConfigWorkspace'},
-  role_profile:{next:'manage',tab:'governance',root:'#roleProfileConfigWorkspace'},
-  relationship_profile:{next:'manage',tab:'governance',subtab:'relationship',root:'#relationshipProfileConfigWorkspace'},
+  role_profile:{next:'manage',tab:'governance',subtab:'profile',root:'#roleProfileConfigWorkspace'},
+  relationship_profile:{next:'manage',tab:'governance',subtab:'relationship',root:'#relationshipProfileConfigWorkspace',focusSection:'',fieldAttr:'data-self-relationship-field'},
   library:{next:'life',tab:'diary',subtab:'archive',root:'#libraryConfigWorkspace'},
-  'content.authoring':{next:'manage',tab:'output',root:'#contentAuthoringWorkspace'},
-  wardrobe:{next:'manage',tab:'output',root:'#materialControlWorkspace'},
-  'photo.reference':{next:'manage',tab:'output',root:'#materialControlWorkspace'},
-  'proactive.contact':{next:'manage',tab:'contact',root:'#contactPreferencesWorkspace'},
-  voice_reply:{next:'manage',tab:'expression',subtab:'voice',root:'#voiceReplyPolicyWorkspace'},
-  poke:{next:'manage',tab:'expression',subtab:'platform',root:'#pokePolicyWorkspace'},
+  'content.authoring':{next:'manage',tab:'output',outputTab:'creation',root:'#contentAuthoringWorkspace'},
+  wardrobe:{next:'manage',tab:'output',outputTab:'materials',root:'#materialControlWorkspace'},
+  'photo.reference':{next:'manage',tab:'output',outputTab:'materials',root:'#materialControlWorkspace'},
+  'proactive.contact':{next:'manage',tab:'contact',contactView:'dial',contactFocus:true,root:'#contactWorkspace'},
+  voice_reply:{next:'manage',tab:'expression',subtab:'voice',expressionModule:'expression-voice',root:'#voiceReplyPolicyWorkspace'},
+  poke:{next:'manage',tab:'expression',subtab:'platform',expressionModule:'expression-platform',root:'#pokePolicyWorkspace'},
   forward_intake:{next:'manage',tab:'understanding',understandingTab:'forwards',root:'#forwardIntakeWorkspace'},
   qzone:{next:'manage',tab:'action',root:'#qzoneConfigWorkspace'},
 };
+const NATIVE_PERCEPTION_CALENDAR_FIELDS=new Set(['calendar_enabled','calendar_timezone','holiday_enabled','holiday_country','lunar_enabled','automatic_solar_terms_enabled','almanac_enabled']);
+const ROLE_PROFILE_SECTION_IDS=new Set(['identity','appearance','personality','voice','motivations','boundaries','world','expression_learning']);
+const CONTACT_FIELD_VIEW_OVERRIDES={
+  note:'gates',pause_until:'gates',
+  max_contacts_24h:'budgets',enable_proactive_burst:'budgets',
+  proactive_burst_max_messages:'budgets',proactive_burst_gap_min_seconds:'budgets',
+  proactive_burst_gap_max_seconds:'budgets',proactive_closing_grace_minutes:'budgets',
+  proactive_closing_contacts_threshold:'budgets',proactive_share_probability:'budgets',
+  generation_mode:'sources',
+};
+const CONTACT_SECTION_VIEW_MAP={
+  morning:'morning',
+  bond:'purposes',daily:'purposes',share:'purposes',followup:'purposes',
+  dedup:'budgets',
+  meal:'sources',date:'sources',weather:'sources',news:'sources',web:'sources',
+  selflink:'sources',balance:'sources',screen:'sources',action:'sources',
+  appointment:'sources',context:'sources',judgement:'sources',prompts:'sources',
+  master:'dial',rhythm:'dial',intensity:'dial',quiet:'dial',greeting:'dial',freshness:'dial',
+};
+function contactSearchView(entry){
+  const field=entry?.field||'';
+  const section=entry?.section||'';
+  if(typeof window!=='undefined'&&typeof window.CompanionContactPage?.viewForField==='function'){
+    return window.CompanionContactPage.viewForField(field,section);
+  }
+  if(field&&Object.hasOwn(CONTACT_FIELD_VIEW_OVERRIDES,field))return CONTACT_FIELD_VIEW_OVERRIDES[field];
+  if(field&&/^[a-z0-9_]+\.(enabled|weight|pause_until)$/.test(field))return 'purposes';
+  if(section&&Object.hasOwn(CONTACT_SECTION_VIEW_MAP,section))return CONTACT_SECTION_VIEW_MAP[section];
+  return 'dial';
+}
 function configSearchLocation(entry){
-  /* 三个由专用编辑器承接的分区：跳到各自的页面/分段，再由模块自己的钩子聚焦。
-     它们不在 config-editor 的 spec 里，所以不能走 configSearchLocations 的通用流程。 */
+  /* 专用编辑器与多子签分区统一在此归口解析，确保全局搜索单一真源。 */
   if(entry.group==='role.state')return {next:'life',tab:'state',stateKind:entry.section,stateField:entry.field};
-  if(entry.group==='memory')return {next:'manage',tab:'memory',memoryRoute:'settings',
+  if(entry.group==='memory')return {next:'manage',tab:'memory',subtab:'settings',memoryRoute:'settings',
     root:'#memorySettingsHost',focusSection:entry.section};
-  if(entry.group==='conversation.perception')return {next:'manage',tab:'perception',
-    perceptionTab:'config-'+entry.section,perceptionSection:entry.section,perceptionField:entry.field};
+  if(entry.group==='conversation.perception'){
+    const isCalendar=entry.section==='environment'||NATIVE_PERCEPTION_CALENDAR_FIELDS.has(entry.field);
+    return isCalendar
+      ?{next:'manage',tab:'perception',perceptionTab:'config-environment:perception-detail-calendar',
+        perceptionSection:'environment',perceptionField:entry.field,root:'#nativeCalendarWorkspace',fieldAttr:'data-native-field'}
+      :{next:'manage',tab:'perception',perceptionTab:'config-models:perception-detail-context',
+        perceptionSection:'models',perceptionField:entry.field,root:'#nativeModelWorkspace',fieldAttr:'data-native-field'};
+  }
+  if(entry.group==='proactive.contact')return {next:'manage',tab:'contact',
+    contactView:contactSearchView(entry),contactFocus:true,contactField:entry.field,
+    contactSection:entry.section||'',root:'#contactWorkspace'};
+  if(entry.group==='image.output'){
+    if(entry.section==='scenes')return {next:'manage',tab:'output',outputTab:'capabilities',
+      root:'.output-scene-presets',focusSection:''};
+    if(entry.section==='style'||entry.section==='prompts')return {next:'manage',tab:'output',outputTab:'capabilities',
+      root:'#imageOutputWorkspace',focusSection:entry.section};
+    return {next:'manage',tab:'output',outputTab:'visual',root:'#imageOutputWorkspace',focusSection:entry.section||'triggers'};
+  }
+  if(entry.group==='role_profile'){
+    const selfSection=ROLE_PROFILE_SECTION_IDS.has(entry.section)?entry.section:'identity';
+    return {next:'manage',tab:'governance',subtab:'profile',selfSection,
+      root:'#roleProfileConfigWorkspace',focusSection:selfSection};
+  }
   if(entry.group==='knowledge')return entry.section==='members'
     ?{next:'manage',tab:'identity-groups',identitySettings:'group-clues',root:'#memberClueWorkspace',focusSection:''}
     :{next:'manage',tab:'governance',subtab:'knowledge',root:'#knowledgeConfigWorkspace'};
@@ -5585,7 +6380,8 @@ function configSearchLocation(entry){
   if(entry.group==='group_participation')return entry.section==='denoise'
     ?{next:'manage',tab:'expression',expressionModule:'expression-group',root:'#groupDenoiseWorkspace',focusSection:''}
     :entry.section==='interjection'
-      ?{next:'manage',tab:'decision',decisionView:'group',root:'#groupInterjectionConfigWorkspace'}
+      ?{next:'manage',tab:'decision',decisionView:'group',root:'#groupInterjectionConfigWorkspace',
+        scopeRequirement:'group',scopeHint:'本群主动插话为群聊专属设置；请先切换到群聊窗口后再编辑。'}
       :{next:'manage',tab:'decision',decisionView:entry.section==='joke_guard'?'safety':'group',
         root:'#groupParticipationConfigWorkspace'};
   return configSearchLocations[entry.group] || null;
@@ -5595,12 +6391,25 @@ function replySearchLocation(entry){
     :['group_continuation','private_debounce','wakeup_cold_group','wakeup_fatigue'].includes(entry.section)?'tempo'
       :['silence_policy','private_closing','group_air_guard','group_content_safety'].includes(entry.section)?'safety':'';
   if(decisionView)return {next:'manage',tab:'decision',decisionView,root:'#decisionReplyWorkspace'};
-  const understandingTab={media_permissions:'overview',context_image:'image',image_narration:'image',
+  const understandingTab={media_permissions:'overview',context_image:'image',native_image:'image',image_narration:'image',
     video_narration:'video',file_understanding:'file',forwards:'forwards'}[entry.section];
   if(understandingTab)return {next:'manage',tab:'understanding',understandingTab,root:'#contextImageWorkspace'};
-  const voiceSection=['voice','voice_channels'].includes(entry.section);
-  return {next:'manage',tab:'expression',subtab:voiceSection?'voice':'',root:'#replyWorkspace',
-    expressionModule:voiceSection?'expression-voice':''};
+  const voiceSections=['voice','voice_render','voice_engine','voice_limits','voice_primary','voice_extra','voice_channels'];
+  if(voiceSections.includes(entry.section))return {next:'manage',tab:'expression',subtab:'voice',root:'#replyWorkspace',
+    expressionModule:'expression-voice'};
+  const platformSections=['components','checks'];
+  if(platformSections.includes(entry.section))return {next:'manage',tab:'expression',subtab:entry.section,root:'#replyWorkspace',
+    expressionModule:'expression-platform'};
+  const textSubtab=['segment','style','cleanup'].includes(entry.section)?entry.section:'';
+  return {next:'manage',tab:'expression',subtab:textSubtab,root:'#replyWorkspace',
+    expressionModule:'expression-text'};
+}
+function resolveSettingTarget(entry){
+  if(!entry||typeof entry!=='object')return null;
+  if(entry.location&&typeof entry.location==='object')return entry.location;
+  return entry.group==='conversation.presentation'
+    ?replySearchLocation(entry)
+    :configSearchLocation(entry);
 }
 let visibleSearchResults=[];
 let activeSearchResultIndex=0;
@@ -5608,17 +6417,22 @@ let searchScope='all';
 let searchEntryCache=null;
 let searchEntryCacheAt=0;
 let searchEntryCacheProviders=[];
+let searchEntryCacheRegistryRef=null;
+let searchPreparedPagesCache=null;
+let searchPreparedSettingsCache=null;
 let searchRenderTimer=0;
 const SEARCH_RESULT_LIMIT=50;
 const SEARCH_ENTRY_CACHE_MS=1500;
 const SEARCH_INPUT_DELAY_MS=90;
+const SEARCH_PAGE_LABELS={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
 function normalizeSearchText(text){return String(text??'').normalize('NFKC').toLocaleLowerCase();}
 function searchTerms(query){return normalizeSearchText(query).trim().split(/[\s,，;；、\/|]+/).filter(Boolean);}
 function escapeSearchPattern(value){return String(value).replace(/[.*+?^${}()|[\]\\]/g,'\\$&');}
 function highlightSearchText(value,terms){
   const text=String(value??'');
-  const parts=terms.filter(Boolean);
+  const parts=(Array.isArray(terms)?terms:[]).filter(Boolean);
   if(!parts.length)return escapeHTML(text);
+  if(window.CompanionSearchEngine?.highlight)return window.CompanionSearchEngine.highlight(text,parts,escapeHTML);
   const pattern=new RegExp(`(${parts.map(escapeSearchPattern).join('|')})`,'gi');
   return text.split(pattern).map((part,index)=>index%2?`<mark>${escapeHTML(part)}</mark>`:escapeHTML(part)).join('');
 }
@@ -5626,10 +6440,15 @@ function searchableConfigEntries(){
   const now=Date.now();
   const providers=[window.CompanionConfigEditors,window.CompanionReplyPage,window.CompanionHostOptionsPage,
     window.CompanionStateMaintenance,window.CompanionMemorySettingsSection,window.CompanionNativePerceptionPage];
+  const registry=window.CompanionSearchRegistry||null;
+  const catalogRef=registry?.getCatalog?.()||null;
   if(searchEntryCache&&now-searchEntryCacheAt<SEARCH_ENTRY_CACHE_MS
+      &&registry===searchEntryCacheRegistryRef?.registry
+      &&catalogRef===searchEntryCacheRegistryRef?.catalog
       &&providers.length===searchEntryCacheProviders.length
       &&providers.every((provider,index)=>provider===searchEntryCacheProviders[index]))return searchEntryCache;
   searchEntryCacheProviders=providers;
+  searchEntryCacheRegistryRef={registry,catalog:catalogRef};
   const editors=window.CompanionConfigEditors?.searchEntries?.()||[];
   const replies=window.CompanionReplyPage?.searchEntries?.()||[];
   const hostOptions=window.CompanionHostOptionsPage?.searchEntries?.()||[];
@@ -5638,16 +6457,16 @@ function searchableConfigEntries(){
   const states=window.CompanionStateMaintenance?.searchEntries?.()||[];
   const memories=window.CompanionMemorySettingsSection?.searchEntries?.()||[];
   const perceptions=window.CompanionNativePerceptionPage?.searchEntries?.()||[];
+  const registered=registry?.collectSettings?.()||[];
   const seen=new Set();
-  const entries=[...editors,...replies,...hostOptions,...states,...memories,...perceptions].map(entry=>{
-    const location=entry.group==='conversation.presentation'
-      ?replySearchLocation(entry)
-      :configSearchLocation(entry);
+  const entries=[...editors,...replies,...hostOptions,...states,...memories,...perceptions,...registered].map(entry=>{
+    const location=resolveSettingTarget(entry);
     if(!location)return null;
     const key=JSON.stringify([entry.group,entry.section,entry.field]);
     if(seen.has(key))return null;
     seen.add(key);
-    return {kind:'setting',entry,location,texts:{
+    const breadcrumb=[entry.groupTitle||SEARCH_PAGE_LABELS[location.tab]||location.tab,entry.sectionTitle].filter(Boolean).join(' › ');
+    return {kind:'setting',entry,location,breadcrumb,texts:{
       label:normalizeSearchText(entry.label),
       field:normalizeSearchText(entry.field),
       sectionTitle:normalizeSearchText(entry.sectionTitle),
@@ -5658,9 +6477,11 @@ function searchableConfigEntries(){
   }).filter(Boolean);
   searchEntryCache=entries;
   searchEntryCacheAt=now;
+  searchPreparedSettingsCache=null;
   return entries;
 }
-function invalidateSearchCache(){searchEntryCache=null;searchEntryCacheAt=0;}
+function invalidateSearchCache(){searchEntryCache=null;searchEntryCacheAt=0;searchPreparedSettingsCache=null;searchPreparedPagesCache=null;}
+window.CompanionSearchRegistry?.onChange?.(()=>invalidateSearchCache());
 function textSearchScore(value,term,weights){
   const text=normalizeSearchText(value);
   if(!text)return 0;
@@ -5703,10 +6524,12 @@ function settingSearchScore(result,terms,query,location){
   return score;
 }
 function pageSearchScore(data,terms,query){
-  const [title,description]=data;
+  const [title,description,,,,opts]=data;
+  const aliases=Array.isArray(opts?.aliases)?opts.aliases:[];
   let score=0;
   for(const term of terms){
-    const best=Math.max(textSearchScore(title,term,[112,86,62]),textSearchScore(description,term,[24,19,15]));
+    let best=Math.max(textSearchScore(title,term,[112,86,62]),textSearchScore(description,term,[24,19,15]));
+    for(const alias of aliases)best=Math.max(best,textSearchScore(alias,term,[82,62,46]));
     if(!best)return -1;
     score+=best;
   }
@@ -5716,7 +6539,43 @@ function pageSearchScore(data,terms,query){
 function rankedSearchResults(query){
   const terms=searchTerms(query);
   const normalized=normalizeSearchText(query).trim();
-  if(!terms.length)return searchIndex.map((data,order)=>({kind:'page',data,score:0,order}));
+  if(!terms.length)return searchIndex.map((data,order)=>({kind:'page',data,score:0,order,matchKind:'empty',reason:'',matchedTerms:[]}));
+  const engine=window.CompanionSearchEngine;
+  if(engine&&typeof engine.prepare==='function'&&typeof engine.search==='function'){
+    const currentTab=route==='manage'?manageTab:route==='life'?lifeTab:'';
+    if(!searchPreparedPagesCache){
+      searchPreparedPagesCache=engine.prepare(searchIndex,{
+        getTitle:d=>d[0],
+        getDesc:d=>d[1],
+        getKey:d=>d[4]||'',
+        getAliases:d=>Array.isArray(d[5]?.aliases)?d[5].aliases:[],
+        getGroup:()=>'页面',
+      });
+    }
+    const allSettings=searchableConfigEntries();
+    if(!searchPreparedSettingsCache){
+      searchPreparedSettingsCache=engine.prepare(allSettings,{
+        getTitle:r=>r.entry.label,
+        getDesc:r=>r.entry.help,
+        getKey:r=>r.entry.field,
+        getAliases:r=>Array.isArray(r.entry.aliases)?r.entry.aliases:[],
+        getGroup:r=>`${r.entry.groupTitle||''} ${r.entry.sectionTitle||''}`.trim(),
+        getBreadcrumb:r=>r.breadcrumb||'',
+      });
+    }
+    const pages=engine.search(searchPreparedPagesCache,query).map(hit=>({
+      kind:'page',data:hit.item,score:hit.score,order:hit.order,
+      matchKind:hit.matchKind,reason:hit.reason,matchedTerms:hit.matchedTerms,
+    }));
+    const settings=engine.search(searchPreparedSettingsCache,query,{
+      bonus:r=>(r.location&&currentTab&&r.location.tab===currentTab?18:0),
+    }).map(hit=>({
+      ...hit.item,score:hit.score,order:hit.order,
+      matchKind:hit.matchKind,reason:hit.reason,matchedTerms:hit.matchedTerms,
+    }));
+    return [...pages,...settings].sort((left,right)=>right.score-left.score
+      ||(left.kind===right.kind?left.order-right.order:left.kind==='setting'?-1:1));
+  }
   const pages=searchIndex.map((data,order)=>({kind:'page',data,score:pageSearchScore(data,terms,normalized),order}))
     .filter(result=>result.score>0);
   const settings=searchableConfigEntries().map((result,order)=>({...result,
@@ -5748,7 +6607,10 @@ function handleGlobalSearchKeydown(event){
   if(event.isComposing||event.keyCode===229)return;
   if(event.key==='Escape'){
     if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=null;}
-    event.preventDefault();$('#searchDialog')?.close?.();return;
+    event.preventDefault();
+    if(typeof closeSearch==='function')closeSearch({restoreFocus:true});
+    else $('#searchDialog')?.close?.();
+    return;
   }
   if(event.key==='ArrowDown'||event.key==='ArrowUp'){
     event.preventDefault();flushSearchRender();moveSearchSelection(event.key==='ArrowDown'?1:-1);return;
@@ -5806,20 +6668,31 @@ function renderSearch(){
   if(clearButton)clearButton.hidden=!query;
   const resultMarkup=visibleSearchResults.map((result,index)=>{
     const selected=index===activeSearchResultIndex;
+    const hlTerms=Array.isArray(result.matchedTerms)&&result.matchedTerms.length?result.matchedTerms:terms;
+    const reasonBadge=result.reason?`<span class="search-reason-badge">${escapeHTML(result.reason)}</span>`:'';
     if(result.kind==='setting'){
       const {entry,location}=result;
-      const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
-      const context=['配置项',pageLabels[location.tab]||manageTabs.find(([tab])=>tab===location.tab)?.[2]||location.tab,
-        entry.sectionTitle,entry.field].filter(Boolean).join(' · ');
-      return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}">${I('sliders-horizontal')}<span><strong>${highlightSearchText(entry.label,terms)}</strong><small>${highlightSearchText(context,terms)}</small></span></button>`;
+      const pageLabels={all:'全部功能',home:'首页与小屋',state:'状态与日程',diary:'日记与生活',identity:'关系网','identity-people':'用户','identity-groups':'群聊','identity-access':'访问规则','identity-feelings':'关系与情感',memory:'事实与经历',understanding:'理解',contact:'主动联系',expression:'表达',governance:'自我',output:'产出',models:'模型与连接',perception:'感知',decision:'决策',action:'行动',learning:'学习与反思',host:'账号与会话',maintenance:'治理与维护',data:'资料与维护',phone:'手机使用',mobile:'手机端连接',setup:'开始使用',persona:'人格处理',appearance:'外观与设置'};
+      const rootLabel=location.nativeExtension
+        ?(entry.groupTitle||'原生扩展')
+        :(String(entry.group||'').startsWith('plugin_config.')?'插件全局配置':(pageLabels[location.tab]||(typeof manageTabs!=='undefined'&&manageTabs.find(([tab])=>tab===location.tab)?.[2])||location.tab));
+      const breadcrumb=[rootLabel,entry.sectionTitle].filter((part,idx,arr)=>part&&arr.indexOf(part)===idx).join(' › ');
+      const prefix=location.nativeExtension||String(entry.group||'').startsWith('plugin_config.')?'':'配置项 · ';
+      const context=[`${prefix}${breadcrumb}`,entry.field].filter(Boolean).join(' · ');
+      const iconName=location.nativeExtension?'puzzle':location.modelsTab||location.modelsTask?'cpu':location.workspaceFocus?'power':'sliders-horizontal';
+      const helpPreview=entry.help&&terms.length?`<small class="search-result-help">${highlightSearchText(entry.help,hlTerms)}</small>`:'';
+      return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(iconName)}</span><span class="search-result-body"><strong>${highlightSearchText(entry.label,hlTerms)}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(context,hlTerms)}</small>${helpPreview}</span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
     }
     const [title,description,icon]=result.data;
-    return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}">${I(icon)}<span><strong>${highlightSearchText(title,terms)}</strong><small>${highlightSearchText(`页面 · ${description}`,terms)}</small></span></button>`;
+    return `<button id="search-option-${index}" class="search-result" type="button" role="option" aria-selected="${selected}" data-search-result="${index}"><span class="search-result-icon" aria-hidden="true">${I(icon)}</span><span class="search-result-body"><strong>${highlightSearchText(title,hlTerms)}${reasonBadge}</strong><small class="search-result-path">${highlightSearchText(`页面 › ${description}`,hlTerms)}</small></span><span class="search-result-arrow" aria-hidden="true">${I('chevron-right')}</span></button>`;
   }).join('');
   const emptyMessage=searchScope==='settings'&&!terms.length
-    ?'输入设置名称、用途或字段键查找配置项。'
-    :terms.length?'没有找到匹配内容，试试设置名、用途或字段键。':'没有可显示的页面入口。';
-  $('#searchResults').innerHTML=resultMarkup?resultMarkup:`<div class="search-empty">${escapeHTML(emptyMessage)}</div>`;
+    ?'输入设置名称、别名、拼音或字段键查找全站配置项。'
+    :terms.length?'没有找到匹配内容，试试更短的关键词、拼音首字母或常用别名。':'没有可显示的页面入口。';
+  const suggestions=terms.length
+    ?`<div class="search-empty-suggestions">${['陪伴通用模型','备用模型','免打扰','递话','生图','pbtymx'].map(s=>`<button type="button" class="search-suggestion-chip" data-search-suggestion="${s}">${s}</button>`).join('')}</div>`
+    :'';
+  $('#searchResults').innerHTML=resultMarkup?resultMarkup:`<div class="search-empty"><p>${escapeHTML(emptyMessage)}</p>${suggestions}</div>`;
   updateSearchSelection();
   icons();
 }
@@ -5856,70 +6729,221 @@ const tokenTaskSettings={
   'screen.peek':{next:'manage',tab:'perception',perceptionTab:'config-screen:perception-detail-device-access',workbench:{root:'#screenConfigWorkspace',field:'interpretation_enabled'}},
 };
 function tokenTaskSettingsFor(kind){return tokenTaskSettings[kind]||{next:'manage',tab:'models'};}
-function focusTokenTaskElement(element){
+function expandAncestorDetails(node){
+  if(!node)return;
+  const nearest=node.closest?.('details');
+  if(nearest)nearest.open=true;
+  for(let parent=node.parentElement;parent;parent=parent.parentElement){
+    if(parent.tagName==='DETAILS')parent.open=true;
+  }
+}
+function applySearchHighlight(element){
+  if(!element)return;
+  const target=element.closest?.('.wb-field, .wb-row, .host-options-row, .self-relationship-field, .self-contact-switch, .perception-field, .native-perception-field, .ct-src-row, .ct-field, .ct-quota, .ct-purpose, .state-field, .state-edit-field, .setup-model-field, .setup-model-default-editor, .model-fncard, .model-rrow, .native-extension-field, .all-feature-row, label')||element;
+  if(!target?.classList)return;
+  target.classList.remove('is-search-target');
+  void target.offsetWidth;
+  target.classList.add('is-search-target');
+  const timer=setTimeout(()=>target.classList?.remove?.('is-search-target'),2400);
+  timer?.unref?.();
+}
+window.CompanionSearchHighlight=applySearchHighlight;
+function focusTokenTaskElement(element,{highlight=false}={}){
   if(!element)return false;
-  const reduced=state.reduceMotion||window.matchMedia('(prefers-reduced-motion: reduce)').matches
-    ||['low','off'].includes(document.documentElement.dataset.motion);
+  expandAncestorDetails(element);
+  const reduced=Boolean(state.reduceMotion||document.body?.classList?.contains('reduce-motion')
+    ||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches
+    ||['low','off'].includes(document.documentElement?.dataset?.motion));
   element.scrollIntoView?.({behavior:reduced?'instant':'smooth',block:'center'});
+  const hostDialog=element.closest?.('dialog');
+  if(hostDialog&&hostDialog.classList?.contains('detail-dialog-settings'))hostDialog.scrollTop=0;
   if(element.matches?.('button,input,select,textarea,a'))element.focus?.({preventScroll:true});
+  else if(typeof element.focus==='function'){
+    if(!element.hasAttribute?.('tabindex'))element.tabIndex=-1;
+    element.focus({preventScroll:true});
+  }
+  if(highlight)applySearchHighlight(element);
   return true;
 }
-function focusTokenTaskWorkbench(target,jump,attempt=0){
-  if(jump!==tokenTaskSettingsJump)return;
-  const host=document.querySelector(target.root);
-  if(!host)return;
-  const disclosure=host.closest?.('details');
-  if(disclosure)disclosure.open=true;
-  const tabs=[...(host.querySelectorAll?.('[data-wb-section]')||[])];
-  const tab=target.section?tabs.find(item=>item.dataset.wbSection===target.section):null;
-  const groups=[...(host.querySelectorAll?.('[data-wb-group]')||[])];
-  const group=target.section?groups.find(item=>item.dataset.wbGroup===target.section):null;
-  if(target.section&&!tab&&!group){
-    if(attempt<50){setTimeout(()=>focusTokenTaskWorkbench(target,jump,attempt+1),100);return;}
-    focusTokenTaskElement(host);return;
+const SEARCH_EXTENDED_FIELD_SELECTOR='[data-self-relationship-field],[data-self-contact-field],[data-native-field],[data-perception-field],[data-field],[data-state-field],[data-guard-field]';
+const SEARCH_EXTENDED_FIELD_DATA_KEYS=['selfRelationshipField','selfContactField','nativeField','perceptionField','field','stateField','guardField'];
+function matchSearchField(host,fieldName,fieldAttr=''){
+  if(!host||!fieldName)return null;
+  const safe=globalThis.CSS?.escape?.(fieldName)||String(fieldName).replace(/["\\]/g,'\\$&');
+  if(fieldAttr&&typeof host.querySelector==='function'){
+    const direct=host.querySelector(`[${fieldAttr}="${safe}"]`);
+    if(direct)return direct;
   }
-  if(tab&&tab.getAttribute('aria-selected')!=='true')tab.click();
-  const fields=[...(host.querySelectorAll?.('[data-wb-field]')||[])];
-  const field=target.field?fields.find(item=>item.dataset.wbField===target.field):null;
-  if(field){focusTokenTaskElement(field);return;}
-  if(target.field&&attempt<50){setTimeout(()=>focusTokenTaskWorkbench(target,jump,attempt+1),100);return;}
-  focusTokenTaskElement(field||tab||group||host);
+  const wbFields=[...(host.querySelectorAll?.('[data-wb-field]')||[])];
+  const wbMatch=wbFields.find(item=>item?.dataset?.wbField===fieldName);
+  if(wbMatch)return wbMatch;
+  const candidates=[...(host.querySelectorAll?.(SEARCH_EXTENDED_FIELD_SELECTOR)||[])];
+  return candidates.find(item=>SEARCH_EXTENDED_FIELD_DATA_KEYS.some(key=>item?.dataset?.[key]===fieldName))||null;
 }
-function openSearchSetting(result){
-  const {entry,location}=result;
+function waitAndFocusTarget(spec,jump,attempt=0){
+  if(jump!==tokenTaskSettingsJump||!spec)return;
+  const maxAttempts=spec.maxAttempts||50;
+  const host=spec.root?document.querySelector(spec.root):null;
+  if(!host){
+    const shouldRetryHost=spec.root&&spec.waitForHost!==false&&(Boolean(document.body)||spec.waitForHost===true);
+    if(shouldRetryHost&&attempt<(spec.hostAttempts??25)){
+      const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
+      timer?.unref?.();
+    }
+    return;
+  }
+  expandAncestorDetails(host);
+  const safeGroup=spec.group?(globalThis.CSS?.escape?.(spec.group)||String(spec.group).replace(/["\\]/g,'\\$&')):'';
+  const scopeHost=(safeGroup&&typeof host.querySelector==='function'&&host.querySelector(`[data-config-host="${safeGroup}"]`))||host;
+  const tabs=[...(scopeHost.querySelectorAll?.('[data-wb-section]')||[])];
+  const tab=spec.section?tabs.find(item=>item.dataset.wbSection===spec.section):null;
+  const groups=[...(scopeHost.querySelectorAll?.('[data-wb-group]')||[])];
+  const group=spec.section?groups.find(item=>item.dataset.wbGroup===spec.section):null;
+  if(spec.section&&!tab&&!group){
+    if(attempt<maxAttempts){
+      const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
+      timer?.unref?.();
+      return;
+    }
+    focusTokenTaskElement(scopeHost,{highlight:Boolean(spec.highlight)});return;
+  }
+  if(tab&&tab.getAttribute?.('aria-selected')!=='true')tab.click();
+  if(spec.selector&&typeof scopeHost.querySelector==='function'){
+    let directNode=null;
+    try{directNode=scopeHost.querySelector(spec.selector);}catch(_){directNode=null;}
+    if(directNode){focusTokenTaskElement(directNode,{highlight:Boolean(spec.highlight)});return;}
+    if(attempt<maxAttempts){
+      const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
+      timer?.unref?.();
+      return;
+    }
+  }
+  const field=spec.field?matchSearchField(scopeHost,spec.field,spec.fieldAttr):null;
+  if(field){focusTokenTaskElement(field,{highlight:Boolean(spec.highlight)});return;}
+  if(spec.field&&attempt<maxAttempts){
+    const timer=setTimeout(()=>waitAndFocusTarget(spec,jump,attempt+1),80);
+    timer?.unref?.();
+    return;
+  }
+  focusTokenTaskElement(field||tab||group||scopeHost,{highlight:Boolean(spec.highlight)});
+}
+function focusTokenTaskWorkbench(target,jump,attempt=0){
+  return waitAndFocusTarget(target,jump,attempt);
+}
+async function openSearchPage(data){
+  if(!Array.isArray(data))return false;
+  const [,,,routeKind,tab,opts={}]=data;
+  if(routeKind==='home-section'){goHomeSection(tab);return true;}
+  if(!routeKind){showDetail(tab);return true;}
   const jump=++tokenTaskSettingsJump;
-  /* 记忆页有「记录 / 设置」两条路由，先切到设置再导航，否则落到记录页。 */
-  if(location.memoryRoute)memoryWorkspaceRoute=location.memoryRoute;
-  navigate(location.next,location.tab,location.subtab||'');
+  const subtab=opts.modelsTab||opts.subtab||'';
+  const nav=navigate(routeKind,tab,subtab);
+  const allowed=nav&&typeof nav.then==='function'?await nav:nav;
+  if(allowed===false||jump!==tokenTaskSettingsJump)return false;
   requestAnimationFrame(()=>{
     if(jump!==tokenTaskSettingsJump)return;
+    if(opts.modelsTab)window.CompanionModelsPage?.selectTab?.(opts.modelsTab,{notify:false});
+    if(opts.outputTab)activateOutputTab(opts.outputTab,{focus:true,scroll:true});
+    if(opts.perceptionTab)activatePerceptionTab(opts.perceptionTab,{focus:true,scroll:true});
+    if(opts.understandingTab)window.CompanionUnderstandingPage?.select?.(opts.understandingTab,{focus:true});
+    if(opts.decisionView)window.CompanionDecisionPage?.setView?.(opts.decisionView);
+    if(opts.contactView)document.querySelector(`#contactWorkspace [data-view="${opts.contactView}"]`)?.click();
+  });
+  return true;
+}
+async function openSearchSetting(result){
+  if(!result?.entry)return false;
+  const entry=result.entry;
+  const location=result.location||resolveSettingTarget(entry);
+  if(!location)return false;
+  /* 原生扩展弹窗项（game/live/reality/together）：直接打开其专属配置弹窗并滚定位字段。 */
+  if(location.nativeExtension){
+    const {id:extId,field:extField,inline}=location.nativeExtension;
+    if(inline){
+      const nav=navigate('manage','mobile');
+      const allowed=nav&&typeof nav.then==='function'?await nav:nav;
+      if(allowed===false)return false;
+      requestAnimationFrame(()=>window.CompanionNativeExtensionPanel?.focusField?.(extId,extField));
+      return true;
+    }
+    window.CompanionNativeExtensionPanel?.focusField?.(extId,extField);
+    showDetail('cap-'+extId);
+    return true;
+  }
+  const jump=++tokenTaskSettingsJump;
+  const targetSubtab=location.modelsTab||location.subtab||(location.memoryRoute||'');
+  const nav=navigate(location.next,location.tab,targetSubtab);
+  const allowed=nav&&typeof nav.then==='function'?await nav:nav;
+  if(allowed===false||jump!==tokenTaskSettingsJump)return false;
+  if(location.memoryRoute&&memoryWorkspaceRoute!==location.memoryRoute){
+    memoryWorkspaceRoute=location.memoryRoute;
+    if(route==='manage'&&manageTab==='memory')render();
+  }
+  /* 群聊专属设置（如本群主动插话）：若当前会话非群聊，先落到决策页并给出明确轻量提示。 */
+  if(location.scopeRequirement==='group'){
+    const currentScope=product?.target?.()?.scope_kind;
+    if(currentScope&&currentScope!=='group'){
+      if(location.decisionView)window.CompanionDecisionPage?.setView?.(location.decisionView);
+      toast(location.scopeHint||'此项为群聊专属设置；请先切换到群聊窗口后再编辑。');
+      return true;
+    }
+  }
+  requestAnimationFrame(()=>{
+    if(jump!==tokenTaskSettingsJump)return;
+    /* 嵌入工作区 iframe（如账号与会话中的陪伴通用模型 / 备用模型）：发消息滚动高亮。 */
+    if(location.workspaceFocus){
+      product?.focusWorkspace?.(location.workspaceFocus.workspace,location.workspaceFocus.selector,{highlight:true});
+      return;
+    }
+    /* 开始使用快速配置分区（如快速配置 → 模型）。 */
+    if(location.setupQuickBlock){
+      window.CompanionSetup?.openQuickBlock?.(location.setupQuickBlock);
+      if(location.selector){
+        waitAndFocusTarget({root:location.root||'#setupGuideHost',selector:location.selector,highlight:true},jump);
+      }
+      return;
+    }
+    if(location.modelsTab)window.CompanionModelsPage?.selectTab?.(location.modelsTab,{notify:false});
+    if(location.quotaFocus){
+      window.CompanionModelsPage?.focusQuota?.(location.quotaFocus);
+      if(location.selector){
+        waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:location.selector,highlight:true},jump);
+      }
+      return;
+    }
+    if(location.modelsTask){
+      const safeTask=globalThis.CSS?.escape?.(location.modelsTask)||String(location.modelsTask).replace(/["\\]/g,'\\$&');
+      const taskSel=`[data-fncard="${safeTask}"], [data-model-open="${safeTask}"], [data-model-kind="${safeTask}"], [data-task-kind="${safeTask}"], [data-model-task="${safeTask}"]`;
+      waitAndFocusTarget({root:location.root||'#modelWorkspace',selector:taskSel,highlight:true},jump);
+      return;
+    }
+    if(location.outputTab)activateOutputTab(location.outputTab,{scroll:false});
     if(location.understandingTab)window.CompanionUnderstandingPage?.select?.(location.understandingTab);
     if(location.decisionView)window.CompanionDecisionPage?.setView?.(location.decisionView);
-    /* 状态页：切到对应图块并打开它的编辑表单，再把焦点落到那个输入框。 */
+    if(location.selfSection)selectSelfProfileSection(location.selfSection);
+    /* 状态页：切到对应图块并打开它的编辑表单（支持加载中排队与周期子视图自动切换）。 */
     if(location.stateKind){window.CompanionStatePage?.openEditor?.(location.stateKind,location.stateField);return;}
-    /* 感知页：先切到对应分段，再按 data-perception-field 聚焦。 */
+    /* 感知页：先切到对应分段并展开子面板，再统一走 waitAndFocusTarget（兼容 data-native-field 与 data-wb-field）。 */
     if(location.perceptionTab){
-      activatePerceptionTab(location.perceptionTab,{scroll:true});
-      const focusPerception=(tries=0)=>{
-        if(jump!==tokenTaskSettingsJump)return;
-        const input=document.querySelector(`#perception-page-${location.perceptionSection} [data-perception-field="${location.perceptionField}"]`)
-          ||document.querySelector(`[data-perception-field="${location.perceptionField}"]`);
-        if(input){input.focus({preventScroll:false});input.scrollIntoView({block:"center",behavior:"smooth"});return;}
-        if(tries<20)requestAnimationFrame(()=>focusPerception(tries+1));
-      };
-      requestAnimationFrame(()=>focusPerception());
+      activatePerceptionTab(location.perceptionTab,{scroll:false});
+      const perceptionRoot=location.root||`#perception-page-${location.perceptionSection}`;
+      waitAndFocusTarget({root:perceptionRoot,section:location.focusSection||'',field:location.perceptionField||entry.field,fieldAttr:location.fieldAttr||'',selector:location.selector||'',highlight:true},jump);
       return;
     }
     if(location.identitySettings){
       /* 旧的单元测试与极简嵌入上下文可能没有详情弹窗；保留旧挂载点作为
          无弹窗环境的兼容焦点，正式小屋始终走标题按钮打开的设置弹窗。 */
-      if(!$('#detailDialog')?.classList){focusTokenTaskWorkbench({root:location.root,section:location.focusSection!==undefined?location.focusSection:entry.section,field:entry.field},jump);return;}
+      if(!$('#detailDialog')?.classList){waitAndFocusTarget({root:location.root,section:location.focusSection!==undefined?location.focusSection:entry.section,field:entry.field,fieldAttr:location.fieldAttr||'',highlight:true},jump);return;}
       openIdentitySettings(location.identitySettings);
       const identityTarget=identitySettingsTarget(location.identitySettings,entry.field,location.focusSection||'');
-      if(identityTarget)focusTokenTaskWorkbench(identityTarget,jump);
+      if(identityTarget)waitAndFocusTarget({...identityTarget,highlight:true},jump);
       return;
     }
     if(location.expressionModule)activateExpressionModule(location.expressionModule);
+    if(location.contactFocus&&typeof window.CompanionContactPage?.focusField==='function'){
+      window.CompanionContactPage.focusField(location.contactField||entry.field,location.contactSection||entry.section||'');
+      return;
+    }
     if(location.contactView)document.querySelector(`#contactWorkspace [data-view="${location.contactView}"]`)?.click();
     if(entry.group==='conversation.presentation'){
       if(!location.understandingTab)window.CompanionReplyPage?.selectSection?.(entry.section,{scroll:false});
@@ -5928,10 +6952,18 @@ function openSearchSetting(result){
       const details=$('.phone-advanced');
       if(details)details.open=true;
     }
-    const section=location.understandingTab?'':location.focusSection!==undefined?location.focusSection
+    if(location.tuningField&&typeof window.CompanionTuningPage?.focusField==='function'){
+      window.CompanionTuningPage.focusField(location.tuningField);
+    }
+    if(location.selector){
+      waitAndFocusTarget({root:location.root||'#shellPanel',selector:location.selector,highlight:true},jump);
+      return;
+    }
+    const section=location.understandingTab||location.selfSection?'':location.focusSection!==undefined?location.focusSection
       :entry.sectionCount>1?entry.section:'';
-    focusTokenTaskWorkbench({root:location.root,section,field:entry.field},jump);
+    waitAndFocusTarget({root:location.root,group:entry.group,section,field:entry.field,fieldAttr:location.fieldAttr||'',highlight:true},jump);
   });
+  return true;
 }
 function openTokenTaskSettings(kind){
   if(typeof kind!=='string'||!kind)return false;
@@ -5960,9 +6992,118 @@ function openTokenTaskSettings(kind){
   });
   return true;
 }
-function openSearch(){if($('#detailDialog').open)closeDetail();searchScope='all';invalidateSearchCache();clearTimeout(searchRenderTimer);searchRenderTimer=0;$('#globalSearch').value='';renderSearch();$('#searchDialog').showModal();$('#globalSearch').focus();}
+let searchCatalogPromise=null;
+function ensureSearchCatalog(){
+  const existing=window.CompanionSearchRegistry?.getCatalog?.();
+  if(existing)return Promise.resolve(existing);
+  if(searchCatalogPromise)return searchCatalogPromise;
+  if(!window.CompanionProduct?.hosted?.()||typeof window.CompanionProduct?.request!=='function'){
+    return Promise.resolve(null);
+  }
+  searchCatalogPromise=window.CompanionProduct.request('GET','search/catalog')
+    .then(data=>{
+      if(data&&typeof data==='object'){
+        window.CompanionSearchRegistry?.setCatalog?.(data);
+        invalidateSearchCache();
+        if($('#searchDialog')?.open)renderSearch();
+      }
+      return data||null;
+    })
+    .catch(()=>null)
+    .finally(()=>{searchCatalogPromise=null;});
+  return searchCatalogPromise;
+}
+let searchDialogAnimToken=0;
+let searchCloseTimer=0;
+let searchReturnFocus=null;
+function isSearchMotionReduced(){
+  return Boolean(state?.reduceMotion
+    ||document.body?.classList?.contains?.('reduce-motion')
+    ||document.documentElement?.dataset?.motion==='off'
+    ||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
+}
+function closeSearch({restoreFocus=true,immediate=false}={}){
+  const dlg=$('#searchDialog');
+  if(!dlg)return false;
+  if(searchRenderTimer){clearTimeout(searchRenderTimer);searchRenderTimer=0;}
+  if(!immediate&&dlg.open&&dlg.classList?.contains?.('is-closing'))return true;
+  const token=++searchDialogAnimToken;
+  if(searchCloseTimer){clearTimeout(searchCloseTimer);searchCloseTimer=0;}
+  const targetFocus=restoreFocus?(searchReturnFocus?.isConnected?searchReturnFocus:$('#searchButton')):null;
+  if(!dlg.open){
+    dlg.classList?.remove?.('is-closing');
+    if(restoreFocus)searchReturnFocus=null;
+    return false;
+  }
+  const finalize=()=>{
+    if(token!==searchDialogAnimToken)return;
+    if(searchCloseTimer){clearTimeout(searchCloseTimer);searchCloseTimer=0;}
+    dlg.classList?.remove?.('is-closing');
+    if(dlg.open)dlg.close?.();
+    searchReturnFocus=null;
+    if(restoreFocus&&targetFocus?.isConnected&&typeof targetFocus.focus==='function'){
+      try{targetFocus.focus({preventScroll:true});}catch{targetFocus.focus();}
+    }
+  };
+  if(immediate||isSearchMotionReduced()||typeof dlg.classList?.add!=='function'){
+    finalize();
+    return true;
+  }
+  dlg.classList.add('is-closing');
+  const onEnd=event=>{
+    if(event&&event.target!==dlg)return;
+    finalize();
+  };
+  dlg.addEventListener?.('animationend',onEnd,{once:true});
+  searchCloseTimer=setTimeout(()=>{
+    dlg.removeEventListener?.('animationend',onEnd);
+    finalize();
+  },190);
+  searchCloseTimer?.unref?.();
+  return true;
+}
+function openSearch(initialQuery=''){
+  if($('#detailDialog')?.open)closeDetail();
+  const dlg=$('#searchDialog');
+  const token=++searchDialogAnimToken;
+  if(searchCloseTimer){clearTimeout(searchCloseTimer);searchCloseTimer=0;}
+  if(dlg){
+    const wasClosing=Boolean(dlg.classList?.contains?.('is-closing'));
+    dlg.classList?.remove?.('is-closing');
+    if(wasClosing)void dlg.offsetWidth;
+  }
+  const active=document.activeElement;
+  if(active&&active!==document.body&&(!dlg||!dlg.contains?.(active))){
+    searchReturnFocus=active;
+  }else if(!searchReturnFocus||!searchReturnFocus.isConnected){
+    searchReturnFocus=$('#searchButton')||null;
+  }
+  const preset=typeof initialQuery==='string'?initialQuery:'';
+  searchScope='all';
+  invalidateSearchCache();
+  clearTimeout(searchRenderTimer);searchRenderTimer=0;
+  const input=$('#globalSearch');
+  if(input)input.value=preset;
+  renderSearch();
+  if(dlg&&!dlg.open)dlg.showModal?.();
+  if(token===searchDialogAnimToken){
+    input?.focus?.();
+    if(preset)input?.setSelectionRange?.(preset.length,preset.length);
+  }
+  void ensureSearchCatalog();
+}
 document.addEventListener('click',event=>{
   const el=event.target.closest('button,a');if(!el)return;
+  if(el.dataset.mcHintAction&&window.CompanionMemoryCompanionHint?.handleAction){
+    if(!el.closest('#memoryWorkspace')&&!el.closest('.setup-shell')){
+      event.preventDefault();
+      void window.CompanionMemoryCompanionHint.handleAction(el.dataset.mcHintAction,{
+        onUpdate:()=>renderShellSide(),
+        notify:message=>{if(message)toast(message);},
+      });
+      return;
+    }
+  }
   if(el.hasAttribute('data-profile-avatar-remove')){
     event.preventDefault();setProfileAvatar('');toast('头像已移除，保存角色档案后生效');return;
   }
@@ -5991,12 +7132,11 @@ document.addEventListener('click',event=>{
     if(scrollToPageAnchor(hash)){event.preventDefault();return;}
   }
   if(el.dataset.personaRecreation){
-    if(!['questionnaire','create','optimize'].includes(el.dataset.personaRecreation))return;
-    personaRecreationMode=el.dataset.personaRecreation;
-    try{localStorage.setItem('companion.persona-mode',personaRecreationMode);}catch{}
-    paintPanel();
-    product.mountWorkspace();
-    requestAnimationFrame(()=>document.querySelector('[data-persona-recreation="'+personaRecreationMode+'"]')?.focus({preventScroll:true}));
+    switchPersonaMode(el.dataset.personaRecreation,'[data-persona-recreation="'+el.dataset.personaRecreation+'"]');
+    return;
+  }
+  if(el.dataset.personaSwitch){
+    switchPersonaMode(el.dataset.personaSwitch,'[data-persona-switch="'+el.dataset.personaSwitch+'"]');
     return;
   }
   if(el.dataset.selfPane){
@@ -6013,7 +7153,9 @@ document.addEventListener('click',event=>{
     navigate('manage','governance','profile');
     requestAnimationFrame(()=>{
       selectSelfProfileSection(section);
-      document.getElementById('roleProfileConfigWorkspace')?.scrollIntoView({block:'start',behavior:'smooth'});
+      const target=document.getElementById('selfChapterIntro')||document.getElementById('roleProfileConfigWorkspace');
+      const reduced=state.reduceMotion||matchMedia('(prefers-reduced-motion: reduce)').matches||document.documentElement?.dataset?.motion==='off';
+      target?.scrollIntoView({block:'start',behavior:reduced?'instant':'smooth'});
     });
     return;
   }
@@ -6083,8 +7225,29 @@ document.addEventListener('click',event=>{
   if(el.dataset.allFeatureSave!==undefined){saveAllFeatures();return;}
   if(el.dataset.allFeatureDomain!==undefined){allFeaturesState.domain=el.dataset.allFeatureDomain||'all';paintPanel();return;}
   if(el.dataset.allFeatureStatus!==undefined){allFeaturesState.status=el.dataset.allFeatureStatus||'all';paintPanel();return;}
+  if(el.dataset.allFeatureClearFilter!==undefined){
+    allFeaturesState.query='';
+    const filterInput=document.querySelector('[data-all-feature-filter]');
+    if(filterInput){filterInput.value='';filterInput.focus();}
+    filterAllFeatures('');
+    return;
+  }
+  if(el.dataset.allFeatureGlobalSearch!==undefined){
+    openSearch(allFeaturesState.query||'');
+    return;
+  }
+  if(el.dataset.allFeatureJumpSetting){
+    const row=(allFeaturesState.extraRows||[]).find(item=>item.key===el.dataset.allFeatureJumpSetting);
+    if(row?.jumpEntry)void openSearchSetting({entry:row.jumpEntry,location:row.jumpEntry.location||resolveSettingTarget(row.jumpEntry)});
+    return;
+  }
   if(el.dataset.allFeatureOpen){openAllFeatureDetail(el.dataset.allFeatureOpen,el.dataset.allFeatureOpenField||'');return;}
   if(el.dataset.allFeatureJump){const target=document.getElementById(el.dataset.allFeatureJump);if(target){target.open=true;target.scrollIntoView({behavior:'smooth',block:'start'});}return;}
+  if(el.dataset.searchSuggestion){
+    const input=$('#globalSearch');
+    if(input){input.value=el.dataset.searchSuggestion;renderSearch();input.focus();}
+    return;
+  }
   if(el.dataset.openSearch!==undefined){openSearch();return;}
   if(el.dataset.openNavigation!==undefined){navigate('manage','all');return;}
   if(el.dataset.closeNavigation!==undefined){$('#navigationDialog').close();return;}
@@ -6092,7 +7255,7 @@ document.addEventListener('click',event=>{
   if(el.dataset.closeDetail!==undefined){closeDetail();return;}
   if(el.dataset.searchFilter){setSearchScope(el.dataset.searchFilter);return;}
   if(el.dataset.clearSearch!==undefined){$('#globalSearch').value='';renderSearch();$('#globalSearch').focus();return;}
-  if(el.dataset.closeSearch!==undefined){$('#searchDialog').close();return;}
+  if(el.dataset.closeSearch!==undefined){closeSearch({restoreFocus:true});return;}
   if(el.dataset.homeSection){goHomeSection(el.dataset.homeSection);return;}
   if(el.dataset.furniture){openFurniture(el.dataset.furniture);return;}
   if(el.dataset.locateFurniture){
@@ -6109,12 +7272,13 @@ document.addEventListener('click',event=>{
   if(el.dataset.clearFurniture!==undefined){furnitureFilter='all';furnitureQuery='';$('[data-directory-search]').value='';updateFurnitureDirectory();return;}
   if(el.dataset.detail){showDetail(el.dataset.detail);return;}
   if(el.dataset.go){
+    const modelTabs=['fn','voice','image','search','laya','pricing','quota'];
     if(el.dataset.setupReplySection)navigateToReplySection(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,
       el.dataset.manageSubtab,el.dataset.setupReplySection);
     else navigate(el.dataset.go,el.dataset.lifeTarget||el.dataset.manage,el.dataset.manageSubtab);
     if(el.dataset.outputTarget)activateOutputTab(el.dataset.outputTarget,{focus:true,scroll:true});
     if(el.dataset.contactView)requestAnimationFrame(()=>document.querySelector(`#contactWorkspace [data-view="${el.dataset.contactView}"]`)?.click());
-    if(['fn','voice','image'].includes(el.dataset.modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${el.dataset.modelTabTarget}"]`)?.click());
+    if(modelTabs.includes(el.dataset.modelTabTarget))requestAnimationFrame(()=>document.querySelector(`#modelWorkspace [data-model-tab="${el.dataset.modelTabTarget}"]`)?.click());
     if(el.dataset.understandingTabTarget)requestAnimationFrame(()=>window.CompanionUnderstandingPage?.select?.(el.dataset.understandingTabTarget,{focus:true}));
     if(el.dataset.perceptionTabTarget)requestAnimationFrame(()=>activatePerceptionTab(el.dataset.perceptionTabTarget,{focus:true,scroll:true}));
     if(el.dataset.pageAnchor)requestAnimationFrame(()=>scrollToPageAnchor(el.dataset.pageAnchor));
@@ -6166,7 +7330,7 @@ document.addEventListener('click',event=>{
   if(el.dataset.albumPage!==undefined){showDetail('album');return;}
   if(el.dataset.capAction){const [key,action]=el.dataset.capAction.split(':');if(!capabilities.some(c=>c[0]===key)||state.modules[key]==='planned')return;state.modules[key]=({pause:'paused',enable:initial.modules[key],restore:initial.modules[key],remove:'removed'})[action]||state.modules[key];saved('本地预览状态已更新，真实插件配置未改变');refreshHomeCapabilities();showDetail('cap-'+key);return;}
   if(el.dataset.toggleActivity!==undefined){state.activityPaused=!state.activityPaused;saved(state.activityPaused?'示例活动已暂停，阅读位置保留':'示例活动已继续');render();showDetail('activity-reading');return;}
-  if(el.dataset.searchResult!==undefined){const result=visibleSearchResults[Number(el.dataset.searchResult)];$('#searchDialog').close();if(result?.kind==='setting')openSearchSetting(result);else if(result?.kind==='page'){const data=result.data;if(data[3]==='home-section')goHomeSection(data[4]);else if(data[3])navigate(data[3],data[4]);else showDetail(data[4]);}return;}
+  if(el.dataset.searchResult!==undefined){const result=visibleSearchResults[Number(el.dataset.searchResult)];const opensDetail=Boolean((result?.kind==='page'&&!result.data?.[3])||(result?.kind==='setting'&&result.location?.nativeExtension&&!result.location.nativeExtension.inline));closeSearch({restoreFocus:false,immediate:opensDetail});if(result?.kind==='setting')void openSearchSetting(result);else if(result?.kind==='page')void openSearchPage(result.data);return;}
   if(el.dataset.confirmReset!==undefined){state=structuredClone(initial);persist();libraryFilter='all';memoryView='list';observationFilter='records';furnitureFilter='all';furnitureQuery='';navigate('life');toast('已恢复初始预览');return;}
   if(el.dataset.export!==undefined){const blob=new Blob([JSON.stringify({kind:'ui-preview-only',version:2,configSnapshotVersion:configSnapshot.version,configSource:configSnapshot.source,settings:state},null,2)],{type:'application/json;charset=utf-8'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download='陪伴拓展页V2-脱敏设置.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);toast('已导出预览设置');}
 });
@@ -6175,9 +7339,34 @@ document.addEventListener('change',event=>{
   if(arrangementDraft&&handleRoomEditorChange(el))return;
   if(el.dataset.allFeatureToggle!==undefined){
     const group=el.dataset.allFeatureGroup;
-    allFeaturesState.draft[group][el.dataset.allFeatureField]=el.checked;
-    el.closest?.('.all-feature-row')?.classList.toggle('is-dirty',
-      allFeatureDirty(group,el.dataset.allFeatureField,el.checked));
+    const field=el.dataset.allFeatureField;
+    allFeaturesState.draft[group][field]=el.checked;
+    const rowEl=el.closest?.('.all-feature-row');
+    if(rowEl){
+      rowEl.classList.toggle('is-on',el.checked);
+      rowEl.classList.toggle('is-off',!el.checked);
+      rowEl.classList.toggle('is-dirty',allFeatureDirty(group,field,el.checked));
+      const stateEl=rowEl.querySelector?.('.all-feature-state');
+      if(stateEl)stateEl.textContent=el.checked?'已开启':'已关闭';
+    }
+    const board=allFeatureBoardGroups();
+    const allRows=board.flatMap(g=>g.rows);
+    const enabledCount=allRows.filter(allFeatureRowIsOn).length;
+    const disabledCount=allRows.length-enabledCount;
+    const dirtyCount=allFeatureDirtyCount();
+    const onCard=document.querySelector('.all-functions-summary-card.is-on b');
+    if(onCard)onCard.textContent=`${enabledCount} / ${allRows.length}`;
+    const summaryCards=document.querySelectorAll('.all-functions-summary-card');
+    if(summaryCards[1]){
+      const dirtyB=summaryCards[1].querySelector('b');
+      const dirtySmall=summaryCards[1].querySelector('small');
+      if(dirtyB)dirtyB.textContent=String(dirtyCount);
+      if(dirtySmall)dirtySmall.textContent=dirtyCount?'保存后按作用域写入':'与已保存一致';
+    }
+    const enChip=document.querySelector('[data-all-feature-status="enabled"] small');
+    const disChip=document.querySelector('[data-all-feature-status="disabled"] small');
+    if(enChip)enChip.textContent=String(enabledCount);
+    if(disChip)disChip.textContent=String(disabledCount);
     updateAllFeatureSaveState();
     return;
   }
@@ -6220,7 +7409,7 @@ document.addEventListener('paste',event=>{
 });
 document.addEventListener('input',event=>{
   const el=event.target;
-  if(el.dataset.allFeatureFilter!==undefined){filterAllFeatures(el.value);return;}
+  if(el.dataset.allFeatureFilter!==undefined){if(!event.isComposing)filterAllFeatures(el.value);return;}
   /* QQ 空间的草稿只在这里同步进状态：动作结束后整块重画，正文才不会丢。 */
   if(el.dataset.qzoneDraft==='publish'){qzoneState.publishDraft=el.value;qzoneCounts();}
   if(el.dataset.qzoneDraft==='reply'){qzoneState.replyDraft=el.value;qzoneState.replyDraftFor=Number(el.dataset.qzonePost);qzoneCounts();}
@@ -6235,6 +7424,10 @@ document.addEventListener('input',event=>{
     if(target){target.value=el.value;target.dispatchEvent(new Event('input',{bubbles:true}));}
   }
 });
+document.addEventListener('compositionend',event=>{
+  const el=event.target;
+  if(el?.dataset?.allFeatureFilter!==undefined)filterAllFeatures(el.value);
+});
 document.addEventListener('submit',event=>{
   /* 这里原先有三个「保存到预览」的表单处理器：示例日记、示例便签、示例
      反馈，都写进 localStorage 并提示「已保存」。真实内容的保存走各工作区
@@ -6242,9 +7435,10 @@ document.addEventListener('submit',event=>{
      弹窗里现在不会有 data-form 表单，保留这条兜底防止未捕获的提交刷新页面。 */
   const form=event.target;if(!form.dataset.form)return;event.preventDefault();
 });
-$('#detailDialog').addEventListener('close',()=>{identityDialogMount?.unmount?.();identityDialogMount=null;allFeatureDialogMount?.unmount?.();allFeatureDialogMount=null;window.CompanionGameAccess?.unmount();const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');if(nativeHost)window.CompanionNativeExtensionPanel?.unmount(nativeHost);$('#detailDialog').classList.remove('detail-dialog-settings','detail-dialog-native-extension');if(dialogReturnFocus?.isConnected)dialogReturnFocus.focus({preventScroll:true});else if(dialogReturnFurniture)document.querySelector('[data-furniture="'+dialogReturnFurniture+'"]')?.focus({preventScroll:true});else document.querySelector('[data-detail="'+lastDetail+'"]')?.focus({preventScroll:true});});
+$('#detailDialog').addEventListener('close',()=>{identityDialogMount?.unmount?.();identityDialogMount=null;allFeatureDialogMount?.unmount?.();allFeatureDialogMount=null;window.CompanionGameAccess?.unmount();const nativeHost=$('#dialogContent').querySelector('[data-native-extension-host]');if(nativeHost)window.CompanionNativeExtensionPanel?.unmount(nativeHost);const d=$('#detailDialog');const finishClasses=()=>{if(detailCloseTimer){clearTimeout(detailCloseTimer);detailCloseTimer=0;}if(!d.open)d.classList.remove('detail-dialog-settings','detail-dialog-native-extension');};const reduced=document.documentElement?.dataset?.motion==='off'||document.body?.classList?.contains?.('reduce-motion')||window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;if(reduced){finishClasses();}else{if(detailCloseTimer)clearTimeout(detailCloseTimer);d.addEventListener('transitionend',event=>{if(event.target===d&&event.propertyName==='transform'&&!d.open)finishClasses();},{once:true});detailCloseTimer=setTimeout(finishClasses,260);}if(dialogReturnFocus?.isConnected)dialogReturnFocus.focus({preventScroll:true});else if(dialogReturnFurniture)document.querySelector('[data-furniture="'+dialogReturnFurniture+'"]')?.focus({preventScroll:true});else document.querySelector('[data-detail="'+lastDetail+'"]')?.focus({preventScroll:true});});
 $('#detailDialog').addEventListener('click',event=>{if(event.target!==event.currentTarget)return;const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)closeDetail();});
-$('#searchDialog').addEventListener('click',event=>{if(event.target===event.currentTarget){const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)event.currentTarget.close();}});
+$('#searchDialog')?.addEventListener?.('cancel',event=>{event.preventDefault();closeSearch({restoreFocus:true});});
+$('#searchDialog')?.addEventListener?.('click',event=>{if(event.target===event.currentTarget){const r=event.currentTarget.getBoundingClientRect();if(event.clientX<r.left||event.clientX>r.right||event.clientY<r.top||event.clientY>r.bottom)closeSearch({restoreFocus:true});}});
 $('#searchButton').addEventListener('click',openSearch);
 /* 缩略态下点小屋 = 回到首页。单独绑一个监听而不是靠 document 上的委托：
    委托那层开头会 closest('button,a') 过滤，而小屋区里没有按钮，
@@ -6269,6 +7463,19 @@ $('#globalSearch').addEventListener('compositionend',scheduleSearchRender);
 $('#globalSearch').addEventListener('keydown',handleGlobalSearchKeydown);
 document.addEventListener('keydown',event=>{
   if(arrangementDraft&&handleRoomEditorKey(event))return;
+  const personaTab=event.target.closest?.('[role="tab"][data-persona-recreation]');
+  if(personaTab&&['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){
+    const tabs=$$('.persona-mode-grid [role="tab"][data-persona-recreation]');
+    const index=tabs.indexOf(personaTab);
+    if(index>=0&&tabs.length){
+      event.preventDefault();
+      const next=event.key==='Home'?0:event.key==='End'?tabs.length-1
+        :(index+(event.key==='ArrowRight'?1:tabs.length-1))%tabs.length;
+      const mode=tabs[next].dataset.personaRecreation;
+      switchPersonaMode(mode,'[role="tab"][data-persona-recreation="'+mode+'"]');
+    }
+    return;
+  }
   const selfTab=event.target.closest?.('[role="tab"][data-self-pane]');
   if(selfTab&&['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){
     const tabs=$$('.deck-tabs [data-self-pane]');
@@ -6299,7 +7506,7 @@ document.addEventListener('keydown',event=>{
   }
   const expressionTab=event.target.closest?.('[role="tab"][data-expression-module]');
   if(expressionTab&&['ArrowRight','ArrowLeft','Home','End'].includes(event.key)){
-    const tabs=$$('[data-expression-module]');
+    const tabs=$$('[role="tab"][data-expression-module]');
     const index=tabs.indexOf(expressionTab);
     if(index>=0&&tabs.length){
       event.preventDefault();
@@ -6340,7 +7547,7 @@ document.addEventListener('keydown',event=>{
      &&!$('#searchDialog')?.open&&!$('#detailDialog')?.open&&!$('#navigationDialog')?.open){
     event.preventDefault();backHome();return;
   }
-  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();if(!$('#searchDialog').open)openSearch();}
+  if((event.metaKey||event.ctrlKey)&&event.key.toLowerCase()==='k'){event.preventDefault();const dlg=$('#searchDialog');if(!dlg?.open||dlg.classList?.contains?.('is-closing'))openSearch();else closeSearch({restoreFocus:true});}
 });
 window.addEventListener('hashchange',syncFromHash);
 window.addEventListener('popstate',syncFromHash);

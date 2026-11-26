@@ -209,9 +209,11 @@ class ConversationMessages:
         for event in events:
             record = self._read_source(event.source, context, event.capability, at)
             source_text.append(record.payload)
+        user_text = "\n".join(source_text)
         return self.knowledge.contributions(
             context,
-            text=role_instruction + "\n" + "\n".join(source_text),
+            text=role_instruction + "\n" + user_text,
+            query_text=user_text,
             at=at,
             batch_id=batch_id,
             sources=self.sources,
@@ -715,12 +717,21 @@ class ConversationMessages:
                     and self.tools is not None):
                 try:
                     actions = {tool.action for tool in self.tools.catalog_for(context, row["batch_id"])}
-                    if "image.edit" in actions:
+                    has_edit = "image.edit" in actions
+                    has_generate = "image.generate" in actions
+                    if has_edit or has_generate:
                         from zoneinfo import ZoneInfo
-                        from companion_v2.references.prompts import image_reference_instruction
+                        from companion_v2.references.prompts import (
+                            image_reference_instruction,
+                            text_wardrobe_instruction,
+                        )
                         local_date = calendar_at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
                         material = self.reference_materials.prompt_material(context, local_date=local_date)
-                        instruction = image_reference_instruction(material)
+                        instruction = (
+                            image_reference_instruction(material)
+                            if has_edit
+                            else text_wardrobe_instruction(material)
+                        )
                         if instruction:
                             request = replace(request, instruction=request.instruction + "\n" + instruction)
                 except TaskError:
@@ -826,7 +837,7 @@ class ConversationMessages:
                     and context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)):
                 try:
                     saved["cross_window"] = self.cross_window_context.capture(
-                        context, self.tasks.now(), current_text=current_text)
+                        context, self.tasks.now(), current_text=current_text, input_at=events[0].received_at)
                 except Exception as error:
                     logger.warning("V2 cross-window snapshot failed: %s", type(error).__name__)
             profile_snapshot = self.role_profile_context.capture(context, self.tasks.now())

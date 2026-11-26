@@ -34,6 +34,9 @@ test("当前日历计划没有执行确认时只标计划时段，待确认约�
   assert.doesNotMatch(renderState({now,state,life:life([])}),/窗边读书/,"当前计划已与日程合并，不占用状态区域");
   const activity = {activity_id:"reading",state:"active",title:"整理书架",started_at:"2026-09-30T03:50:00Z"};
   assert.match(renderSchedule({now,state,life:life([activity])}),/>进行中<\/span>\s*<strong>整理书架<\/strong>/);
+  const partial = renderSchedule({now,state:{...state,occurrences:{partial:true}},life:life([activity])});
+  assert.match(partial,/日程未完整读取/);
+  assert.match(partial,/<strong>整理书架<\/strong>\s*<span class="home-agenda-now-badge">进行中<\/span>/);
   state.occurrences.items[0].state="proposed";
   const proposed = renderSchedule({now,state,life:life([])});
   assert.match(proposed,/>待确认<\/small>/);

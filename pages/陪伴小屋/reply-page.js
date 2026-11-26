@@ -1,4 +1,4 @@
-﻿/* 回复设置适配器：表达页保留离线预览，决策页只挂载群聊判断分区。
+/* 回复设置适配器：表达页保留离线预览，决策页只挂载群聊判断分区。
    此前这里自带一整套字段渲染、草稿存储、幂等重试与版本冲突处理；设置部分现在
    归 workbench-page.js，本文件保留工作台不做的离线分段预览。
 
@@ -15,6 +15,7 @@ window.CompanionReplyPage = (() => {
      选项必须与后端常量一致，否则保存会被拒绝。 */
   const choices = {
     group_tool_profile: {full: "完整工具", standard: "常用工具", lean: "精简工具"},
+    private_tool_profile: {full: "完整工具", lean: "精简工具", custom: "按组自选", none: "关闭陪伴工具"},
       streaming_mode: {buffered: "收齐后分段发送", incremental: "边生成边分段发送"},
       rule_mode: {words: "词列表", regex: "正则表达式", sentences: "按句子", paragraphs: "按段落"},
       part_gap_mode: {fixed: "固定", random: "随机", log: "按文本长度"},
@@ -66,6 +67,8 @@ window.CompanionReplyPage = (() => {
       reply_diagnostic_limit: "近期回复诊断条数",
       group_wakeup_enabled: "启用群聊回应判断",
       group_tool_profile: "群聊工具档位",
+      private_tool_profile: "私聊工具档位",
+      private_tool_groups: "私聊启用的工具组",
       group_wakeup_direct_words: "直呼词", group_wakeup_context_words: "上下文关联词",
       group_wakeup_interest_keywords: "兴趣关键词",
       group_wakeup_question_enabled: "识别问题与求助",
@@ -96,6 +99,7 @@ window.CompanionReplyPage = (() => {
       private_closing_guard_window_seconds: "收尾判断窗口（秒）",
       private_closing_guard_prompt_enabled: "同时提示模型自然收尾",
       private_debounce_enabled: "启用私聊连续输入防抖",
+      private_debounce_semantic_enabled: "使用本地模型判断是否说完",
       private_debounce_min_ms: "最短静默（毫秒）",
       private_debounce_max_ms: "最长静默（毫秒）",
       private_debounce_total_ms: "单轮总上限（毫秒）",
@@ -150,7 +154,7 @@ window.CompanionReplyPage = (() => {
       reply_mention_speaker_enabled: "群聊回复时 @ 发言者",
       voice_enabled: "启用语音", voice_trigger_mode: "触发方式", voice_generation_mode: "朗读内容",
       voice_conversion_scope: "语音转换范围",
-      voice_segment_mode: "朗读段落（整段会等文字收齐后合成一次）", voice_delivery_mode: "发送形式", voice_position: "语音位置",
+      voice_segment_mode: "朗读段落", voice_delivery_mode: "发送形式", voice_position: "语音位置",
       voice_language: "语音语言", voice_foreign_text_mode: "外语文字",
       voice_direction_mode: "表演指令 / 风格强化",
       voice_provider_id: "通用 TTS 扩展", voice_zh_provider_id: "中文 TTS 扩展",
@@ -206,7 +210,7 @@ window.CompanionReplyPage = (() => {
       reply_quote_skip_chars: "回复去空白后不超过此字数时不附引用；0 表示不跳过。",
       reply_mention_speaker_enabled: "只在群聊中 @ 本轮发言者。",
       voice_trigger_mode: "决定这一轮要不要朗读，以及由谁挑句子。",
-      voice_segment_mode: "整段语气更完整；逐段出音更早。",
+      voice_segment_mode: "整段会等文字收齐后合成一次，语气更完整；逐段出音更早。",
       voice_delivery_mode: "仅语音只在完整覆盖文字时替代文字。",
       voice_language: "本窗口默认朗读语种；当轮换语种不保存。",
       voice_probability: "按百分比编辑，后端按 0–1 的小数保存。",
@@ -245,6 +249,8 @@ window.CompanionReplyPage = (() => {
       group_wakeup_owner_direct_words: "只对上方主要成员账号生效。",
       group_wakeup_interest_probability: "命中兴趣关键词后，按此概率进入模型参与判断；未抽中时不为该线索调用模型。0 表示关闭，1 表示全部进入，进入后仍可旁听。",
       group_tool_profile: "完整保留可用工具；常用只挂群聊常用能力；精简会移除其他插件提供的工具，包括外部记忆与搜索。选择精简可减少工具开销，也会减少模型可调用的能力。",
+      private_tool_profile: "控制私聊中挂载的陪伴工具范围（跟随角色默认，支持单窗口覆盖），始终保留你在 AstrBot 人格卡中配置的其他插件工具。完整保留全部可用陪伴工具；精简仅保留待办、日程、记忆与日常互动；按组自选可自由勾选功能组；关闭陪伴工具将不注入本插件工具。工具清单整轮固定，不影响前缀缓存。",
+      private_tool_groups: "仅在「按组自选」时生效，勾选本角色私聊需要保留的陪伴工具功能组；当记忆、日程或记录任一组开启时自动附带本轮证据句柄。",
       group_wakeup_question_threshold: "答疑开启时，问题与求助候选评分需达到此值才进入决策。其他成员正在交流、已有回答及近期已接话会降权；达到阈值仍可旁听。范围 0–100。",
       group_wakeup_cold_group_enabled: "开启后，群聊长时间安静时可把重新开场作为判断材料。",
       group_wakeup_cold_group_threshold: "冷群重新开场所需的参与强度参考值，范围 0–100。",
@@ -267,6 +273,7 @@ window.CompanionReplyPage = (() => {
       private_closing_guard_window_seconds: "只在这个时间窗口内判断收尾；超过窗口后仍按普通消息回复。范围 60–7200 秒。",
       private_closing_guard_prompt_enabled: "未触发静默时，把收尾语境作为本轮提示，提醒模型不要另起话题、追问或再补一条同义道别。",
       private_debounce_enabled: "仅纯文本私聊生效：第一条消息立即开始准备，短线补充并入同一轮，只触发一次模型请求。图片、语音、视频、文件、引用和命令立即处理。",
+      private_debounce_semantic_enabled: "需要在 AstrBot 插件配置中设置本地 ONNX 模型目录。等待补话仍受单轮总上限限制。",
       private_debounce_min_ms: "长消息靠近这个下限；与最长静默相同时使用固定等待，推荐从 1500 毫秒起调整。",
       private_debounce_max_ms: "短消息靠近这个上限；实际窗口还受单轮总上限约束，默认 4000 毫秒。",
       private_debounce_total_ms: "从第一条消息开始计算，达到该时间后不再等待新消息；默认 8000 毫秒，不能小于最长静默。",
@@ -328,7 +335,8 @@ window.CompanionReplyPage = (() => {
                 "content_cleanup_rule", "content_cleanup_words", "content_replacement_enabled",
                 "content_replacements"]},
       {id: "wakeup_direct", title: "明确参与信号", help: "",
-       fields: ["group_wakeup_enabled", "group_tool_profile", "group_wakeup_direct_words", "group_wakeup_context_words",
+       fields: ["group_wakeup_enabled", "group_tool_profile", "private_tool_profile", "private_tool_groups",
+                "group_wakeup_direct_words", "group_wakeup_context_words",
                 "group_wakeup_question_enabled", "group_wakeup_question_threshold"]},
       {id: "wakeup_interest", title: "兴趣与概率参与", help: "",
        fields: ["group_wakeup_interest_keywords", "group_wakeup_interest_probability",
@@ -350,7 +358,7 @@ window.CompanionReplyPage = (() => {
                 "group_conversation_followup_max_turns"]},
       {id: "private_debounce", title: "私聊节奏 · 连续输入", help: "第一条消息到达即开始准备，后续文本并入同一轮；总等待不超过配置上限。",
        fields: ["private_debounce_enabled", "private_debounce_min_ms", "private_debounce_max_ms",
-                "private_debounce_total_ms"]},
+                "private_debounce_total_ms", "private_debounce_semantic_enabled"]},
       {id: "silence_policy", title: "沉默策略", help: "统一管理哪些情况允许自动沉默；具体窗口与阈值仍在下方各分区调整。忙碌与休息闸门使用下方独立设置，它们只延期、不取消。Laya 的 wait/silent 与未点名群聊旁听仍由决策和群聊参与设置控制。",
        fields: ["recall_silence_enabled", "private_closing_guard_enabled", "group_air_guard_enabled"]},
       {id: "group_air_guard", title: "空气护栏 · 细则", help: "",
@@ -417,6 +425,7 @@ window.CompanionReplyPage = (() => {
     segmentedChoices: ["rule_mode", "part_gap_mode", "streaming_mode", "prompt_style_mode"],
     inputs: {
       content_cleanup_scope: "chips",
+      private_tool_groups: "chips",
       split_words: "word-list", content_cleanup_words: "word-list", recall_forbidden_words: "word-list",
       content_replacements: "replacement-list", component_order: "order-list",
       group_wakeup_direct_words: "word-list", group_wakeup_context_words: "word-list",
@@ -427,8 +436,16 @@ window.CompanionReplyPage = (() => {
     chipOptions: {
       content_cleanup_scope: {mode: "multi", options: ["leading", "middle", "trailing"],
         labels: {leading: "句首", middle: "句中", trailing: "句尾"}, hideInput: true},
+      private_tool_groups: {mode: "multi",
+        options: ["agenda", "calendar", "memory", "records", "interaction", "media",
+          "diagnostics", "relay", "extensions"],
+        labels: {agenda: "待办与提醒", calendar: "日程与约定", memory: "记忆读写",
+          records: "成长与关系记录", interaction: "日常互动与查询", media: "生图与视觉媒体",
+          diagnostics: "自检与诊断", relay: "跨窗口递话", extensions: "扩展与外部能力"},
+        hideInput: true},
     },
     visibility: {
+      private_tool_groups: {private_tool_profile: "custom"},
       streaming_mode: {streaming: true},
       prompt: {llm_controlled: true},
       split_words: {rule_mode: "words"},
@@ -443,6 +460,7 @@ window.CompanionReplyPage = (() => {
       private_closing_guard_window_seconds: {private_closing_guard_enabled: true},
       private_closing_guard_prompt_enabled: {private_closing_guard_enabled: true},
       private_debounce_min_ms: {private_debounce_enabled: true},
+      private_debounce_semantic_enabled: {private_debounce_enabled: true},
       private_debounce_max_ms: {private_debounce_enabled: true},
       private_debounce_total_ms: {private_debounce_enabled: true},
     },
@@ -1133,9 +1151,58 @@ window.CompanionReplyPage = (() => {
       + `<p>${e(message)}</p></div>`;
   }
 
-  function previewModalMarkup() {
+  let previewModalCloseTimer = null;
+  function previewModalCanAnimate(node) {
+    return Boolean(
+      node
+      && typeof requestAnimationFrame === "function"
+      && typeof window.getComputedStyle === "function"
+      && !document.body?.classList?.contains("reduce-motion")
+      && document.documentElement?.dataset?.motion !== "off"
+      && !window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches
+    );
+  }
+  function openPreviewModal() {
+    const wasClosing = Boolean(previewModalCloseTimer);
+    clearTimeout(previewModalCloseTimer);
+    previewModalCloseTimer = null;
+    const wasOpen = state.previewConfigOpen;
+    state.previewConfigOpen = true;
+    renderPreview({animateModalEnter: !wasOpen || wasClosing});
+    root?.querySelector?.('[data-reply-action="preview-modal-close"]')?.focus?.();
+  }
+  function closePreviewModal() {
+    if (!state.previewConfigOpen || previewModalCloseTimer) return;
+    const modal = root?.querySelector?.("[data-reply-preview-modal]");
+    const myVersion = version;
+    const finish = () => {
+      previewModalCloseTimer = null;
+      if (!live(myVersion)) return;
+      state.previewConfigOpen = false;
+      renderPreview();
+      if (root?.isConnected) root.querySelector?.('[data-reply-action="preview-config"]')?.focus?.({preventScroll: true});
+    };
+    if (!previewModalCanAnimate(modal) || modal.hidden) {
+      finish();
+      return;
+    }
+    if (modal.contains?.(document.activeElement)) document.activeElement?.blur?.();
+    modal.setAttribute?.("inert", "");
+    modal.classList.remove("is-open");
+    modal.classList.add("is-closing");
+    const delay = document.documentElement?.dataset?.motion === "low" ? 110 : 185;
+    previewModalCloseTimer = setTimeout(finish, delay);
+  }
+  function onKeyDown(event) {
+    if (event.key === "Escape" && state.previewConfigOpen) {
+      event.preventDefault?.();
+      closePreviewModal();
+    }
+  }
+  function previewModalMarkup(animateEnter = false) {
     const option = (key, name, value, options) => `<label class="reply-preview-option"><span>${name}</span><select data-reply-preview-option="${key}">${options.map(([optionKey, label]) => `<option value="${optionKey}"${value === optionKey ? " selected" : ""}>${label}</option>`).join("")}</select></label>`;
-    return `<div class="reply-preview-modal" data-reply-preview-modal${state.previewConfigOpen ? "" : " hidden"} role="dialog" aria-modal="true" aria-labelledby="reply-preview-modal-title">`
+    const openClass = state.previewConfigOpen && !animateEnter ? " is-open" : "";
+    return `<div class="reply-preview-modal${openClass}" data-reply-preview-modal${state.previewConfigOpen ? "" : " hidden"} role="dialog" aria-modal="true" aria-labelledby="reply-preview-modal-title">`
       + `<div class="reply-preview-modal-scrim" data-reply-action="preview-modal-close"></div><div class="reply-preview-modal-card">`
       + `<header><h3 id="reply-preview-modal-title">预览配置</h3><button type="button" class="icon-button" data-reply-action="preview-modal-close" aria-label="关闭预览配置">${icon("x")}</button></header>`
       + `<div class="reply-preview-modal-body"><fieldset><legend>示例预设</legend><div class="reply-preview-modal-segmented">${["simple","complex","custom"].map(key => `<button type="button" class="${state.examplePreset === key ? "is-selected" : ""}" data-reply-example="${key}">${key === "simple" ? "简单示例" : key === "complex" ? "复杂示例" : "自定义"}</button>`).join("")}</div></fieldset>`
@@ -1144,7 +1211,7 @@ window.CompanionReplyPage = (() => {
       + `<p class="reply-preview-modal-lock">${icon("lock-keyhole")} 引用位置由回复分段设置决定</p><label class="reply-preview-modal-switch"><input type="checkbox" data-reply-preview-protection ${state.previewProtection ? "checked" : ""}><span>高亮保护范围</span></label>`
       + `</div></div></div>`;
   }
-  function renderPreview() {
+  function renderPreview({animateModalEnter = false} = {}) {
     const host = anchor("preview");
     if (!host) return;
     if (!previewEnabled()) {
@@ -1155,6 +1222,8 @@ window.CompanionReplyPage = (() => {
     const locked = state.loading || state.denied || !state.status;
     const module = root?.dataset?.expressionModule || "expression-text";
     const title = module === "expression-voice" ? "朗读位置预览" : module === "expression-platform" ? "组件顺序预览" : "分段效果预览";
+    const shouldAnimateEnter = animateModalEnter && state.previewConfigOpen
+      && typeof requestAnimationFrame === "function" && typeof window.getComputedStyle === "function";
     host.innerHTML = `<section class="reply-preview" aria-labelledby="reply-preview-title">`
       + `<header class="reply-preview-head"><h3 id="reply-preview-title">${title}<span class="reply-preview-live">实时</span></h3><div class="reply-preview-head-actions"><button type="button" class="button small" data-reply-action="preview-config">${icon("sliders-horizontal")}预览配置</button><button type="button" class="button small" data-reply-action="preview" ${locked || state.busy ? "disabled" : ""}>立即预览</button></div></header>`
       + `<div class="reply-preview-state-grid"><article class="reply-preview-state${state.busy ? " is-active" : ""}"><strong>${icon("loader-circle")}计算中</strong></article><article class="reply-preview-state${state.preview && !state.previewError && !state.busy ? " is-active is-ok" : ""}"><strong>${icon("check-circle-2")}已更新</strong></article><article class="reply-preview-state${state.previewError ? " is-active is-error" : ""}"><strong>${icon("triangle-alert")}预览失败</strong></article></div>`
@@ -1169,7 +1238,11 @@ window.CompanionReplyPage = (() => {
       + `<p class="reply-preview-status" id="reply-preview-status" role="status" aria-live="polite">${state.busy ? "正在计算预览…" : state.previewError ? e(state.previewError) : "等待预览"}</p>`
       + `<div id="reply-preview-result" class="reply-preview-result" aria-live="polite">`
       + (state.preview ? previewMarkup(state.preview) : '<p class="reply-muted">等待首次预览</p>')
-      + `</div></div></div></section>${previewModalMarkup()}`;
+      + `</div></div></div></section>${previewModalMarkup(shouldAnimateEnter)}`;
+    if (shouldAnimateEnter) {
+      const modal = host.querySelector?.("[data-reply-preview-modal]");
+      if (modal) requestAnimationFrame(() => { if (state.previewConfigOpen && !previewModalCloseTimer) modal.classList?.add?.("is-open"); });
+    }
   }
 
   function previewStatus(message) {
@@ -1345,14 +1418,11 @@ window.CompanionReplyPage = (() => {
       return;
     }
     if (previewAction === "preview-config") {
-      state.previewConfigOpen = true;
-      renderPreview();
-      root?.querySelector?.('[data-reply-action="preview-modal-close"]')?.focus?.();
+      openPreviewModal();
       return;
     }
     if (previewAction === "preview-modal-close") {
-      state.previewConfigOpen = false;
-      renderPreview();
+      closePreviewModal();
       return;
     }
     const target = event.target.closest("[data-wb-word-add], [data-wb-word-remove], [data-wb-replacement-add], [data-wb-replacement-remove], [data-wb-order-start], [data-wb-order-move], [data-wb-order-remove], [data-wb-order-add], [data-wb-order-natural], [data-wb-reset]");
@@ -1367,13 +1437,17 @@ window.CompanionReplyPage = (() => {
     previewTicket++;
     clearTimeout(previewTimer);
     previewTimer = null;
+    clearTimeout(previewModalCloseTimer);
+    previewModalCloseTimer = null;
     if (instance) instance.unmount();
     if (root) {
       root.removeEventListener("input", onInput);
       root.removeEventListener("change", onInput);
       root.removeEventListener("click", onClick);
+      root.removeEventListener("keydown", onKeyDown);
       root.textContent = "";
     }
+    if (typeof window !== "undefined") window.removeEventListener?.("keydown", onKeyDown);
     instance = null; root = null; route = null; activeSections = spec.sections;
     initialSection=null;
     statusListener=null;
@@ -1430,9 +1504,13 @@ window.CompanionReplyPage = (() => {
     if (!root || !instance) return false;
     const wasVoice = root.dataset.expressionModule === "expression-voice";
     const allowed = expressionModuleSections[module] || activeSections.map(section => section.id);
-    instance.setVisibleGroups?.(allowed, expressionModuleDefaults[module] || allowed[0] || "");
-    root.dataset.expressionModule = module || "";
     const voice = module === "expression-voice";
+    instance.setVisibleGroups?.(
+      allowed,
+      expressionModuleDefaults[module] || allowed[0] || "",
+      {navigationLimit: voice ? 0 : activeSections.length},
+    );
+    root.dataset.expressionModule = module || "";
     const text = module === "expression-text";
     const scopeNote = anchor("scope");
     if (scopeNote) {
@@ -1455,11 +1533,31 @@ window.CompanionReplyPage = (() => {
     return true;
   }
 
+  function perceptionScopeNote(module) {
+    if (module === "forwards") {
+      return "<strong>改写范围与继承说明</strong>"
+        + "<p>控制当前窗口是否展开合并转发的节点内容、媒体与阅读提示；留空时继承角色默认。单条消息转发数、节点上限与嵌套深度由下方全局解析上限统一管控。</p>";
+    }
+    if (module === "image") {
+      return "<strong>普通聊天的图片由 AstrBot 核心管线送入本轮请求</strong>"
+        + "<p>此处配置视觉转述缓存、识图失败冷却与上下文图片描述条数，用于提升重复图片与连续看图体验；场景级开关在「总览 → 适用范围」中管理。</p>";
+    }
+    if (module === "file") {
+      return "<strong>文件理解按格式白名单与体积上限解析</strong>"
+        + "<p>可选择纳入解析的文件格式并设置单文件大小、正文长度与读取超时；未安装的格式解析器会自动跳过，不会阻塞普通文字回复。</p>";
+    }
+    return "<strong>普通聊天的视频已由本插件原生理解</strong>"
+      + "<p>普通聊天的图片、视频和文件由 AstrBot 核心管线送入本轮请求。视频默认开启：支持视频输入的 Gemini 类模型直接读取整段原视频；其他模型用宿主自带的 ffmpeg 抽帧后作为图片送入同一轮请求，不依赖外部视频插件。超时或抽帧失败时本轮不带视频继续，不会阻塞文字回复。本页的转述和文件读取设置用于 V2 独立任务及历史兼容。</p>";
+  }
+
   function setPerceptionModule(module) {
     if (!root || !instance || root.dataset?.replyView !== "perception") return false;
-    const sections = perceptionModuleSections[module] || perceptionModuleSections.overview;
+    const resolved = module in perceptionModuleSections ? module : "overview";
+    const sections = perceptionModuleSections[resolved] || perceptionModuleSections.overview;
     instance.setVisibleGroups?.(sections, sections[0] || "");
-    root.dataset.perceptionModule = module in perceptionModuleSections ? module : "overview";
+    root.dataset.perceptionModule = resolved;
+    const scope = root.querySelector?.('[data-reply-part="scope"]');
+    if (scope) scope.innerHTML = perceptionScopeNote(resolved);
     return true;
   }
 
@@ -1533,9 +1631,9 @@ window.CompanionReplyPage = (() => {
     const diagnostics = [undefined, "decision"].includes(options.view)
       ? '<div data-reply-part="diagnostics"></div>' : "";
     const scopeNote = options.view === "decision"
-      ? '<aside class="reply-scope-note" role="note"><strong>基础唤醒后才进行决策</strong><p>答疑默认关闭，弱相关词默认留空。角色默认供各群继承；选中具体群时编辑本群覆盖，已单独设置的群字段不随角色默认改变。明确 @、引用或直接呼唤优先，其他候选由 Laya 结合有效开关与近期群历史判断是否旁听。私聊收尾沉默只处理纯道别、致谢或简短应声，且角色上一轮已经收尾；带问题、请求、图片或新内容的消息不受影响。私聊纯文本防抖与合并总窗口在「参与节奏 → 私聊节奏 · 连续输入」中配置；图片、语音、视频、文件、引用和命令不参与合并。</p></aside>' : options.view === "perception"
-      ? '<aside class="reply-scope-note" role="note"><strong>普通聊天的视频已由本插件原生理解</strong>' +
-        '<p>普通聊天的图片、视频和文件由 AstrBot 核心管线送入本轮请求。视频默认开启：支持视频输入的 Gemini 类模型直接读取整段原视频；其他模型用宿主自带的 ffmpeg 抽帧后作为图片送入同一轮请求，不依赖外部视频插件。超时或抽帧失败时本轮不带视频继续，不会阻塞文字回复。本页的转述和文件读取设置用于 V2 独立任务及历史兼容。</p></aside>'
+      ? '<aside class="reply-scope-note" role="note"><strong>基础唤醒后才进行决策</strong><p>答疑默认关闭，弱相关词默认留空。角色默认供各群继承；选中具体群时编辑本群覆盖，已单独设置的群字段不随角色默认改变。明确 @、引用或直接呼唤优先，其他候选由 Laya 结合有效开关与近期群历史判断是否旁听。私聊收尾沉默只处理纯道别、致谢或简短应声，且角色上一轮已经收尾；带问题、请求、图片或新内容的消息不受影响。私聊纯文本防抖与合并总窗口在「参与节奏 → 私聊节奏 · 连续输入」中配置；图片、语音、视频、文件、引用和命令不参与合并。</p></aside>'
+      : options.view === "perception"
+      ? `<aside class="reply-scope-note" role="note" data-reply-part="scope">${perceptionScopeNote(options.perceptionModule || "overview")}</aside>`
       : '<aside class="reply-scope-note" role="note" data-reply-part="scope">' +
         expressionScopeNote(options.expressionModule) + '</aside>';
     root.innerHTML = scopeNote + '<div data-reply-part="settings"></div>'
@@ -1544,6 +1642,8 @@ window.CompanionReplyPage = (() => {
     root.addEventListener("input", onInput);
     root.addEventListener("change", onInput);
     root.addEventListener("click", onClick);
+    root.addEventListener("keydown", onKeyDown);
+    if (typeof window !== "undefined") window.addEventListener?.("keydown", onKeyDown);
     instance = window.CompanionWorkbench.create({
       group: GROUP,
       title: options.expressionModule ? moduleTitle : pageSpec.title,

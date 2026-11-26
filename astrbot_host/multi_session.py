@@ -21,7 +21,7 @@ from companion_v2.adapters.astrbot.group import NativeGroupBridge, _is_sticker_s
 from companion_v2.adapters.astrbot.onebot import OneBotPrivateSender
 from companion_v2.adapters.astrbot.onebot_group import OneBotGroupSender
 from companion_v2.adapters.astrbot.platform_sender import AstrBotPlatformSender
-from companion_v2.adapters.astrbot.presence import OneBotPresencePort
+from companion_v2.adapters.astrbot.presence import native_presence_port
 from companion_v2.adapters.astrbot.provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES
 from companion_v2.configuration.store import open_configuration_store
 from companion_v2.adapters.astrbot.provider_catalog import (TextProviderSettings, assemble_providers,
@@ -152,6 +152,40 @@ class MultiPrivateBridge(NativePrivateBridge):
         self.target_for_scope(scope)
         return super().client(scope)
 
+    @staticmethod
+    def _core_reply_non_forward_text(event) -> str:
+        """Extract private baseline text (Plain, stickers, Face/Mface, trusted STT) without forwards."""
+        from companion_v2.adapters.astrbot.voice_stt import VOICE_TRANSCRIPT_PREFIX, trusted_stt_transcript
+
+        message = getattr(event, "message_obj", None)
+        stt_text = trusted_stt_transcript(event)
+        stt_used = False
+        pieces = []
+        for part in getattr(message, "message", ()):
+            kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+            if kind == "Plain" and isinstance(getattr(part, "text", None), str):
+                if stt_text and part.text.strip() == "[语音消息]" and not stt_used:
+                    pieces.append(VOICE_TRANSCRIPT_PREFIX + stt_text)
+                    stt_used = True
+                else:
+                    if stt_text and stt_text in part.text:
+                        stt_used = True
+                    pieces.append(part.text)
+            elif kind in ("Face", "Mface"):
+                # A sticker is an emotional expression, not an empty message:
+                # keep a bounded marker so the model can answer the feeling
+                # instead of seeing nothing (or refusing the whole turn).
+                pieces.append("[表情]")
+        if stt_text and not stt_used:
+            pieces.append(VOICE_TRANSCRIPT_PREFIX + stt_text)
+        raw_message = getattr(message, "raw_message", None)
+        raw_segments = raw_message.get("message") if isinstance(raw_message, Mapping) else None
+        if isinstance(raw_segments, list):
+            for segment in raw_segments:
+                if _is_sticker_segment(segment):
+                    pieces.append("[表情包]")
+        return "".join(pieces)
+
     async def capture_core_reply(self, event):
         """Authenticate a private route for AstrBot's reply path without reading attachments."""
         try:
@@ -194,35 +228,9 @@ class MultiPrivateBridge(NativePrivateBridge):
                 raise TaskError("host_client_mismatch", "private host account changed during persona lookup")
             self.client(scope)
             recipients = AudienceRef(scope, (actor.subject,))
-            from companion_v2.adapters.astrbot.voice_stt import VOICE_TRANSCRIPT_PREFIX, trusted_stt_transcript
-
-            stt_text = trusted_stt_transcript(event)
-            stt_used = False
-            pieces = []
-            for part in getattr(message, "message", ()):
-                kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
-                if kind == "Plain" and isinstance(getattr(part, "text", None), str):
-                    if stt_text and part.text.strip() == "[语音消息]" and not stt_used:
-                        pieces.append(VOICE_TRANSCRIPT_PREFIX + stt_text)
-                        stt_used = True
-                    else:
-                        if stt_text and stt_text in part.text:
-                            stt_used = True
-                        pieces.append(part.text)
-                elif kind in ("Face", "Mface"):
-                    # A sticker is an emotional expression, not an empty message:
-                    # keep a bounded marker so the model can answer the feeling
-                    # instead of seeing nothing (or refusing the whole turn).
-                    pieces.append("[表情]")
-            if stt_text and not stt_used:
-                pieces.append(VOICE_TRANSCRIPT_PREFIX + stt_text)
-            raw_message = getattr(message, "raw_message", None)
-            raw_segments = raw_message.get("message") if isinstance(raw_message, Mapping) else None
-            if isinstance(raw_segments, list):
-                for segment in raw_segments:
-                    if _is_sticker_segment(segment):
-                        pieces.append("[表情包]")
-            text = "".join(pieces)
+            from .core_reply_forwards import combine_text_and_forward_summary, get_parsed_forwards
+            text = combine_text_and_forward_summary(
+                self._core_reply_non_forward_text(event), get_parsed_forwards(event))
             return Outcome.success(NativeConversationInput(
                 event_id, principal, ConversationRoute(scope, user=actor.subject), recipients,
                 text, at, role, instruction,
@@ -303,7 +311,7 @@ class MultiPrivateBridge(NativePrivateBridge):
                        recipients=AudienceRef(scope, (actor.subject,)),
                        role=role, instruction=instruction)
 
-    async def capture_text_only(self, event):
+    async def capture_text_only(self, event, *, include_parsed_forwards=True):
         """Keep authenticated group text when optional native media is unavailable."""
         if getattr(getattr(event.message_obj, "type", None), "value", None) != "GroupMessage":
             return Outcome.failed("host_scene_unsupported", "text-only fallback requires a native group event")
@@ -313,7 +321,8 @@ class MultiPrivateBridge(NativePrivateBridge):
         from .core_reply_video_sources import remember_capture, video_positions
         positions = video_positions(event, video_type=self.groups.video_type,
                                     component_reader=self.groups.component_reader)
-        captured = await self.groups.capture_text_only(event)
+        captured = await self.groups.capture_text_only(
+            event, include_parsed_forwards=include_parsed_forwards)
         if positions and captured.is_success:
             remember_capture(captured.unwrap(), positions)
         return captured
@@ -389,7 +398,7 @@ class MultiPresence:
 
     def port(self, context):
         session = self.session
-        return OneBotPresencePort(session.bridge, reverse_api_type=session.types.reverse_api,
+        return native_presence_port(session.bridge, context.scope, reverse_api_type=session.types.reverse_api,
             authorize=lambda: session.authorize(context), now=session.now)
 
     async def typing(self, context, **kwargs):
@@ -556,12 +565,25 @@ class MultiHostSession:
             defaults=self._model_defaults, tariff_resolver=self._tariff_resolver)
         fallback_provider_id, replacement_rules = loaded_routing(common.fallback_provider_id,
             common.replacement_rules, (model.binding.provider for model in self.models))
+        local_providers = tuple((model.binding.provider, model.local_provider()) for model in self.models)
+        image_provider = next(
+            (provider_id for provider_id, local in local_providers if "image" in local.capabilities),
+            None,
+        )
+        # Resolve native video before relay lazily: passing an inner next() as
+        # the outer next() default evaluates eagerly and raises StopIteration on
+        # native-only (e.g. Gemini-only) deployments, turning into a PEP 479
+        # RuntimeError at the coroutine boundary.
+        video_provider = (
+            next((provider_id for provider_id, local in local_providers if "video" in local.capabilities), None)
+            or next((provider_id for provider_id, local in local_providers if local.supports_video_relay), None)
+        )
         profiles = (ModelTaskProfile(REPLY_KIND, Lane.FOREGROUND, common.provider_id, common.task_prompt,
                     default_fallback=fallback_provider_id, replacement_rules=replacement_rules,
                     fallback_on_refusal=common.fallback_on_refusal,
                     max_output_tokens=common.max_output_tokens, capabilities=REPLY_TASK_CAPABILITIES,
                     prompt_sections=expression_prompt_sections()),
-                    poke_reply_profile(common.provider_id, max_output_tokens=min(1024, common.max_output_tokens)),
+                    poke_reply_profile(common.provider_id, max_output_tokens=min(4096, common.max_output_tokens)),
                     contact_profile(common.provider_id, max_output_tokens=common.max_output_tokens),
                     plan_profile(common.provider_id, max_output_tokens=min(1024, common.max_output_tokens)),
                     persona_judge_profile(common.provider_id, max_output_tokens=common.max_output_tokens),
@@ -581,18 +603,8 @@ class MultiHostSession:
                     reality_text_profile(common.provider_id),
                     *authoring_profiles(common.provider_id, draft_tokens=common.max_output_tokens),
                     *writing_profiles(common.provider_id, max_output_tokens=common.max_output_tokens),
-                    *((image_narration_profile(next(model.binding.provider for model in self.models
-                        if "image" in model.local_provider().capabilities)),)
-                      if any("image" in model.local_provider().capabilities for model in self.models) else ()),
-                    *((video_narration_profile(next(
-                        (model.binding.provider for model in self.models
-                         if "video" in model.local_provider().capabilities),
-                        next(model.binding.provider for model in self.models
-                             if model.local_provider().supports_video_relay),
-                    )),)
-                      if any("video" in model.local_provider().capabilities
-                             or model.local_provider().supports_video_relay
-                             for model in self.models) else ()))
+                    *((image_narration_profile(image_provider),) if image_provider is not None else ()),
+                    *((video_narration_profile(video_provider),) if video_provider is not None else ()))
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
         modes = ["onebot_private", "onebot_group"]
@@ -989,7 +1001,15 @@ class MultiHostSession:
             try:
                 self.application.require_running()
                 connection_lease = self.bridge.connections.acquire((target.platform_id, target.account_id))
-                captured = require(await self.bridge.capture_text_only(event))
+                from .core_reply_forwards import (
+                    FORWARD_DISABLED_SUMMARY,
+                    combine_text_and_forward_summary,
+                    format_forwards_for_observation,
+                    get_parsed_forwards,
+                )
+                parsed_forwards = get_parsed_forwards(event)
+                captured = require(await self.bridge.capture_text_only(
+                    event, include_parsed_forwards=False if parsed_forwards is not None else True))
                 if reply_candidate:
                     captured = await self._materialize_core_conversation(event, target, captured)
                 self.bridge.connections.assert_current(connection_lease)
@@ -1001,6 +1021,31 @@ class MultiHostSession:
                 # when AstrBotInboundAdapter resolves the persona a second time.
                 with self.runtime.transaction():
                     context = self.authority.groups.select(target, captured)
+                reply_snapshot = None
+                if parsed_forwards is not None:
+                    from companion_v2.conversation.reply_settings import GROUP
+                    try:
+                        reply_snapshot = self.application.reply_settings.snapshot(
+                            context.actor, context, self.now())
+                        forward_adaptation_enabled = (
+                            reply_snapshot.values.get(GROUP + ".forward_message_adaptation_enabled", True)
+                            is not False
+                        )
+                    except Exception:
+                        forward_adaptation_enabled = True
+                    if forward_adaptation_enabled:
+                        summary = format_forwards_for_observation(parsed_forwards)
+                        if summary:
+                            if FORWARD_DISABLED_SUMMARY in captured.text:
+                                captured = replace(
+                                    captured,
+                                    text=captured.text.replace(FORWARD_DISABLED_SUMMARY, summary, 1),
+                                )
+                            else:
+                                captured = replace(
+                                    captured,
+                                    text=combine_text_and_forward_summary(captured.text, parsed_forwards),
+                                )
                 # V1 records the bounded group observation before its reply
                 # handlers run.  Do the same after the authenticated binding is
                 # committed, so a later media/model failure cannot erase this
@@ -1017,7 +1062,8 @@ class MultiHostSession:
                 self._record_group_standing(event, context)
                 if reply_candidate:
                     from companion_v2.conversation.reply_settings import GROUP
-                    snapshot = self.application.reply_settings.snapshot(context.actor, context, self.now())
+                    snapshot = (reply_snapshot if reply_snapshot is not None
+                                else self.application.reply_settings.snapshot(context.actor, context, self.now()))
                     settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
                     values = group_participation_settings(self.runtime, context)
                     projection = next((persona for persona in self.bridge.groups.personas.values()
@@ -1036,11 +1082,18 @@ class MultiHostSession:
                     from companion_v2.conversation import group_high_intensity
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
-                    if reason and not group_high_intensity.allows(reason, closeout):
+                    # Issue #836: mention/wakeup candidates are direct addresses;
+                    # the high-intensity closeout cooldown must not swallow them.
+                    addressed = facts["mentioned"] or facts["native_wakeup"] or reason == "direct_word"
+                    if reason and not addressed and not group_high_intensity.allows(reason, closeout):
                         reason = ""
                     if reason:
                         gate_air = participation.air_settings(settings)
-                        if gate_air["group_high_intensity_enabled"]:
+                        # Issue #836: an explicit mention or host wakeup is the
+                        # member addressing the bot directly; the air-guard
+                        # budget exists to damp autonomous chatter, so never let
+                        # its window cap or budget silently drop these.
+                        if gate_air["group_high_intensity_enabled"] and not addressed:
                             from companion_v2.conversation import group_topic_gate
                             allowed, gate = group_topic_gate.decide(
                                 self.runtime, context, event_id=captured.event_id, reason=reason,
@@ -1076,6 +1129,8 @@ class MultiHostSession:
                             "interjection_enabled": wakeup["group_wakeup_enabled"] and values["enable_group_interjection"],
                             "interest_probability": wakeup["group_wakeup_interest_probability"],
                             "cooldown_seconds": wakeup["group_wakeup_cooldown_seconds"],
+                            **({"mention_force_reply_enabled": True}
+                               if values["mention_force_reply_enabled"] else {}),
                         },
                         "question_reference": participation.admission.question_reference(context,
                             text=captured.text, instruction=captured.instruction, at=captured.at,
@@ -1182,17 +1237,19 @@ class MultiHostSession:
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
             presence, typing_context, typing_turn, prepared_ok = None, None, None, False
+            inflight_context_key, inflight_turn_id = None, None
             try:
                 self.application.require_running()
                 connection_lease = (plan.connection_lease if plan is not None and plan.connection_lease is not None
                                     else self.bridge.connections.acquire((target.platform_id, target.account_id)))
                 self.bridge.connections.assert_current(connection_lease)
                 if plan is None:
-                    captured = require(await (
-                        self.bridge.capture_text_only(event)
-                        if isinstance(target, GroupTarget)
-                        else self.bridge.capture_core_reply(event)
-                    ))
+                    if isinstance(target, GroupTarget):
+                        from .core_reply_forwards import get_parsed_forwards as _get_parsed_forwards
+                        captured = require(await self.bridge.capture_text_only(
+                            event, include_parsed_forwards=_get_parsed_forwards(event) is None))
+                    else:
+                        captured = require(await self.bridge.capture_core_reply(event))
                     captured = await self._materialize_core_conversation(event, target, captured)
                     self._require_core_reply_target(target, captured)
                     context = self._select_core_reply_context(target, captured)
@@ -1205,6 +1262,9 @@ class MultiHostSession:
                 self.bridge.connections.assert_current(connection_lease)
                 self._validate_core_group_admission(group_admission, context, captured)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])
+                from companion_v2.conversation.native_turns import begin_inflight_turn
+                begin_inflight_turn(self.runtime, context.key, turn_id)
+                inflight_context_key, inflight_turn_id = context.key, turn_id
                 presence = self.application.presence
                 if presence is not None:
                     typing_context, typing_turn = context, turn_id
@@ -1228,14 +1288,18 @@ class MultiHostSession:
                         merged_event_ids=tuple((group_admission or {}).get("debounced_event_ids", ())))
                 segmentation_settings, presentation_settings = None, None
                 group_tool_profile = "full"
+                private_tool_profile = "full"
+                private_tool_groups = None
                 captured_voice_policy, voice_settings_available = None, False
                 captured_outbound_settings = None
                 astrbot_animated_image_understanding_enabled = False
+                forward_adaptation_enabled = True
                 if not group_admission or group_admission.get("reason") != "repeat":
                     try:
                         from companion_v2.conversation.segmentation import SegmentationPolicy
                         from companion_v2.conversation.reply_settings import (
-                            GROUP, OUTBOUND_DEFAULTS, VOICE_FIELDS, outbound_settings,
+                            GROUP, OUTBOUND_DEFAULTS, PRIVATE_TOOL_DEFAULTS, PRIVATE_TOOL_PROFILES,
+                            VOICE_FIELDS, outbound_settings, private_tool_groups_set,
                             voice_policy as parse_voice_policy,
                         )
                         from companion_v2.conversation.text_processing import OUTPUT_TEXT_FIELDS
@@ -1245,8 +1309,20 @@ class MultiHostSession:
                                                  for name in OUTPUT_TEXT_FIELDS}
                         profile = snapshot.values.get(GROUP + ".group_tool_profile", "full")
                         group_tool_profile = profile if profile in ("lean", "standard", "full") else "full"
+                        raw_private_profile = snapshot.values.get(
+                            GROUP + ".private_tool_profile", PRIVATE_TOOL_DEFAULTS["private_tool_profile"])
+                        private_tool_profile = (raw_private_profile if raw_private_profile in PRIVATE_TOOL_PROFILES
+                                                else "full")
+                        raw_private_groups = snapshot.values.get(
+                            GROUP + ".private_tool_groups", PRIVATE_TOOL_DEFAULTS["private_tool_groups"])
+                        try:
+                            private_tool_groups = tuple(sorted(private_tool_groups_set(raw_private_groups)))
+                        except Exception:
+                            private_tool_groups = None
                         astrbot_animated_image_understanding_enabled = (
                             snapshot.values.get(GROUP + ".astrbot_animated_image_understanding_enabled") is True)
+                        forward_adaptation_enabled = (
+                            snapshot.values.get(GROUP + ".forward_message_adaptation_enabled", True) is not False)
                         names = {field.name for field in fields(SegmentationPolicy)} | {
                             "streaming", "part_gap_mode", "part_gap_ms", "part_gap_min_ms",
                             "part_gap_max_ms", "part_gap_log_base"}
@@ -1278,6 +1354,28 @@ class MultiHostSession:
                         voice_settings_available = True
                     except Exception as error:
                         logger.warning("[CompanionV2] 核心回复文字设置暂不可读，保留宿主发送 error_type=%s", type(error).__name__)
+                from .core_reply_forwards import (
+                    combine_text_and_forward_summary,
+                    get_parsed_forwards,
+                )
+                parsed_forwards = get_parsed_forwards(event)
+                if parsed_forwards is not None:
+                    if context.scope.kind is ScopeKind.GROUP:
+                        captured = replace(
+                            captured,
+                            text=combine_text_and_forward_summary(
+                                captured.text, parsed_forwards,
+                                adaptation_enabled=forward_adaptation_enabled,
+                            ),
+                        )
+                    elif not forward_adaptation_enabled:
+                        base_text = self.bridge._core_reply_non_forward_text(event)
+                        captured = replace(
+                            captured,
+                            text=combine_text_and_forward_summary(
+                                base_text, parsed_forwards, adaptation_enabled=False,
+                            ),
+                        )
                 prompt_instruction, stable_prompt_instruction = "", ""
                 prompt_context_instruction, prompt_context_blocks = "", ()
                 context_sections, expression_signal_ids = (), ()
@@ -1302,6 +1400,9 @@ class MultiHostSession:
                         from .external_memory import prepare_external_memory
                         external_memory = await prepare_external_memory(
                             self.bridge.context, self.application, context, captured)
+                        from .knowledge_sources import prepare_official_knowledge_hits
+                        official_knowledge_hits = await prepare_official_knowledge_hits(
+                            self.application, context, getattr(captured, "text", "") or "")
                         prompt_at = self.now()
                         private_group_context = await self._private_group_context(context, captured)
                         # 组装提示词要遍历来源依赖并逐节点读库；放在事件循环上会
@@ -1313,7 +1414,8 @@ class MultiHostSession:
                             health_material=health_material,
                             external_memory=external_memory,
                             group_trigger=group_trigger,
-                            private_group_context=private_group_context)
+                            private_group_context=private_group_context,
+                            official_knowledge_hits=official_knowledge_hits)
                         prompt_instruction = getattr(prompt, "context_instruction", prompt.instruction)
                         prompt_context_instruction = prompt_instruction
                         prompt_context_blocks = getattr(prompt, "context_blocks", ())
@@ -1428,8 +1530,11 @@ class MultiHostSession:
                     "segmentation_settings": segmentation_settings,
                     "presentation_settings": presentation_settings,
                     "group_tool_profile": group_tool_profile,
+                    "private_tool_profile": private_tool_profile,
+                    **({"private_tool_groups": private_tool_groups} if private_tool_groups is not None else {}),
                     "outbound_settings": captured_outbound_settings,
                     "astrbot_animated_image_understanding_enabled": astrbot_animated_image_understanding_enabled,
+                    "forward_adaptation_enabled": forward_adaptation_enabled,
                     "voice_reply_policy": voice_policy,
                     "voice_singsing_enabled": singsing_enabled,
                     "configured_voice_reply_policy": configured_voice_policy,
@@ -1443,8 +1548,12 @@ class MultiHostSession:
                              target.target_id, type(error).__name__)
                 return CoreReplyOutcome.failed("host_core_reply_prepare_failed", "core reply admission could not be prepared")
             finally:
-                if not prepared_ok and presence is not None and typing_context is not None:
-                    presence.finish_native_reply(typing_context, typing_turn)
+                if not prepared_ok:
+                    if inflight_context_key and inflight_turn_id:
+                        from companion_v2.conversation.native_turns import end_inflight_turn
+                        end_inflight_turn(self.runtime, inflight_context_key, inflight_turn_id)
+                    if presence is not None and typing_context is not None:
+                        presence.finish_native_reply(typing_context, typing_turn)
 
     def _actor_is_core(self, context):
         try:

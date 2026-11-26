@@ -166,7 +166,7 @@ class SharedInvitationDeliveryTests(ContactFixture, unittest.IsolatedAsyncioTest
     async def test_delivered_invite_sets_cooldown_but_never_creates_game(self):
         app, provider = await self.game_contacts()
         async def invite(envelope):
-            self.assertIn("必须等明确答应", envelope.original.instruction)
+            self.assertIn("必须等明确答应", envelope.original.user_instruction)
             return answered('{"decision":"send","text":"要不要一起下一局棋？"}')
         self.model_behavior = invite
         opportunity = self.opportunity("board-invitation")

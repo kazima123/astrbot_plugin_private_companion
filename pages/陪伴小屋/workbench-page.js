@@ -1,4 +1,4 @@
-﻿/* 统一配置工作台 · 内核
+/* 统一配置工作台 · 内核
    取代此前 reply / expression / semantic / config-editor 各自实现的保存生命周期。
    各页只声明「字段 + 作用范围 + 接口」，草稿、脏状态、幂等重试、版本冲突、
    层轨与范围来源提示由本文件统一负责。
@@ -152,6 +152,7 @@ window.CompanionWorkbench = (() => {
     qzone_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     qzone_configuration_invalid: "请核对 QQ 空间开关、节流参数、置信度与各主题场景配置。",
     qzone_scene_list_invalid: "QQ 空间主题的场景清单只能用半角逗号分隔、不能重复，且只能填该主题自己的场景；请对照该主题段落说明里的可选值。",
+    qzone_owner_uin_invalid: "主人 QQ 号只能填写不超过 20 位的纯数字，或留空。",
     content_authoring_scope_invalid: "原生创作按角色生效，请选择一个已初始化的私聊对象。",
     content_authoring_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     content_authoring_configuration_invalid: "请核对原生创作开关、方向说明与封面上限设置。",
@@ -167,6 +168,9 @@ window.CompanionWorkbench = (() => {
     screen_scope_invalid: "屏幕解读按会话生效，请选择一个已初始化的私聊对象。",
     screen_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     screen_configuration_invalid: "请核对开关与素材字数上限。",
+    device_phone_scope_invalid: "手机感知设置按会话生效，请选择一个已初始化的私聊对象。",
+    device_phone_target_changed: "当前对象或角色绑定已变化，请重新读取。",
+    device_phone_configuration_invalid: "请核对手机感知开关与隐私配置参数。",
     person_scope_invalid: "熟人卡按对象生效，请选择一个已初始化的私聊对象。",
     person_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     person_configuration_invalid: "请核对熟人卡开关、回看时长与字数上限。",
@@ -751,7 +755,7 @@ window.CompanionWorkbench = (() => {
     return scopeHintMarkup(lines.join("\n"), `${item.label || name}的保存范围与来源`);
   }
 
-  function controlMarkup(item, value, locked, state) {
+  function controlMarkup(item, value, locked, state, container = null) {
     const dis = locked ? " disabled" : "";
     if (item.kind === "bool") {
       return `<label class="wb-switch"><input type="checkbox" data-wb-field="${e(item.name)}" ${value ? "checked" : ""}${dis}>`
@@ -906,7 +910,7 @@ window.CompanionWorkbench = (() => {
         + "<div class=\"wb-keywords\" role=\"group\" aria-label=\"" + e(item.label || item.name) + "\">"
         + chips + "<input class=\"wb-keyword-input\" type=\"text\" data-wb-word-input=\""
         + e(item.name) + "\" maxlength=\"" + e(policy.maxLength || 200)
-        + "\" aria-label=\"添加" + e(item.label || "词条") + "\" placeholder=\"添加词条\""
+        + "\" aria-label=\"添加" + e(item.label || "词条") + "\" placeholder=\"" + e(policy.placeholder || "添加词条") + "\""
         + " title=\"按 Enter 添加\"" + (locked || words.length >= limit ? " disabled" : "") + ">"
         + "<button type=\"button\" class=\"wb-keyword-add\" data-wb-word-add=\"" + e(item.name) + "\""
         + (locked || words.length >= limit ? " disabled" : "") + ">"
@@ -1079,6 +1083,9 @@ window.CompanionWorkbench = (() => {
         return `<input type="time" data-wb-field="${e(item.name)}" value="${e(value)}"${dis}>`;
       }
       if (item.input === "line") {
+        if (container?.presentation === "journal" && !item.suggestions && item.name !== "avatar_data_url" && item.name !== "name") {
+          return `<textarea class="wb-line-grow" data-wb-field="${e(item.name)}" data-wb-autogrow="line" rows="1"${dis}>${e(value)}</textarea>`;
+        }
         const list = item.suggestions ? ` list="wb-list-${e(item.name)}"` : "";
         const options = item.suggestions
           ? `<datalist id="wb-list-${e(item.name)}">${item.suggestions.map(option =>
@@ -1086,7 +1093,8 @@ window.CompanionWorkbench = (() => {
         return `<input type="text" data-wb-field="${e(item.name)}" value="${e(value)}"${list}${dis}>${options}`;
       }
       const rows = item.rows || 3;
-      const textarea = `<textarea data-wb-field="${e(item.name)}" rows="${rows}"${dis}>${e(value)}</textarea>`;
+      const autogrow = container?.presentation === "journal" ? ` data-wb-autogrow="area"` : "";
+      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow} rows="${rows}"${dis}>${e(value)}</textarea>`;
       if (item.maximumChars == null) return textarea;
       const count = Array.from(String(value ?? "")).length;
       return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span></div>`;
@@ -1123,11 +1131,24 @@ window.CompanionWorkbench = (() => {
        （见 wireFieldDescriptions）。只写 aria-invalid 不告诉读屏「为什么无效」。 */
     const helpId = `${state.instanceId}-help-${name}`;
     const errorId = `${state.instanceId}-error-${name}`;
+    if (container.presentation === "policy") {
+      const writeLayer = item.writeLayer || container.writeLayer;
+      const overridden = provenance.explicit === true && provenance.layer === writeLayer
+        && container.layers.length > 1;
+      const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
+      const policyReset = !locked && (overridden || pendingReset)
+        ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
+      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+        + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
+        + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+        + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
+    }
     return `<div class="wb-field${dirty}${inheritClass}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
       + `<div class="wb-field-main"><span class="wb-label">${label}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
-      + `<div class="wb-control">${controlMarkup(item, value, locked, state)}</div>`
+      + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
       + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div>`
       + `<div class="wb-field-side">${reset}</div></div>`;
   }
@@ -1141,6 +1162,7 @@ window.CompanionWorkbench = (() => {
       : container.groups;
     const grouped = groups.length > 1;
     const journal = container.presentation === "journal";
+    const policy = container.presentation === "policy";
     const groupMarkup = (group, index) => {
       const names = group.fields.filter(name => container.fields[name]);
       if (!names.length) return "";
@@ -1216,7 +1238,7 @@ window.CompanionWorkbench = (() => {
     const body = s.status ? blocks
       : `<div class="wb-skeleton" role="status" aria-label="正在读取设置">`
         + `<div class="wb-skeleton-row"></div><div class="wb-skeleton-row"></div><div class="wb-skeleton-row"></div></div>`;
-    const legend = !journal && s.status && container.layers.length > 1
+    const legend = !journal && !policy && s.status && container.layers.length > 1
       ? `<div class="wb-rail-legend">${container.layers.map(layer =>
           `<b>${e(LAYER_SHORT_LABELS[layer] || layer)}</b>`).join("<span>·</span>")}`
         + `</div>` : "";
@@ -1232,10 +1254,24 @@ window.CompanionWorkbench = (() => {
       .map(layer => saveScopeLabel(layer, container.scopeObject)).join("、")
       + (container.scopeNote ? " · " + container.scopeNote : "") : "";
     const apply = s.status?.apply_mode === "next_task" ? "下一个任务生效" : "立即生效";
+    const hasOverridden = policy && s.status && container.layers.length > 1
+      && Object.entries(container.fields).some(([name, item]) => {
+        const prov = s.status?.provenance?.[name];
+        return prov?.explicit === true && prov.layer === (item.writeLayer || container.writeLayer);
+      });
+    const policyMeta = policy && s.status
+      ? `<div class="wb-card-meta">${scopeLabel ? `<span class="wb-policy-scope">${e(scopeLabel)}</span>` : ""}`
+        + `<span class="wb-policy-apply">${e(apply)}</span>`
+        + (container.resettable && hasOverridden
+          ? `<button type="button" class="wb-policy-inherit-all" data-wb-action="inherit"${s.locked() ? " disabled" : ""}>${icon("undo-2")}<span>全部恢复继承</span></button>`
+          : "")
+        + `</div>`
+      : "";
     const heading = journal ? "" : `<header class="wb-card-head"><div class="wb-card-copy">`
       + `${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
-      + `</header>`;
-    return `<section class="wb-card${journal ? " wb-journal" : ""}" data-wb-card="${e(container.group)}">`
+      + `${policyMeta}</header>`;
+    const actionsDirty = s.dirty() || s.stale || Object.keys(s.conflicts).length > 0 || s.busy;
+    return `<section class="wb-card${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}">`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
            + `<div class="wb-pending-actions">`
@@ -1244,18 +1280,18 @@ window.CompanionWorkbench = (() => {
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
       + legend + body
-      + `<div class="wb-actions">`
+      + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
       + `<span class="wb-save-label">${e(s.busy ? "保存中…" : s.stale ? "核对最新配置" : "保存")}</span>`
       + `<svg class="wb-ring" viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="7"></circle></svg>`
       + `<svg class="wb-check" viewBox="0 0 19 19" aria-hidden="true"><path d="M4 10l4 4 7-9"></path></svg>`
-      + `</button>${scopeLabel ? scopeHintMarkup(`保存到：${scopeLabel}\n${apply}`) : ""}</span>`
+      + `</button></span>`
       + `<button type="button" class="button" data-wb-action="reset"${s.locked() || !s.dirty() ? " disabled" : ""}>使用已保存配置</button>`
-      + (container.resettable
+      + (container.resettable && !policy
         ? `<button type="button" class="button" data-wb-action="inherit"${s.locked() ? " disabled" : ""}>全部恢复继承</button>`
         : "")
-      + `<span class="wb-actions-note">${e(Object.keys(s.conflicts).length ? `${Object.keys(s.conflicts).length} 项修改待核对` : s.stale ? "改动已保留，待核对当前配置" : s.dirty() ? "有未保存的改动" : "与已保存一致")}</span>`
+      + `<span class="wb-actions-status"><span class="wb-actions-note">${e(Object.keys(s.conflicts).length ? `${Object.keys(s.conflicts).length} 项修改待核对` : s.stale ? "改动已保留，待核对当前配置" : s.dirty() ? "有未保存的改动" : "与已保存一致")}</span>${scopeLabel ? scopeHintMarkup(`保存到：${scopeLabel}\n${apply}`) : ""}</span>`
       + `</div></div></section>`;
   }
 
@@ -1326,7 +1362,7 @@ window.CompanionWorkbench = (() => {
       notice: "", bad: false, ok: false, savedState: "", ticket: 0,
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
-      visibleGroupIds: null,
+      visibleGroupIds: null, navigationLimit,
     };
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
@@ -1340,6 +1376,16 @@ window.CompanionWorkbench = (() => {
         || Object.keys(state.draft).some(name => state.draft[name] !== state.base[name]));
     state.locked = locked;
     state.dirty = dirty;
+    const emitState = () => {
+      if (typeof window === "undefined" || typeof window.dispatchEvent !== "function") return;
+      try {
+        if (typeof CustomEvent === "function") {
+          window.dispatchEvent(new CustomEvent("companion:workbench-state", {detail: {group}}));
+        } else if (typeof Event === "function") {
+          window.dispatchEvent(new Event("companion:workbench-state"));
+        }
+      } catch {}
+    };
 
      const storageKey = () => {
      const identity = window.CompanionProduct?.identity?.() || {};
@@ -1467,7 +1513,8 @@ window.CompanionWorkbench = (() => {
       const layers = Array.isArray(status.layers) && status.layers.length
         ? status.layers : ["installation", "role", "window"];
       return {
-        group, title, note, order: names, fields, layers, groups, scopeNote, navigationLimit,
+        group, title, note, order: names, fields, layers, groups, scopeNote,
+        navigationLimit: state.navigationLimit,
         scopeObject: typeof scopeObject === "function" ? scopeObject() : scopeObject || scopeObjectForEndpoint(endpoint),
         presentation, sectionTabPrefix,
         writeLayer: status.scope || layers[layers.length - 1],
@@ -1638,10 +1685,12 @@ window.CompanionWorkbench = (() => {
       }
       window.lucide?.createIcons({nodes: root.querySelectorAll("[data-lucide]")});
       wireFieldDescriptions(root);
-      /* 台词气泡的 textarea 按内容自动长高；重绘后统一量一次。 */
+      /* 台词气泡与手帐长描述字段按内容自动长高；重绘后统一量一次。 */
       growQuotes(root);
+      growAutoFields(root);
       /* 半选只能靠 DOM 属性设置，刚插入的元素要补一次。 */
       syncSourceIndeterminate(root);
+      emitState();
     }
 
     function conflictMarkup() {
@@ -1695,8 +1744,15 @@ window.CompanionWorkbench = (() => {
       state.activeGroupId = id;
       if (presentation === "journal") {
         const panels = mountPoint()?.querySelectorAll?.("[data-wb-section-panel]") || [];
-        for (const panel of panels) panel.hidden = panel.dataset.wbSectionPanel !== id;
-        window.CompanionPageMotion?.reveal([...panels].find(panel=>!panel.hidden));
+        let activePanel = null;
+        for (const panel of panels) {
+          const isCurrent = panel.dataset.wbSectionPanel === id;
+          panel.hidden = !isCurrent;
+          if (isCurrent) activePanel = panel;
+        }
+        growQuotes(activePanel);
+        growAutoFields(activePanel);
+        window.CompanionPageMotion?.reveal(activePanel);
         return;
       }
       paint();
@@ -1704,9 +1760,13 @@ window.CompanionWorkbench = (() => {
       if (focus) focusSection(id);
     }
 
-    function setVisibleGroups(ids, preferredId = "") {
+    function setVisibleGroups(ids, preferredId = "", options = {}) {
       const requested = Array.isArray(ids) ? new Set(ids.map(String)) : null;
       state.visibleGroupIds = requested?.size ? requested : null;
+      if (options && typeof options.navigationLimit === "number" && Number.isFinite(options.navigationLimit)) {
+        state.navigationLimit = options.navigationLimit;
+        if (state.container) state.container.navigationLimit = options.navigationLimit;
+      }
       const groups = state.container?.groups || [];
       const visible = state.visibleGroupIds
         ? groups.filter(group => state.visibleGroupIds.has(group.id)) : groups;
@@ -1996,6 +2056,7 @@ window.CompanionWorkbench = (() => {
       const row = el.closest(".wb-field");
       if (row) row.classList.toggle("is-dirty", state.base && raw !== state.base[name]);
       if (item.input === "chips") refreshChipset(name);
+      if (el.dataset?.wbAutogrow) growAutoField(el);
       if (row && item.input === "line-list") {
         const words = parseStringList(raw) || [];
         const policy = item.listPolicy || {};
@@ -2034,8 +2095,10 @@ window.CompanionWorkbench = (() => {
         if (note) note.textContent = dirty() ? "有未保存的改动" : "与已保存一致";
         const reset = actions.querySelector('[data-wb-action="reset"]');
         if (reset) reset.disabled = !dirty();
+        actions.classList?.toggle?.("is-dirty", dirty() || state.stale || Object.keys(state.conflicts).length > 0 || state.busy);
       }
       updateSectionCounts();
+      emitState();
     }
 
     function onClick(event) {
@@ -2156,7 +2219,17 @@ window.CompanionWorkbench = (() => {
       }
       if (action === "inherit") {
         /* 全部字段恢复继承：draft 回到已保存值，并整体标记为待重置。 */
-        resets_ = Object.keys(state.draft);
+        if (presentation === "policy" && state.status?.provenance && state.container?.layers?.length > 1) {
+          const overriddenKeys = Object.entries(state.container.fields || {})
+            .filter(([name, item]) => {
+              const prov = state.status.provenance[name];
+              return prov?.explicit === true && prov.layer === (item.writeLayer || state.container.writeLayer);
+            })
+            .map(([name]) => name);
+          resets_ = overriddenKeys.length ? overriddenKeys : Object.keys(state.draft);
+        } else {
+          resets_ = Object.keys(state.draft);
+        }
         state.notice = "已标记为全部恢复继承；保存后这些字段由低层配置决定。";
         state.bad = false; state.ok = false;
         paint();
@@ -2507,11 +2580,29 @@ window.CompanionWorkbench = (() => {
         if (line) line.setAttribute("aria-label", `${label} 第 ${index + 1} 句`);
       });
     }
+    const supportsFieldSizing = () => typeof CSS !== "undefined"
+      && typeof CSS.supports === "function" && CSS.supports("field-sizing", "content");
     function growQuotes(scope) {
       scope?.querySelectorAll?.("[data-wb-quote-line]")?.forEach(node => {
         node.style.height = "auto";
-        node.style.height = `${node.scrollHeight}px`;
+        if (node.scrollHeight > 0) node.style.height = `${node.scrollHeight}px`;
       });
+    }
+    function growAutoField(node) {
+      if (!node || supportsFieldSizing()) return;
+      const mode = node.dataset?.wbAutogrow;
+      if (!mode) return;
+      const maxHeight = mode === "line" ? 180 : 360;
+      node.style.height = "auto";
+      if (node.scrollHeight > 0) {
+        const borderY = Number.isFinite(node.offsetHeight) && Number.isFinite(node.clientHeight)
+          ? Math.max(0, node.offsetHeight - node.clientHeight) : 0;
+        node.style.height = `${Math.min(node.scrollHeight + borderY, maxHeight)}px`;
+      }
+    }
+    function growAutoFields(scope) {
+      if (supportsFieldSizing()) return;
+      scope?.querySelectorAll?.("[data-wb-autogrow]")?.forEach(growAutoField);
     }
     function composeQuotes(name) {
       if (!state.draft || locked()) return;
@@ -2563,6 +2654,13 @@ window.CompanionWorkbench = (() => {
        记进 resets_ 以便保存时发 reset_to_inherit，而不是写一份重复值。 */
     function revertField(name) {
       if (!state.status || locked()) return;
+      if (presentation === "policy" && resets_.includes(name)) {
+        resets_ = resets_.filter(item => item !== name);
+        state.notice = "";
+        state.bad = false; state.ok = false;
+        paint();
+        return;
+      }
       if (!resets_.includes(name)) resets_.push(name);
       state.draft[name] = state.base[name];
       state.notice = `${labels[name] || name} 已改为恢复继承；保存后低层配置重新生效。`;
@@ -3011,7 +3109,9 @@ window.CompanionWorkbench = (() => {
       state.ok = false; state.savedState = ""; state.drawRails = true;
       state.stale = false; state.conflicts = {};
       state.visibleGroupIds = null;
+      state.navigationLimit = navigationLimit;
       resets_ = [];
+      emitState();
     }
 
     function changedFields() {

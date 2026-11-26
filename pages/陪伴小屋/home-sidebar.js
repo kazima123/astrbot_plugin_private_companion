@@ -6,10 +6,66 @@ window.CompanionHomeSidebar = (() => {
   const stamp = value => typeof value === "string" && Number.isFinite(Date.parse(value)) ? Date.parse(value) : null;
   const kinds = {sleep:"睡眠休息", reading:"阅读", diary:"整理日记", dream:"梦境"};
   let schedulePastExpanded = false;
-  if (typeof document !== "undefined") document.addEventListener("click", event => {
-    const past = event.target?.closest?.("details[data-home-agenda-past] > summary");
-    if (past) schedulePastExpanded = !past.parentElement.open;
-  });
+  let scheduleListOpen = true;
+  const expandedDetailKeys = new Set();
+  const DETAIL_CLAMP_CHARS = 44;
+
+  function updateScrollFade(scroller) {
+    if (!scroller || !scroller.dataset) return;
+    const scrollable = (scroller.scrollHeight - scroller.clientHeight) > 4;
+    scroller.dataset.fadeTop = scrollable && scroller.scrollTop > 2 ? "true" : "false";
+    scroller.dataset.fadeBottom = scrollable
+      && (scroller.scrollTop + scroller.clientHeight < scroller.scrollHeight - 2) ? "true" : "false";
+  }
+
+  function syncScrollFade(root) {
+    const scope = root && typeof root.querySelectorAll === "function" ? root
+      : (typeof document !== "undefined" && typeof document.querySelectorAll === "function" ? document : null);
+    if (!scope) return;
+    const run = () => {
+      for (const scroller of scope.querySelectorAll(".home-agenda-scroll")) updateScrollFade(scroller);
+    };
+    run();
+    if (typeof requestAnimationFrame === "function") requestAnimationFrame(run);
+  }
+
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("click", event => {
+      const past = event.target?.closest?.("details[data-home-agenda-past] > summary");
+      if (past) {
+        schedulePastExpanded = !past.parentElement.open;
+        return;
+      }
+      const toggle = event.target?.closest?.("button[data-agenda-detail-key]");
+      if (!toggle) return;
+      const key = toggle.dataset?.agendaDetailKey;
+      if (!key) return;
+      const expanded = !expandedDetailKeys.has(key);
+      if (expanded) expandedDetailKeys.add(key);
+      else expandedDetailKeys.delete(key);
+      const detail = toggle.previousElementSibling;
+      if (detail?.classList?.contains?.("home-agenda-row-detail")) {
+        detail.classList.toggle("is-clamped", !expanded);
+      }
+      toggle.setAttribute?.("aria-expanded", String(expanded));
+      toggle.textContent = expanded ? "收起详情" : "展开全文";
+      const scroller = toggle.closest?.(".home-agenda-scroll");
+      if (scroller) updateScrollFade(scroller);
+    });
+    document.addEventListener("toggle", event => {
+      const details = event.target;
+      if (!details?.classList?.contains?.("home-agenda-list")) return;
+      scheduleListOpen = Boolean(details.open);
+      syncScrollFade(details);
+    }, true);
+    document.addEventListener("scroll", event => {
+      const scroller = event.target;
+      if (scroller?.classList?.contains?.("home-agenda-scroll")) updateScrollFade(scroller);
+    }, {capture: true, passive: true});
+  }
+  if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+    window.addEventListener("resize", () => syncScrollFade());
+  }
   function zoneOf({state, life}) {
     const zone = state?.settings?.planning_timezone || life?.config?.timezone || "Asia/Shanghai";
     try { new Intl.DateTimeFormat("zh-CN", {timeZone:zone}); return zone; }
@@ -179,7 +235,8 @@ window.CompanionHomeSidebar = (() => {
       return item("energy-depleted","battery-warning","较低","risk");
     }
     if (kind === "sleep" && sleeping) return item("sleeping","moon-star","睡眠中","rest");
-    if (!raw) return item("unknown",icons[kind],loading ? "读取中" : unreadable ? "待读取" : "未记录");
+    if (loading && (raw == null || raw === "")) return item("loading",icons[kind],"读取中","loading");
+    if (!raw) return item("unknown",icons[kind],unreadable ? "待读取" : "未记录");
     if (/^(未知|不清楚|未记录|暂无|尚未记录|未设置|待确认)$/.test(raw)) return item("unknown",icons[kind],"未知");
     if (kind === "health") {
       if (/^(稳定|正常|健康|良好|状态良好|无不适|没有不适|身体无不适)$/.test(raw)) return item("well","heart-pulse","良好","ok");
@@ -271,7 +328,8 @@ window.CompanionHomeSidebar = (() => {
     const rows = visible.filter(([kind]) => kind !== "sleep").map(row => {
       const options = {sleeping, disabled:row[3], loading, unreadable};
       const item = vital(row[0], row[2], options);
-      return {row, options, wide: ["mood","busy","location"].includes(row[0]) || item.label.length > 5};
+      const compactLimit = row[0] === "cycle" ? 13 : row[0] === "location" ? 10 : 6;
+      return {row, options, wide: ["mood","busy"].includes(row[0]) || item.label.length > compactLimit};
     });
     const shortRows = rows.filter(item => !item.wide);
     if (shortRows.length % 2) shortRows[shortRows.length - 1].wide = true;
@@ -281,13 +339,14 @@ window.CompanionHomeSidebar = (() => {
     const sleepStart = stamp(sleepOf(input)?.started_at);
     const sleepMinutes = sleeping && sleepStart != null ? Math.max(0, (now - sleepStart) / 60000) : null;
     const sleepDuration = sleepMinutes == null ? "" : durationLabel(sleepMinutes).replace(/(\d)(小时|分)/g, "$1 $2");
-    const heroTitle = sleeping ? `睡眠中${sleepDuration ? ` · 已睡 ${sleepDuration}` : ""}` : sleepRaw && !/^清醒$/.test(sleepRaw) ? sleepRaw : "清醒";
-    const fallback = loading ? "正在读取角色状态…" : settings.enabled === false ? "状态维护未启用" : visible.length ? "" : "暂无已启用的首页状态";
+    const heroLoading = loading && unreadable && !sleeping && !sleepRaw;
+    const heroTitle = heroLoading ? "正在读取" : sleeping ? `睡眠中${sleepDuration ? ` · 已睡 ${sleepDuration}` : ""}` : sleepRaw && !/^清醒$/.test(sleepRaw) ? sleepRaw : "清醒";
+    const fallback = loading && unreadable ? "正在读取角色状态…" : settings.enabled === false ? "状态维护未启用" : visible.length ? "" : "暂无已启用的首页状态";
     const accessible = visible.map(([kind,label,raw,disabled]) => `${label} ${disabled ? "未启用" : kind === "energy" && typeof raw === "number" ? `${raw} / 100` : raw || "尚未记录"}`).join("；");
-    const hero = sleepEntry ? `<span class="home-state-hero" data-tone="${sleeping ? "rest" : "quiet"}" title="${e("睡眠 · " + heroTitle)}">
-      <span class="home-state-hero-icon" aria-hidden="true"><i data-lucide="${sleeping ? "moon-star" : "sun"}"></i></span>
+    const hero = sleepEntry ? `<span class="home-state-hero" data-tone="${heroLoading ? "loading" : sleeping ? "rest" : "quiet"}"${heroLoading ? ' data-visual="loading"' : ""} title="${e("睡眠 · " + heroTitle)}">
+      <span class="home-state-hero-icon" aria-hidden="true"><i data-lucide="${heroLoading ? "loader-circle" : sleeping ? "moon-star" : "sun"}"></i></span>
       <span class="home-state-hero-copy"><small>当前</small><strong>${e(heroTitle)}</strong></span></span>` : "";
-    return `<button type="button" class="home-state-board is-b2" data-go="life" data-life-target="state" aria-label="查看并更新角色状态。${e(accessible || fallback)}" title="查看并更新角色状态">
+    return `<button type="button" class="home-state-board is-b2"${loading && unreadable ? ' data-loading="true"' : ""} data-go="life" data-life-target="state" aria-label="查看并更新角色状态。${e(accessible || fallback)}" title="查看并更新角色状态">
       ${hero}<span class="home-state-grid">${states}</span>${!hero && !states ? `<span class="home-state-empty">${e(fallback)}</span>` : ""}<span class="home-state-open" aria-hidden="true"><i data-lucide="arrow-up-right"></i></span></button>
       ${unreadable && !loading ? `<p class="home-side-warning" role="status">${e(runtimeMissing ? "角色数据尚未就绪，请核对账号与人格的角色映射；首次设置记录仍会保留。" : state ? "暂时无法读取角色状态，请在详情中核对。" : unavailable("state"))}</p>${runtimeMissing ? `<button class="text-button home-side-action" data-go="manage" data-manage="host">前往账号与会话</button>` : ""}` : ""}`;
   }
@@ -428,26 +487,39 @@ window.CompanionHomeSidebar = (() => {
       const end = item.end != null ? clock(item.end, zone) : "";
       const temporary = item.temporary === true;
       const tone = toneOf(item);
-      return `<li class="home-agenda-row" data-tone="${tone}"${temporary ? ' data-temporary="true"' : ""} style="--agenda-index:${index}">
+      const isCurrent = tone === "current";
+      const detailText = text(item.detail);
+      const isLongDetail = Boolean(detailText)
+        && (detailText.length > DETAIL_CLAMP_CHARS || detailText.includes("\n"));
+      const detailExpanded = !isLongDetail || expandedDetailKeys.has(item.key);
+      const detailMarkup = detailText
+        ? `<p class="home-agenda-row-detail${detailExpanded ? "" : " is-clamped"}">${e(detailText)}</p>`
+          + (isLongDetail
+            ? `<button type="button" class="home-agenda-detail-more" data-agenda-detail-key="${e(item.key)}" aria-expanded="${detailExpanded}">${detailExpanded ? "收起详情" : "展开全文"}</button>`
+            : "")
+        : "";
+      return `<li class="home-agenda-row" data-tone="${tone}"${isCurrent ? ' data-current="true" aria-current="time"' : ""}${temporary ? ' data-temporary="true"' : ""} style="--agenda-index:${index}">
         <div class="home-agenda-row-time"><time${item.start == null ? "" : ` datetime="${new Date(item.start).toISOString()}"`}>${e(start)}</time>${end ? `<small>${e(end)}</small>` : ""}</div>
         <span class="home-agenda-row-marker" aria-hidden="true"></span>
         <div class="home-agenda-row-copy">
-          ${tone === "current" && item === currentItem ? "" : `<div class="home-agenda-row-heading"><strong>${e(item.title)}</strong>${temporary ? `<span class="home-agenda-temp">临时</span>` : ""}</div>`}
+          <div class="home-agenda-row-heading"><strong>${e(item.title)}</strong>${isCurrent ? `<span class="home-agenda-now-badge">${item.order === 0 ? "进行中" : "当前计划时段"}</span>` : ""}${temporary ? `<span class="home-agenda-temp">临时</span>` : ""}</div>
           ${item.tone === "proposed" ? `<small class="home-agenda-row-note">待确认</small>`
             : temporary ? `<small class="home-agenda-row-note">临时插入 · 不在原计划内</small>` : ""}
-          ${item.detail ? `<p class="home-agenda-row-detail">${e(item.detail)}</p>` : ""}
+          ${detailMarkup}
         </div>
       </li>`;
     };
     const sorted = [...items].sort((a, b) => (b.start ?? 0) - (a.start ?? 0)
       || b.order - a.order || a.key.localeCompare(b.key));
     const signature = `${status.tone}|${items.map(item=>`${item.key}:${item.tone}:${item.start ?? ""}`).join("|")}`;
-    const list = items.length ? `<details class="home-agenda-list" open>
-      <summary class="home-agenda-list-head"><span>已结束 <b>${endedCount}</b></span><span class="home-agenda-list-toggle"><span class="is-open">收起</span><span class="is-closed">展开</span></span></summary>
-      <ol class="home-agenda-rows" aria-label="今日安排">${sorted.map((item,index)=>scheduleRow(item,index)).join("")}</ol>
+    const list = items.length ? `<details class="home-agenda-list"${scheduleListOpen ? " open" : ""}>
+      <summary class="home-agenda-list-head"><span>已结束 <b>${endedCount}</b> / 共 <b>${items.length}</b></span><span class="home-agenda-list-toggle"><span class="is-open">收起</span><span class="is-closed">展开</span></span></summary>
+      <div class="home-agenda-scroll" tabindex="0" aria-label="今日安排时间轴">
+        <ol class="home-agenda-rows" aria-label="今日安排">${sorted.map((item,index)=>scheduleRow(item,index)).join("")}</ol>
+      </div>
     </details>` : "";
     return `<span class="home-agenda-signature" hidden>${e(signature)}</span>${progress}
-      <div class="home-agenda-status" data-tone="${status.tone}" role="status">
+      <div class="home-agenda-status" data-tone="${status.tone}"${loading ? ' data-loading="true"' : ""} role="status">
         <span class="home-agenda-status-kicker">${e(status.kicker)}</span>
         <strong>${e(status.title)}</strong>
       </div>
@@ -456,5 +528,5 @@ window.CompanionHomeSidebar = (() => {
       ${runtimeMissing ? `<button class="text-button home-side-action" data-go="manage" data-manage="host">前往账号与会话</button>` : ""}
       <p class="home-side-caption">${planningNote ? `${e(planningNote)} · ` : ""}时间按 ${e(zone)} 显示</p>`;
   }
-  return {renderState, renderSchedule, stateAge, vital, specialState};
+  return {renderState, renderSchedule, stateAge, vital, specialState, syncScrollFade};
 })();
