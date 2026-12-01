@@ -159,6 +159,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         from companion_v2.expression.reply_intent import TURN_INSTRUCTION
         event, prepared, req = await self.prepare("media-presence-observation")
         prepared["voice_reply_policy"] = VoiceReplyPolicy(generation_mode="model_tag", language="ja")
+        prepared["configured_voice_reply_policy"] = prepared["voice_reply_policy"]
         event.get_extra(CORE_REPLY_CONTEXT_EXTRA)["_reaction_reply"] = {"enabled": True}
         runner = NativeRunnerFixture(event, req, [[response()]])
         runner.run_context.messages.append({"role": "user", "content": TURN_INSTRUCTION})

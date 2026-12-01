@@ -226,15 +226,31 @@ class AgendaToolTests(unittest.TestCase):
         clock.advance(timedelta(seconds=1))
         self.assertFalse(session.continue_role(RecordingRoleModel()).is_success)
 
-    def test_explicit_reminder_only_reports_local_registration_and_preserves_target(self):
+    def test_explicit_reminders_use_the_private_target_and_only_report_local_registration(self):
         session, _ = self.session()
-        result = session.execute(call_id="remind", action="reminder.create", arguments={
-            "schedule": {"anchor": NOW.isoformat(), "timezone_name": "Asia/Shanghai"}, "message": "喝水",
+        schedule = {"anchor": NOW.isoformat(), "timezone_name": "Asia/Shanghai"}
+        redirected = session.execute(call_id="redirected", action="agenda.reminder", arguments={
+            "action": "create", "schedule": schedule, "message": "喝水", "user_id": "other",
+        })
+        self.assertEqual(redirected.failure.code, "invalid_tool_arguments")
+        self.assertEqual(self.runtime.read_all("SELECT * FROM agenda_reminders", ()), ())
+        standalone = session.execute(call_id="remind", action="agenda.reminder", arguments={
+            "action": "create", "schedule": schedule, "message": "喝水",
         }).unwrap()
-        receipt = json.loads(result.payload_json)
-        self.assertEqual((receipt["scheduling"], receipt["delivery"]), ("local_registered", "not_started"))
-        self.assertEqual(self.service.repository.reminder(receipt["object_id"]).target.owner, USER)
         self.assertEqual(self.runtime.read_all("SELECT * FROM agenda_memos", ()), ())
+        memo = session.execute(call_id="memo", action="agenda.memo", arguments={
+            "action": "create", "title": "喝水", "body": "记住具体时间", "schedule": schedule,
+        }).unwrap()
+        memo_id = json.loads(memo.payload_json)["object_id"]
+        linked = session.execute(call_id="linked", action="agenda.reminder", arguments={
+            "action": "create", "memo_id": memo_id, "expected_memo_revision": 1,
+        }).unwrap()
+        for result, expected_memo in ((standalone, None), (linked, memo_id)):
+            receipt = json.loads(result.payload_json)
+            self.assertEqual((receipt["scheduling"], receipt["delivery"]), ("local_registered", "not_started"))
+            reminder = self.service.repository.reminder(receipt["object_id"])
+            self.assertEqual(reminder.target.owner, USER)
+            self.assertEqual(reminder.memo_id, expected_memo)
 
     def test_incomplete_reminder_forms_still_fail_in_the_business_layer(self):
         session, _ = self.session()

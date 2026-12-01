@@ -650,13 +650,15 @@ class PrivateCatalogProviderSchemaTests(ExternalFixture, unittest.IsolatedAsynci
         from jsonschema import Draft202012Validator
 
         declaration = next(item for item in self.declarations()
-                           if item["name"] == "companion_v2_reminder_create")
+                           if item["name"] == "companion_v2_agenda_reminder")
         validator = Draft202012Validator(declaration["parameters"])
+        self.assertNotIn("user_id", declaration["parameters"]["properties"])
         schedule = {"anchor": "2026-11-15T08:00:00+08:00", "timezone_name": "Asia/Shanghai"}
         for arguments in ({"schedule": schedule, "message": "喝水"},
                           {"memo_id": "memo-a", "expected_memo_revision": 1}):
             with self.subTest(arguments=arguments):
-                self.assertTrue(validator.is_valid(arguments))
+                self.assertTrue(validator.is_valid({"action": "create", **arguments}))
+                self.assertFalse(validator.is_valid(arguments))
 
 
 if __name__ == "__main__":
