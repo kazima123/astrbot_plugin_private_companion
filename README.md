@@ -1,6 +1,6 @@
 # 我会永远陪着你
 
-> 此仓库由 kazima123 维护。`7.4.1a` 基于上游 7.4.1 的 main，支持 Windows 托盘看屏、共同下棋、外部记忆协同与已发送回复回执。原作者为 menglimi，许可证沿用 AGPL-3.0-only。[远端桌面配置](docs/remote-screen-capture.md) · [共同下棋说明](docs/shared-board-games.md)
+> 此仓库由 kazima123 维护。`7.4.2a` 基于上游正式版 7.4.2，支持 Windows 托盘看屏、共同下棋、外部记忆协同与已发送回复回执。原作者为 menglimi，许可证沿用 AGPL-3.0-only。[远端桌面配置](docs/remote-screen-capture.md) · [共同下棋说明](docs/shared-board-games.md)
 
 提醒工具使用兼容 Gemini 的扁平参数声明。执行时校验直接设置时间和内容、关联已有便签两种用法。
 回归入口：`tests.test_core_reply_tools.PrivateCatalogProviderSchemaTests`。
@@ -33,7 +33,7 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 当前版本 | `7.4.1a`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 当前版本 | `7.4.2a`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
 | 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持低配设备开启「性能模式」切换为轻量状态页） |

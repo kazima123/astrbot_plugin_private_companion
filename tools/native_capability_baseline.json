@@ -1,6 +1,6 @@
 {
   "schema": "companion.native-capability-baseline.v1",
-  "package_version": "7.4.1a",
+  "package_version": "7.4.2a",
   "artifact_hashes": {
     "content": "667caad4526e0a4f8e0ccbae4887e2325bf0dfd4fe755475353cd69588e2ad06",
     "game": "c61b6f92cc86d91117ebdd32b6b8cfb868cf9058019c0e3e3eb727edb519f27e",
