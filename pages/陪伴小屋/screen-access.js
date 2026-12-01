@@ -56,6 +56,7 @@ window.CompanionScreenAccess = (() => {
     const source = status?.capture_source, settings = source?.settings;
     if (!canManage || !settings) return "";
     const disabled = busy ? "disabled" : "";
+    const scopeLabel = {current:"已限当前私聊", other:"已限另一个私聊", unrestricted:"沿用角色与会话授权"};
     return `<style>
       .screen-source-form summary{cursor:pointer}
       .screen-source-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:var(--sp-3);margin:var(--sp-4) 0}
@@ -69,6 +70,7 @@ window.CompanionScreenAccess = (() => {
       <label class="config-field"><span>设备名称</span><input name="screen-source-device" value="${escapeHTML(settings.device_id)}" placeholder="与采集端的设备名称一致" ${disabled}></label>
       <label class="config-field"><span>连接密钥</span><input name="screen-source-token" type="password" autocomplete="new-password" value="" placeholder="${source.token_configured ? "已设置，留空保留" : "填写采集端密钥"}" ${disabled}></label>
       <label class="config-field"><span>等待截图（秒）</span><input name="screen-source-timeout" type="number" min="1" max="20" value="${settings.timeout_seconds}" ${disabled}></label>
+      <label class="config-field"><span>远端共享范围</span><select name="screen-source-scope" ${disabled}><option value="">${scopeLabel[source.scope_binding] || scopeLabel.unrestricted}</option><option value="current">仅限当前私聊</option><option value="unrestricted">使用角色与会话授权</option></select></label>
       </div><div class="dialog-actions"><button type="button" class="button small primary" data-screen-access-action="save-source" ${disabled}>保存截图来源</button></div>
       </details>`;
   }
@@ -186,6 +188,8 @@ window.CompanionScreenAccess = (() => {
     const command = {revision:status.capture_source.revision, updates:{mode:value("mode"),
       remote_url:value("url").trim(), device_id:value("device").trim(), remote_token:value("token"),
       timeout_seconds:Number(value("timeout"))}};
+    const scopeBinding = value("scope");
+    if (command.updates.mode === "remote" && scopeBinding) command.scope = scopeBinding;
     const ticket = generation;
     busy = true; notice = ""; render();
     try {

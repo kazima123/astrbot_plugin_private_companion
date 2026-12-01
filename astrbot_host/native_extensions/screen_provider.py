@@ -11,7 +11,10 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .screen_source import ScreenSourceSettings, capture_remote
+from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from companion_v2.screen.share import MANAGED_PEEK_PREFIX, session_id_from_task_id
+
+from .screen_source import ScreenSourceSettings, ShareUnavailable, capture_remote, fetch_share_session
 
 
 SCHEMA = "companion.native-provider.v1"
@@ -110,11 +113,28 @@ class NativeScreenProvider:
         context = request.get("context")
         scope = context.get("audience", {}).get("scope", {}) if type(context) is dict else {}
         # 会话范围不是权限边界：V2 已在调用前按主体完成授权，这里只校验请求完整性。
-        if (type(scope) is not dict
+        if (type(scope) is not dict or type(request.get("parent_task_id", "")) is not str
                 or not all(isinstance(request.get(key), str) and request[key]
                            for key in ("invocation_id", "origin_key", "arguments_hash"))):
             raise ValueError("screen_native_context_invalid")
-        return context
+        return scope
+
+    def source_allows(self, scope_key):
+        try:
+            settings = self.source.read()
+        except (OSError, ValueError):
+            return False
+        owner = settings["owner_scope_key"] if settings["mode"] == "remote" else ""
+        return not owner or owner == scope_key
+
+    def share_state(self, scope_key):
+        """Called from a worker thread because probing a collector can block."""
+        try:
+            settings = self.source.read()
+        except (OSError, ValueError):
+            return True, None
+        managed = settings["mode"] == "remote" and bool(settings["owner_scope_key"])
+        return managed, fetch_share_session(settings) if managed and settings["owner_scope_key"] == scope_key else None
 
     @staticmethod
     def _result(request, state, *, result=None, content=None):
@@ -133,9 +153,26 @@ class NativeScreenProvider:
                 "artifacts": [artifact] if artifact else []}
 
     async def execute(self, request, *, before_dispatch):
-        self._request(request)
+        scope = self._request(request)
         original = _json(request)
         async with self._lock:
+            # Pin the source before admission; failures never select another device.
+            try:
+                settings = self.source.read()
+            except (OSError, ValueError):
+                return self._result(request, "failed")
+            owner = settings["owner_scope_key"] if settings["mode"] == "remote" else ""
+            parent = request.get("parent_task_id", "")
+            managed_peek = parent.startswith(MANAGED_PEEK_PREFIX)
+            session_id = session_id_from_task_id(parent) if managed_peek else None
+            if owner:
+                capture_scope = ScopeRef.restore(scope)
+                if capture_scope.kind is not ScopeKind.PRIVATE or capture_scope.key != owner:
+                    return self._result(request, "failed")
+                if parent.startswith("screen-peek-") and session_id is None:
+                    return self._result(request, "failed")
+            if managed_peek and (not owner or session_id is None):
+                return self._result(request, "failed")
             with self._connect() as connection:
                 row = connection.execute("SELECT request_json, state, result_json FROM operations WHERE invocation_id = ?",
                                          (request["invocation_id"],)).fetchone()
@@ -144,14 +181,22 @@ class NativeScreenProvider:
                         raise ValueError("screen_native_original_changed")
                     if row[1] == "succeeded":
                         return json.loads(row[2])
+                    if row[1] == "failed":
+                        return self._result(request, "failed")
                     return self._result(request, "unknown")
                 connection.execute("INSERT INTO operations VALUES (?, ?, 'pending', NULL, NULL)",
                                    (request["invocation_id"], original))
+            dispatched = False
             try:
-                # Pin the source before admission; failures never select another device.
-                settings = self.source.read()
+                if owner and session_id is None:
+                    session = await asyncio.to_thread(fetch_share_session, settings)
+                    if session is None:
+                        raise ShareUnavailable("desktop sharing is closed")
+                    session_id = session.session_id
                 before_dispatch()
-                remote = (await asyncio.to_thread(capture_remote, settings, request["invocation_id"], now=self.now())
+                dispatched = True
+                remote = (await asyncio.to_thread(capture_remote, settings, request["invocation_id"],
+                                                  now=self.now(), expected_session_id=session_id)
                           if settings["mode"] == "remote" else None)
                 content = remote.content if remote is not None else await asyncio.to_thread(self.capture)
                 if type(content) is not bytes or not 0 < len(content) <= MAX_BYTES:
@@ -170,14 +215,20 @@ class NativeScreenProvider:
                 return result
             except asyncio.CancelledError:
                 raise
-            except Exception:
+            except Exception as error:
+                state = "failed" if isinstance(error, ShareUnavailable) or owner and not dispatched else "unknown"
                 with self._connect() as connection:
-                    connection.execute("UPDATE operations SET state='unknown' WHERE invocation_id=?",
-                                       (request["invocation_id"],))
-                return self._result(request, "unknown")
+                    connection.execute("UPDATE operations SET state=? WHERE invocation_id=?",
+                                       (state, request["invocation_id"]))
+                return self._result(request, state)
 
     async def read_artifact(self, request, *, before_dispatch):
-        self._request(request)
+        scope = self._request(request)
+        settings = self.source.read()
+        if settings["mode"] == "remote" and settings["owner_scope_key"]:
+            capture_scope = ScopeRef.restore(scope)
+            if capture_scope.kind is not ScopeKind.PRIVATE or capture_scope.key != settings["owner_scope_key"]:
+                raise ValueError("screen_share_scope_denied")
         before_dispatch()
         original = {key: value for key, value in request.items()
                     if key not in ("operation_id", "artifact_id", "content_hash")}

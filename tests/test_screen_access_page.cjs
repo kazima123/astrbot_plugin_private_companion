@@ -230,6 +230,23 @@ test("截图来源单独保存，不提交私聊授权或主动设置，不显�
   assert.match(node.innerHTML, /下次采集生效/);
 });
 
+test("远端共享可选择仅限当前私聊，由服务端绑定真实窗口", async () => {
+  const source = {revision: "source-a", scope_binding: "other", settings: {
+    mode: "remote", remote_url: "http://127.0.0.1:6191/capture", device_id: "windows", timeout_seconds: 10}};
+  const {node, calls} = harness({fields: {mode: "remote", scope: "current", url: source.settings.remote_url,
+    device: "windows", timeout: "10"}, request: async (method) => method === "GET"
+      ? {invokable: true, consented: true, can_manage: true, edit_token: "edit-a", capture_source: source}
+      : {saved: true, capture_source: {...source, scope_binding: "current", revision: "source-b"}}});
+  await settle();
+  assert.match(node.innerHTML, /已限另一个私聊/);
+  assert.match(node.innerHTML, /仅限当前私聊/);
+  node.fire("save-source");
+  await settle();
+  assert.equal(calls[1].body.scope, "current");
+  assert.equal(Object.hasOwn(calls[1].body.updates, "owner_scope_key"), false);
+  assert.match(node.innerHTML, /已限当前私聊/);
+});
+
 test("只读账号不显示截图来源或设备地址", async () => {
   const {node} = harness({request: async () => ({invokable: false, consented: false,
     can_manage: false, edit_token: "edit-a"})});

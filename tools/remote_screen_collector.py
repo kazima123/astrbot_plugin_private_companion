@@ -107,25 +107,40 @@ class Collector:
     def __init__(self, config, capture=capture_desktop, now=None):
         if (type(config) is not dict or type(config.get("token")) is not str
                 or not 32 <= len(config["token"]) <= 512
-                or type(config.get("device_id")) is not str or not config["device_id"].strip()):
+                or type(config.get("device_id")) is not str or not config["device_id"].strip()
+                or type(config.get("require_session", False)) is not bool):
             raise ValueError("configure a collector credential and device identity")
         self.config, self.capture = dict(config), capture
         self.now = now or (lambda: datetime.now(timezone.utc))
+        self.session_id = uuid4().hex
+        self.started_at = self.now().astimezone(timezone.utc).isoformat()
+        self.closed = threading.Event()
         self.lock = threading.Lock()
         self.results = OrderedDict()
 
+    def close(self):
+        self.closed.set()
+
     def collect(self, command):
-        if (type(command) is not dict or set(command) != {"schema", "request_id", "device_id"}
+        required = {"schema", "request_id", "device_id"}
+        if (type(command) is not dict or not required <= command.keys() <= required | {"session_id"}
                 or command["schema"] != PROTOCOL or command["device_id"] != self.config["device_id"]
                 or type(command["request_id"]) is not str or not 1 <= len(command["request_id"]) <= 256):
             raise ValueError("capture request does not match this device")
+        if (self.config.get("require_session") or "session_id" in command) and (
+                command.get("session_id") != self.session_id):
+            return 409, {"error": "screen_share_session_changed"}
         request_id = command["request_id"]
         with self.lock:
+            if self.closed.is_set():
+                return 409, {"error": "screen_share_closed"}
             if request_id in self.results:
                 code, body = self.results[request_id]
                 return code, body
             try:
                 content = self.capture(self.config)
+                if self.closed.is_set():
+                    return 503, {"error": "screen_capture_discarded"}
                 body = {"schema": PROTOCOL, "request_id": request_id,
                         "device_id": self.config["device_id"], "surface": "desktop",
                         "captured_at": self.now().astimezone(timezone.utc).isoformat(), "window_title": None,
@@ -173,7 +188,10 @@ def make_server(config, *, capture=capture_desktop, now=None):
                 return self.reply(403, {"error": "forbidden"})
             if self.path != "/health":
                 return self.reply(404, {"error": "not_found"})
-            self.reply(200, {"status": "ready", "device_id": config["device_id"]})
+            if collector.closed.is_set():
+                return self.reply(409, {"error": "screen_share_closed"})
+            self.reply(200, {"status": "ready", "device_id": config["device_id"],
+                            "session_id": collector.session_id, "started_at": collector.started_at})
 
         def do_POST(self):
             self.connection.settimeout(5)
@@ -191,6 +209,8 @@ def make_server(config, *, capture=capture_desktop, now=None):
                     raise ValueError("incomplete capture body")
                 command = json.loads(body)
                 code, result = collector.collect(command)
+                if code == 200 and "session_id" in command:
+                    result = {**result, "session_id": collector.session_id}
             except (ValueError, TypeError, UnicodeError, OSError):
                 return self.reply(400, {"error": "invalid_request"})
             self.reply(code, result)
@@ -224,6 +244,7 @@ def main():
     try:
         server.serve_forever()
     finally:
+        server.collector.close()
         server.server_close()
 
 

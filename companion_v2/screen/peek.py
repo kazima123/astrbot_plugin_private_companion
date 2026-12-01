@@ -29,6 +29,7 @@ from companion_v2.foundation.refs import ScopeKind
 from .configuration import ScreenSettings
 from .repositories import ScreenRepository
 from .proactive_access import proactive_allowed
+from .share import session_id_from_task_id
 
 
 KIND = "screen.peek"
@@ -38,7 +39,7 @@ TIMEOUT_SECONDS = 120
 DEVICE_TIMEOUT_SECONDS = 60
 MAX_CONCURRENCY = 1
 PEEK_ARGUMENTS = '{}'
-PURPOSES = ("goodnight", "followup", "diagnostic")
+PURPOSES = ("goodnight", "followup", "share_timer", "diagnostic")
 
 
 class ScreenPeekService:
@@ -52,6 +53,7 @@ class ScreenPeekService:
         self.settings = None
         self.screens = None
         self.runner = None
+        self.share_state = None
         self.pending: dict[str, dict] = {}
         self.error_codes: dict[str, str] = {}
         self._workers: dict[str, object] = {}
@@ -127,6 +129,13 @@ class ScreenPeekService:
         context = spec.context
         if self._settings(context, at) is None:
             raise TaskError("screen_peek_disabled", "Screen peeks are no longer enabled for this window")
+        if job["decision"]["purpose"] != "diagnostic" and session_id_from_task_id(spec.task_id) is not None:
+            preferences = require(self.app.proactive.preferences.read(context, observed_at=at))
+            if not preferences.values["screen_glance_enabled"]:
+                raise TaskError("screen_peek_disabled", "automatic screen observation is disabled")
+            reason = preferences.automatic_reason() or preferences.reason("screen")
+            if reason:
+                raise TaskError(reason, "current contact preferences do not permit an automatic screen peek")
         return True
 
     def _settings(self, context, at):
@@ -210,6 +219,12 @@ class ScreenPeekService:
             raise TaskError("screen_peek_disabled", "Screen peeks are no longer enabled for this window")
         self.app.screen_interpretation.check_model_route(context, role_instruction=job["role_instruction"])
         capture, response = await self._dispatch(run, context)
+        if capture is None:
+            code = "screen_peek_not_committed"
+            self._record_error_code(run.task.task_id, code)
+            job["error_code"] = code
+            return TaskResult("failed", "not_committed", receipt_ref=response.receipt_ref,
+                              operation_id=response.operation_id)
         run.validate()
         submitted = self.app.screen_interpretation.submit(
             context, capture, purpose="glance", request_ref=job["request_ref"],
@@ -240,6 +255,9 @@ class ScreenPeekService:
         invocation = ExternalToolInvocation(invocation_id, run.task.task_id, "screen-peek", context,
                                             descriptor, PEEK_ARGUMENTS, deadline, before_dispatch)
         response = await provider.invoke(invocation)
+        if (session_id_from_task_id(run.task.task_id) is not None
+                and response.state == "failed" and response.effect == "not_committed"):
+            return None, response
         if response.state != "succeeded" or response.source is None:
             if response.state in ("unknown", "uncertain", "accepted", "pending"):
                 raise TaskError("screen_peek_unknown", "截图设备结果未确认；请核对设备记录，不要重新截图")

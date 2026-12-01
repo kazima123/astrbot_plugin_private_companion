@@ -14,6 +14,18 @@ python tools/remote_screen_collector.py --config "$env:LOCALAPPDATA/CompanionScr
 
 采集端配置中的 `token` 是自动生成的连接密钥。将设备名称 `windows-desktop` 和密钥填入截图来源；配置文件应仅允许当前用户和系统账户读取。自动启动时使用当前登录用户的交互会话，系统服务通常无法访问桌面。
 
+### Windows 托盘开关
+
+若希望显式控制共享时段，可在 Windows 的同一 Python 环境安装 `Pillow` 和 `pystray`。先按上文初始化配置，再将 `listen` 填为本机 Tailscale IPv4，将 `allowed_peer` 填为 AstrBot 所在服务器的 Tailscale IPv4，将 `tailscale_executable` 填为本机 Tailscale CLI 的完整路径，并设置 `require_session` 为 `true`。Windows 防火墙应允许该服务器从私网连接采集端口。授权的服务器必须能从 AstrBot 容器内访问这台电脑。
+
+```powershell
+pythonw tools/windows_screen_tray.py --config "$env:LOCALAPPDATA/CompanionScreen/collector.json"
+```
+
+可将这条命令做成当前用户的登录启动快捷方式。登录后图标为灰色，单击开始共享主屏，绿色表示采集服务就绪。再次单击停止共享，右键可退出托盘。每次打开都会开始新的共享会话。
+
+在小屋选中主人的私聊，将截图来源设为远端电脑并绑定这个私聊。启用角色的屏幕能力和该私聊的屏幕解读、主动屏幕观察。开着共享时，主人可以在私聊叫角色立即看屏。共享持续 30 分钟后，角色也可以自动看一眼。自动观察共用 90 分钟间隔和每天两次的额度，遵守对应窗口的免打扰设置。该窗口已有的屏幕联系上限和冷却仍可进一步限制实际发信频率。新图会交给视觉模型，原图及解读可按小屋的数据保留设置留在服务器。
+
 ## Linux
 
 使用发行版的软件包管理器为系统 Python 3.10+ 安装 Pillow，再按桌面环境准备截图依赖：X11 使用 Pillow，需要当前用户的 `DISPLAY` 和桌面访问权限；Wayland 可使用桌面截图门户，需要 `dbus-next` 和可用的门户服务，可能弹出授权。支持 screencopy 的桌面也可安装 `grim`，在采集端配置中设置 `"backend": "grim"`。
@@ -44,6 +56,6 @@ ssh -N -L 127.0.0.1:6192:127.0.0.1:6191 your-user@linux-address
 
 此时来源地址改为 `http://127.0.0.1:6192/capture`，使用远端采集端的设备名称和密钥。采集端本身不提供 TLS；跨公网应使用 SSH 隧道或 HTTPS 反向代理，不要直接暴露裸 HTTP 服务，也不要把密钥放入聊天或代码仓库。
 
-保存来源后，仍需为对应角色启用屏幕功能、保留当前会话的屏幕授权，并按需要开启解读、日记素材和主动观察。原有主动情景、静默和冷却规则继续生效，不新增周期截图任务，也不保证每次观察都发送消息。来源由整个安装共用，设备之间不会自动切换。
+保存来源后，仍需为对应角色启用屏幕功能、保留当前会话的屏幕授权，并按需要开启解读、日记素材和主动观察。普通远端来源沿用原有的晚安和未回应触发。带托盘会话的专属私聊来源还支持上文的定时观察。来源由整个安装共用。
 
 无法截图时检查桌面会话、系统授权、设备名称与密钥、网络连通和两端系统时间。锁屏或受保护画面可能无法采集；不同 Linux 桌面的权限与无人值守能力取决于系统支持。可在页面切回「AstrBot 所在电脑」停用远端来源；Linux 服务可用 `systemctl --user disable --now companion-screen-collector.service` 停止。

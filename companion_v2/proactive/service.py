@@ -2115,6 +2115,29 @@ class ProactiveContacts:
             WHERE json_extract(c.record_json, '$.decision') = 'judge_pending'
             ORDER BY c.created_at, c.contact_id LIMIT ?""", (limit,))
 
+    def screen_delivery_guard(self, request):
+        """A managed screen observation stays on its original live private share."""
+        row = self.runtime.read_one("""SELECT COALESCE(
+                json_extract(record_json, '$.automatic_origin.screen_event.share_session_id'),
+                json_extract(record_json, '$.diagnostic_origin.screen_event.share_session_id')) AS session_id
+            FROM proactive_contacts WHERE contact_id = ? AND origin_key = ?""",
+            (request.source_ref, request.context.key))
+        if row is None:
+            return None
+        session_id = row["session_id"]
+        if session_id is None:
+            return None
+
+        async def require_current_share():
+            peek = getattr(self.schedule, "screen_peek", None)
+            share_state = getattr(peek, "share_state", None)
+            managed, active = (await asyncio.to_thread(share_state, request.context.scope.key)
+                               if share_state is not None else (False, None))
+            if not managed or active is None or active.session_id != session_id:
+                raise TaskError("screen_share_closed", "original desktop share stopped before sending")
+
+        return require_current_share
+
     @outcome
     def delivery_text(self, request, at):
         row, data, voice, poke, parts = self._draft(request, at)

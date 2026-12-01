@@ -252,6 +252,7 @@ class ExternalToolExecutor:
         self.actions = frozenset(values)
         self.capabilities = CapabilityRepository(runtime)
         self.messages = self.tasks = self.runner = None
+        self.screen_source_allows = None
         self.registrations = tuple(TaskRegistration(p.descriptor.definition(), self.validate_child) for p in providers)
         # A host registry refresh moves every provider binding at once.  Keep the
         # last observed binding per action so a persistent drift is reported once
@@ -330,6 +331,9 @@ class ExternalToolExecutor:
 
     def _admit(self, descriptor, context, at, *, for_catalog=False):
         action = descriptor.tool.action
+        if (action == "screen.capture" and self.screen_source_allows is not None
+                and not self.screen_source_allows(context.scope.key)):
+            raise TaskError("screen_scope_denied", "this desktop is shared only with its owner's private conversation")
         privacy = action in PRIVACY_ACTIONS
         actor = getattr(context, "actor", None)
         core_admin = actor is not None and is_core(self.runtime, actor.subject)

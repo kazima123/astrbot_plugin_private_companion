@@ -69,6 +69,8 @@ class OneBotTextSender:
         if isinstance(authorization, Outcome):
             require(authorization)
         await self.bridge.verify_role(scope, context.role_binding)
+        if envelope.before_private_dispatch is not None:
+            await envelope.before_private_dispatch()
         client = self.bridge.client(scope)
         api = client._api._wsr_api
         if (type(api) is not self.reverse_api_type or api._api_clients is not client._wsr_api_clients

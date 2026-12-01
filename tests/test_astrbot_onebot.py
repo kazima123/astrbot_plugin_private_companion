@@ -159,6 +159,26 @@ class OneBotSenderTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(verify.await_count, 1)
         self.assertEqual(receipt.status, "delivered")
 
+    async def test_live_private_dispatch_guard_rejects_before_qq_side_effect(self):
+        envelope = await self.envelope()
+        sharing = True
+
+        async def render_voice(*args, **kwargs):
+            nonlocal sharing
+            sharing = False
+            return None
+
+        async def guard():
+            if not sharing:
+                raise TaskError("screen_share_closed", "the desktop has stopped sharing")
+
+        from companion_v2.delivery.plan import VoicePlan
+        self.native_sender.voice = render_voice
+        receipt = await self.native_sender.send(replace(envelope, before_private_dispatch=guard,
+            voice=VoicePlan(speech="测试文本", provider_id="test-voice")))
+        self.assertEqual(receipt.status, "not_sent")
+        self.assertEqual(self.native.platform.client._api._wsr_api.calls, [])
+
     async def test_persona_change_after_poke_keeps_combined_result_unknown(self):
         envelope = await self.envelope()
         api = self.native.platform.client._api._wsr_api

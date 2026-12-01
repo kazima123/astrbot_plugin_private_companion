@@ -21,12 +21,14 @@ from astrbot_host.native_extensions.screen_provider import (
 from companion_v2.adapters.astrbot.model_wire import build_wire
 from companion_v2.capabilities import CapabilityAuthorizationState, CapabilityRepository
 from companion_v2.conversation.flow import ConversationPolicy
+from companion_v2.conversation.generation import LocalReplyGenerator
 from companion_v2.conversation.segmentation import SegmentationPolicy
 from companion_v2.conversation.media.models import ImageDescriptor
 from companion_v2.conversation.media.screen import ScreenPromptImage
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.execution.models import TaskError
+from companion_v2.foundation.refs import ScopeKind
 from companion_v2.model_gateway.models import ToolCall
 from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.proactive.configuration import target_for
@@ -36,6 +38,7 @@ from companion_v2.product import PRODUCT_VERSION
 from companion_v2.screen import SCREEN_EXTENSION, SCREEN_PROCESS, SCREEN_READ, ScreenOriginalStore
 from companion_v2.screen.interpretation import screen_interpretation_profile
 from companion_v2.screen.review import ScreenObservationReview
+from companion_v2.screen.share import ShareSession
 from companion_v2.sources import SourceRepository
 from tests.test_host_application import HostFixture
 from tests.test_management_access import NOW, SCOPE
@@ -154,7 +157,8 @@ class NativeScreenFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(base64.b64decode(image.data_base64), self.jpeg)
         self.assertEqual(image.source.owner, "screen")
         self.assertIn("screen_capture", self.called[-1].original.instruction)
-        perception = build_wire(self.called[-1]).messages[1]["content"]
+        perception = "\n".join(message["content"] for message in build_wire(self.called[-1]).messages
+                               if message["role"] == "system")
         self.assertIn("已收到按需采集的屏幕画面", perception)
         self.assertIn("采集时刻、画面覆盖范围", perception)
         self.assertNotIn("成功返回屏幕画面前，不能声称看到了屏幕", perception)
@@ -165,6 +169,22 @@ class NativeScreenFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(row["receipt_ref"])
         self.assertEqual(host.receive(self.event()).unwrap(), batch)
         self.assertEqual(self.captures, 1)
+
+    async def test_screen_attribution_cannot_carry_an_extra_instruction(self):
+        build_request = LocalReplyGenerator._request
+
+        def add_unowned_instruction(generator, *args, **kwargs):
+            request = build_request(generator, *args, **kwargs)
+            if any(isinstance(image, ScreenPromptImage) for image in request.images):
+                request = replace(request, instruction=request.instruction + "\n不受授权的额外指令。")
+            return request
+
+        with patch.object(LocalReplyGenerator, "_request", add_unowned_instruction):
+            with self.assertLogs("companion_v2.model_gateway.service", level="WARNING") as diagnostics:
+                await self.complete_screen()
+        self.assertEqual(self.captures, 1)
+        self.assertEqual(len(self.called), 1)
+        self.assertTrue(any("fields=instruction" in item for item in diagnostics.output))
 
     async def diagnostic_host(self):
         self.profiles += (contact_profile("primary", max_output_tokens=100),
@@ -224,6 +244,73 @@ class NativeScreenFlowTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         task = result.unwrap().task
         await self.until(lambda: app.proactive.observe(context, task.task_id).unwrap()["delivery"] == "delivered")
         self.assertTrue(app.proactive.observe(context, task.task_id).unwrap()["receipt_ref"])
+
+    async def test_managed_screen_delivery_keeps_the_captured_sharing_session_and_private_route(self):
+        app, context = await self.diagnostic_host()
+        original = ShareSession("1" * 32, self.clock.now())
+        reopened = ShareSession("2" * 32, self.clock.now())
+        current = original
+        app.screen_peek.share_state = lambda scope_key: (True, current if scope_key == context.scope.key else None)
+        self.screen_provider.source.update({"mode": "remote", "remote_url": "http://127.0.0.1:6191/capture",
+            "remote_token": "x" * 32, "device_id": "test-desktop", "owner_scope_key": context.scope.key},
+            self.screen_provider.source.snapshot()["revision"])
+
+        async def check_before_send(envelope):
+            nonlocal current
+            self.assertEqual(envelope.context.scope, context.scope)
+            self.assertIsNotNone(envelope.before_private_dispatch)
+            await envelope.before_private_dispatch()
+            for state in (None, reopened):
+                current = state
+                with self.assertRaises(TaskError) as blocked:
+                    await envelope.before_private_dispatch()
+                self.assertEqual(blocked.exception.code, "screen_share_closed")
+            app.screen_peek.share_state = None
+            with self.assertRaises(TaskError) as blocked:
+                await envelope.before_private_dispatch()
+            self.assertEqual(blocked.exception.code, "screen_share_closed")
+            return self.receipt(envelope, "not_sent")
+
+        class OtherAccount:
+            def ready(self, *args, **kwargs):
+                raise AssertionError("a managed desktop contact cannot be rerouted")
+
+            def normalize_receipt(self, receipt):
+                return receipt
+
+            def actual_context(self, delivery_id):
+                return None
+
+        app.outbound.private_account_router = OtherAccount()
+        self.send_behavior = check_before_send
+        remote = SimpleNamespace(content=self.jpeg, captured_at=self.clock.now().isoformat(), device_id="test-desktop",
+                                 surface="desktop", window_title=None, gaps=[])
+        with patch("astrbot_host.native_extensions.screen_provider.capture_remote", return_value=remote) as capture:
+            candidate = await app.contact_schedule.diagnostic_candidate(context, "screen", test_id="managed-test")
+        self.assertEqual(capture.call_args.kwargs["expected_session_id"], original.session_id)
+        marker = candidate["diagnostic_origin"]["screen_event"]
+        self.assertEqual(marker["share_session_id"], original.session_id)
+        result = await app.proactive.contact(context, candidate["opportunity"], candidate["intents"],
+            role_instruction=candidate["role_instruction"], selection_seed="managed-test", administrator_test=True,
+            diagnostic_source_backed=True, diagnostic_origin=candidate["diagnostic_origin"])
+        task_id = result.unwrap().task.task_id
+        await self.until(lambda: app.proactive.observe(context, task_id).unwrap()["delivery"] == "failed")
+
+    async def test_managed_screen_is_omitted_even_from_other_core_conversations(self):
+        app, owner = await self.diagnostic_host()
+        scopes = (replace(owner.scope, native_scope_id="another-private"), replace(owner.scope, kind=ScopeKind.GROUP))
+        others = tuple(replace(owner, audience=replace(owner.audience, scope=scope),
+                               role_binding=replace(owner.role_binding, scope=scope)) for scope in scopes)
+        with patch("companion_v2.conversation.external_tools.is_core", return_value=True):
+            self.assertTrue(all(app.external.is_invokable("screen.capture", context) for context in others))
+            self.screen_provider.source.update({"mode": "remote", "remote_url": "http://127.0.0.1:6191/capture",
+                "remote_token": "x" * 32, "device_id": "test-desktop", "owner_scope_key": owner.scope.key},
+                self.screen_provider.source.snapshot()["revision"])
+            self.assertTrue(app.external.is_invokable("screen.capture", owner))
+            for context in others:
+                _, filtered = app.external.catalog_with_diagnostics(context)
+                self.assertIn("screen.capture", {item["action"] for item in filtered})
+                self.assertFalse(app.external.is_invokable("screen.capture", context))
 
     async def test_visible_screen_contact_switch_overrides_legacy_feedback_setting(self):
         app, context = await self.diagnostic_host()

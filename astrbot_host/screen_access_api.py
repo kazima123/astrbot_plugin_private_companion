@@ -8,6 +8,7 @@ from companion_v2.capabilities.screen_access import ACTION, PROVIDER, ScreenAcce
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.foundation.refs import ScopeKind
 
 from .capability_role_selection import (
     set_role_selection,
@@ -72,7 +73,7 @@ class ScreenAccessWebAPI:
                 if is_core(controller.runtime, operator.subject):
                     port = registry.api("companion.screen.native")
                     state = result if command is None else result["status"]
-                    state["capture_source"] = port.source.snapshot()
+                    state["capture_source"] = port.source.snapshot(session.profile.target.scope.key)
                 return outcome_response(Outcome.success(result))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -86,9 +87,13 @@ class ScreenAccessWebAPI:
         from .web_api import outcome_response
         try:
             command = await self._command_body()
-            if (request.query or set(command) != {"updates", "revision"}
+            if (request.query or set(command) - {"scope"} != {"updates", "revision"}
                     or type(command["updates"]) is not dict or type(command["revision"]) is not str):
                 raise ValueError("invalid source command")
+            updates = dict(command["updates"])
+            binding = command.get("scope", "")
+            if binding not in ("", "current", "unrestricted") or "owner_scope_key" in updates:
+                raise ValueError("invalid source scope selection")
             username = request.username
             if type(username) is not str or not username.strip() or username.startswith("api_key:"):
                 raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
@@ -104,7 +109,15 @@ class ScreenAccessWebAPI:
                 port = controller.native_extensions.api("companion.screen.native")
                 if port is None or not hasattr(port, "source"):
                     raise TaskError("screen_provider_unavailable", "the native Screen provider is unavailable")
-                result = port.source.update(command["updates"], command["revision"])
+                session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+                scope = session.profile.target.scope if session is not None else None
+                if binding == "current":
+                    if scope is None or scope.kind is not ScopeKind.PRIVATE:
+                        raise TaskError("screen_private_required", "select a bound private conversation")
+                    updates["owner_scope_key"] = scope.key
+                elif binding == "unrestricted":
+                    updates["owner_scope_key"] = ""
+                result = port.source.update(updates, command["revision"], scope_key=scope.key if scope else "")
                 return outcome_response(Outcome.success({"saved": True, "capture_source": result}))
         except TaskError as error:
             return outcome_response(Outcome.failed(error.code, str(error)))

@@ -583,6 +583,8 @@ class AstrBotStagingSession:
         # A persisted draft is useful rehearsal evidence, but is never sent history.
         if envelope.context.key != self.profile.target.key or envelope.before_dispatch is None:
             raise TaskError("staging_target_mismatch", "preview must retain its original owner")
+        if envelope.before_private_dispatch is not None:
+            await envelope.before_private_dispatch()
         envelope.before_dispatch()
         return DeliveryReceipt(envelope.part_id, envelope.operation_id, envelope.context.key,
             envelope.payload_hash, self.sender_binding, "not_sent", "staging-preview:" + envelope.part_id)

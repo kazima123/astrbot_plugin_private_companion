@@ -286,6 +286,15 @@ class NativeExtensionRegistry(AstrBotToolPort):
                 return getattr(lease.instance, "extension_api", None) or lease.api or lease.port
         return None
 
+    def _screen_provider(self):
+        return next((lease.port for declaration, lease in self._entries.values()
+                     if declaration.descriptor.tool.action == SCREEN_ACTION
+                     and self.current_declaration(declaration.host_tool_id) == declaration), None)
+
+    def screen_source_allows(self, scope_key):
+        source_allows = getattr(self._screen_provider(), "source_allows", None)
+        return source_allows is None or source_allows(scope_key)
+
     def service(self, extension_id):
         for lease in self._bundled_extensions:
             if lease.manifest.package.extension_id == extension_id and lease.current(self.context):
@@ -484,6 +493,9 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if runtime is None or self._closed or (self.application is not None and self.application is not application):
             raise ValueError("native registry must attach to one V2 application")
         self.application, self.runtime = application, runtime
+        screen_peek = getattr(application, "screen_peek", None)
+        if screen_peek is not None:
+            screen_peek.share_state = self.screen_share_state
         if getattr(application, "daily_outfit", None) is not None:
             application.daily_outfit.port = self
         if getattr(application, "qzone_life_images", None) is not None:
@@ -499,6 +511,9 @@ class NativeExtensionRegistry(AstrBotToolPort):
         if (self.screen is None and tasks is not None and getattr(tasks, "identity", None) is not None
                 and any(entry[0].descriptor.tool.action == SCREEN_ACTION for entry in self._entries.values())):
             self.screen = ScreenAdopter(self, application)
+            external = getattr(application, "external", None)
+            if external is not None:
+                external.screen_source_allows = self.screen_source_allows
         if self.camera is None and any(entry[0].descriptor.tool.action == REALITY_CAMERA_ACTION
                                        for entry in self._entries.values()):
             self.camera = RealityCameraGuard(self, application)
@@ -514,6 +529,10 @@ class NativeExtensionRegistry(AstrBotToolPort):
                     self._attach_game_memory_hook(lease.port)
                     break
         return self
+
+    def screen_share_state(self, scope_key):
+        share_state = getattr(self._screen_provider(), "share_state", None)
+        return share_state(scope_key) if share_state is not None else (False, None)
 
     def _attach_game_memory_hook(self, port):
         attacher = getattr(port, "attach_web_terminal_callback", None)

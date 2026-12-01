@@ -33,6 +33,7 @@ class DeliveryEnvelope:
     voice: VoicePlan | None = field(default=None, compare=False, kw_only=True)
     poke: PokePlan | None = field(default=None, compare=False, kw_only=True)
     voice_required: bool = field(default=False, compare=False, kw_only=True)
+    before_private_dispatch: Callable[[], Awaitable[None]] | None = field(default=None, compare=False, repr=False, kw_only=True)
 
     def __post_init__(self):
         for name, kind in (("plan", OutboundPlan), ("voice", VoicePlan), ("poke", PokePlan)):

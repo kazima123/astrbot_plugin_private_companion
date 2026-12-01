@@ -1738,7 +1738,7 @@ class ContactSchedule:
             if not service.ready(context, at):
                 return False
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
-            decision = self.screen_events.peek_due(context, preferences, at)
+            decision = self.screen_events.peek_due(context, preferences, at, share_state=service.share_state)
             if decision is None:
                 return False
             return service.request(context, decision, request_ref=row["batch_id"]) is not None

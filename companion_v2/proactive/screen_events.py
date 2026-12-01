@@ -8,9 +8,11 @@ from zoneinfo import ZoneInfo
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
+from companion_v2.screen.interpretation import interpretation_task_id
 from companion_v2.screen.models import ScreenFeedbackKind
 from companion_v2.screen.peek import KIND as PEEK_KIND
 from companion_v2.screen.repositories import ScreenRepository
+from companion_v2.screen.share import MANAGED_PEEK_PREFIX, session_id_from_task_id
 from companion_v2.sources.dependencies import link
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
@@ -33,6 +35,10 @@ GOODNIGHT_WORDS = ("晚安", "好梦", "早点睡", "睡吧", "休息吧", "明�
 GOODNIGHT_MAX_AGE = timedelta(hours=6)
 GOODNIGHT_PREFIX = "screen-peek-goodnight:"
 FOLLOWUP_PREFIX = "screen-peek-followup:"
+SHARE_WARMUP = timedelta(minutes=30)
+SHARE_COOLDOWN = timedelta(minutes=90)
+SHARE_DAILY_LIMIT = 2
+SHARE_PROBE_TTL = timedelta(seconds=30)
 
 
 class ScreenContactEvents:
@@ -41,9 +47,18 @@ class ScreenContactEvents:
         self.tasks = contacts.tasks
         self.screens = ScreenRepository(self.runtime, authorizer=self.tasks.identity)
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
+        self._share_probes = {}
 
     def close(self):
         self.guard.close()
+
+    def _sharing_session(self, context, capture_id, *, diagnostic_only=False):
+        task_pattern = MANAGED_PEEK_PREFIX + ("%:diagnostic:%" if diagnostic_only else "%")
+        row = self.runtime.read_one("""SELECT task_id FROM execution_tasks
+            WHERE origin_key = ? AND kind = ? AND state = 'succeeded'
+              AND task_id LIKE ? AND json_extract(record_json, '$.result_ref') = ?""",
+            (context.key, PEEK_KIND, task_pattern, interpretation_task_id(context, capture_id, "glance")))
+        return session_id_from_task_id(row["task_id"]) if row else None
 
     def _latest_contact(self, context):
         return self.runtime.read_one("""SELECT MAX(created_at) AS latest FROM proactive_contacts
@@ -98,6 +113,9 @@ class ScreenContactEvents:
         marker = {"feedback_id": feedback_id, "capture_id": capture_id,
                   "analysis_hash": digest(analysis), "expires_at": stamp(opportunity.expires_at),
                   "source": json.loads(encode(source))}
+        session_id = self._sharing_session(context, capture_id)
+        if session_id is not None:
+            marker["share_session_id"] = session_id
         thought = Thought("screen-thought-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
             "有一条来自之前明确授权识屏的观察。判断现在是否仍适合自然提起；不要说成正在看屏幕，也可以跳过。",
             EvidenceSnapshot(context.scope, at, (source,)), 1.0)
@@ -108,22 +126,66 @@ class ScreenContactEvents:
         expires = min(created_at + MAX_AGE, reference.source.expires_at or created_at + MAX_AGE)
         return Opportunity("screen-" + digest([context.key, feedback_id]), context.scope, created_at, expires)
 
-    def peek_due(self, context, preferences, at):
+    def peek_due(self, context, preferences, at, *, share_state=None):
         """Decide one autonomous peek for this window; never a second one for an episode.
 
         The caller has already confirmed that the Screen extension is registered and
         that the window allows an interpreted capture. Everything here only decides
-        *when*: a delivered goodnight line after its delay, or a delivered proactive
-        message that stayed unanswered.
+        *when*: after a goodnight or unanswered message, or on the cadence of an
+        active managed desktop share.
         """
         if (context.scope.kind is not ScopeKind.PRIVATE or not is_core(self.runtime, context.actor.subject)
                 or not preferences.values["automatic_enabled"]
                 or not preferences.values["screen_glance_enabled"] or preferences.reason("screen")):
             return None
+        if share_state is not None:
+            scope_key = context.scope.key
+            cached = self._share_probes.get(scope_key)
+            if cached is not None and at < cached[0]:
+                managed, share = True, cached[1]
+            else:
+                managed, share = share_state(scope_key)
+                if managed:
+                    self._share_probes[scope_key] = (at + SHARE_PROBE_TTL, share)
+                else:
+                    self._share_probes.pop(scope_key, None)
+            if managed:
+                if share is None or preferences.automatic_reason() or at < share.started_at + SHARE_WARMUP:
+                    return None
+                return self._shared_peek(context, preferences, at, share)
         decision = self._goodnight_peek(context, preferences, at)
         if decision is None:
             decision = self._followup_peek(context, preferences, at)
         return decision
+
+    def _shared_peek(self, context, preferences, at, share):
+        zone = ZoneInfo(preferences.values["quiet_timezone"])
+        local_day = at.astimezone(zone).date()
+        day_start = datetime.combine(local_day, time.min, zone)
+        recent = at - SHARE_COOLDOWN
+        last = self.runtime.read_one("""SELECT COUNT(CASE WHEN updated_at >= ? THEN 1 END) AS today,
+                MAX(updated_at) AS latest FROM execution_tasks
+            WHERE origin_key = ? AND kind = ? AND task_id LIKE ? AND task_id NOT LIKE ? AND updated_at >= ?
+              AND (state IN ('created', 'admitted', 'running', 'retry_scheduled', 'cancelling')
+                   OR json_extract(record_json, '$.effect') IN ('committed', 'unknown'))""",
+            (stamp(day_start), context.key, PEEK_KIND, MANAGED_PEEK_PREFIX + "%",
+             MANAGED_PEEK_PREFIX + "%:diagnostic:%", stamp(min(day_start, recent))))
+        # Preserve queued reservations and captures that occurred or could have
+        # occurred. Measuring from the last update keeps the full device gap.
+        if last["today"] >= SHARE_DAILY_LIMIT or (last["latest"] and last["latest"] > stamp(recent)):
+            return None
+        decision = self._goodnight_peek(context, preferences, at, share=share)
+        if decision is None:
+            decision = self._followup_peek(context, preferences, at, share=share)
+        if decision is not None:
+            return decision
+        first = share.started_at + SHARE_WARMUP
+        slot = (at - first) // SHARE_COOLDOWN
+        identifier = digest([context.key, "timer", slot])
+        task_id = f"{MANAGED_PEEK_PREFIX}{share.session_id}:{identifier}"
+        if self._attempted(task_id):
+            return None
+        return {"purpose": "share_timer", "episode_at": first + slot * SHARE_COOLDOWN, "task_id": task_id}
 
     def _attempts_today(self, context, preferences, at):
         zone = ZoneInfo(preferences.values["quiet_timezone"])
@@ -154,7 +216,7 @@ class ScreenContactEvents:
             WHERE f.route_key = ? AND i.withdrawn = 0""", (context.scope.key,))
         return row is not None and row["latest"] is not None and datetime.fromisoformat(row["latest"]) > moment
 
-    def _goodnight_peek(self, context, preferences, at):
+    def _goodnight_peek(self, context, preferences, at, *, share=None):
         if not preferences.values["screen_glance_goodnight_enabled"]:
             return None
         delay = timedelta(minutes=preferences.values["screen_glance_goodnight_delay_minutes"])
@@ -176,7 +238,8 @@ class ScreenContactEvents:
             rows = sorted((*rows, *native), key=lambda row: row["delivered_at"], reverse=True)[:8]
         for row in rows:
             delivered = datetime.fromisoformat(row["delivered_at"])
-            if delivered > at or at - delivered > GOODNIGHT_MAX_AGE:
+            if (delivered > at or at - delivered > GOODNIGHT_MAX_AGE
+                    or (share is not None and delivered < share.started_at)):
                 continue
             if not any(word in (row["text"] or "") for word in GOODNIGHT_WORDS):
                 continue
@@ -185,6 +248,10 @@ class ScreenContactEvents:
             if self._user_spoke_after(context, delivered):
                 return None
             task_id = GOODNIGHT_PREFIX + digest([context.key, row["part_id"]])
+            if share is not None:
+                task_id = f"{MANAGED_PEEK_PREFIX}{share.session_id}:{digest(task_id)}"
+                return None if self._attempted(task_id) else {
+                    "purpose": "goodnight", "episode_at": delivered, "task_id": task_id}
             if self._attempted(task_id) or self._cooling_down(context, preferences, at):
                 return None
             # V1 counted a goodnight check against the shared daily quota.
@@ -193,11 +260,10 @@ class ScreenContactEvents:
             return {"purpose": "goodnight", "episode_at": delivered, "task_id": task_id}
         return None
 
-    def _followup_peek(self, context, preferences, at):
+    def _followup_peek(self, context, preferences, at, *, share=None):
         if not preferences.values["screen_glance_followup_enabled"]:
             return None
         after = timedelta(minutes=preferences.values["screen_glance_followup_after_minutes"])
-        cooldown = timedelta(minutes=preferences.values["screen_glance_followup_cooldown_minutes"])
         row = self.runtime.read_one("""SELECT c.contact_id, d.delivered_at,
                 json_extract(c.record_json, '$.purpose') AS purpose
             FROM proactive_contacts c JOIN background_deliveries d
@@ -207,16 +273,24 @@ class ScreenContactEvents:
         if row is None or row["purpose"] == "screen":
             return None
         delivered = datetime.fromisoformat(row["delivered_at"])
+        if share is not None and delivered < share.started_at:
+            return None
         if at < delivered + after or self._user_spoke_after(context, delivered):
             return None
+        task_id = FOLLOWUP_PREFIX + digest([context.key, row["contact_id"]])
+        if share is not None:
+            task_id = f"{MANAGED_PEEK_PREFIX}{share.session_id}:{digest(task_id)}"
+            if self._attempted(task_id):
+                return None
+            return {"purpose": "followup", "episode_at": delivered, "task_id": task_id}
+        cooldown = timedelta(minutes=preferences.values["screen_glance_followup_cooldown_minutes"])
         previous = self._latest_attempt(context, FOLLOWUP_PREFIX)
         if previous is not None and at < previous + cooldown:
             return None
         if self._cooling_down(context, preferences, at):
             return None
         # V1 exempted this chain from the daily count but kept every cooldown.
-        return {"purpose": "followup", "episode_at": delivered,
-                "task_id": FOLLOWUP_PREFIX + digest([context.key, row["contact_id"]])}
+        return {"purpose": "followup", "episode_at": delivered, "task_id": task_id}
 
     def _known(self, context, opportunity):
         task_id = self.contacts.task_id(context, opportunity)
@@ -246,6 +320,8 @@ class ScreenContactEvents:
                     datetime.fromisoformat(row["created_at"]), reference)
                 if not opportunity.opened_at <= at < opportunity.expires_at or self._known(context, opportunity):
                     continue
+                if self._sharing_session(context, row["capture_id"], diagnostic_only=True) is not None:
+                    continue
                 self._material(context, row["feedback_id"], row["capture_id"], at)
                 return self._project(context, row["feedback_id"], row["capture_id"], at)
             except (TaskError, KeyError, ValueError):
@@ -265,7 +341,14 @@ class ScreenContactEvents:
             reason = ("屏幕解读需要支持图片的模型；请检查主模型和备用模型。本次未采集截图。"
                       if error.code == "model_capability_mismatch" else str(error))
             raise DiagnosticSourceError(error.code, reason, stage="screen_interpretation") from error
-        task_id = "screen-peek-diagnostic:" + digest([context.key, test_id])
+        attempt = digest([context.key, test_id])
+        task_id = "screen-peek-diagnostic:" + attempt
+        if peek.share_state is not None:
+            managed, session = await asyncio.to_thread(peek.share_state, context.scope.key)
+            if managed:
+                if session is None:
+                    raise DiagnosticSourceError("screen_share_closed", "电脑上的屏幕共享已关闭", stage="screen_capture")
+                task_id = MANAGED_PEEK_PREFIX + session.session_id + ":diagnostic:" + attempt
         decision = {"purpose": "diagnostic", "episode_at": at, "task_id": task_id}
         if peek.request(context, decision, request_ref=test_id, role_instruction=role_instruction) is None:
             raise DiagnosticSourceError("screen_peek_unavailable",
@@ -332,8 +415,8 @@ class ScreenContactEvents:
             raise TaskError("contact_screen_source_changed", "original Screen analysis is no longer available") from error
 
     def validate(self, context, marker, at):
-        if type(marker) is not dict or set(marker) != {
-                "feedback_id", "capture_id", "analysis_hash", "expires_at", "source"}:
+        fields = {"feedback_id", "capture_id", "analysis_hash", "expires_at", "source"}
+        if type(marker) is not dict or set(marker) - {"share_session_id"} != fields:
             raise TaskError("contact_screen_invalid", "Screen contact marker is invalid")
         from companion_v2.conversation.messages import source_from_document
         try:
@@ -343,6 +426,7 @@ class ScreenContactEvents:
             if (source != self._reference(context, marker["feedback_id"], result.analysis)
                     or marker["analysis_hash"] != digest(result.analysis)
                     or marker["expires_at"] != stamp(opportunity.expires_at)
+                    or marker.get("share_session_id") != self._sharing_session(context, marker["capture_id"])
                     or not opportunity.opened_at <= at < opportunity.expires_at):
                 raise ValueError("Screen contact changed")
             require(self.contacts.sources.validate_reference_for_audience(

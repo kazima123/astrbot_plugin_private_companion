@@ -76,6 +76,7 @@ class DeliveryOwner:
     action: str
     read: object
     history_read: object = None
+    private_dispatch_guard: object = None
 
     def __post_init__(self):
         _opaque(self.name, field="delivery owner")
@@ -194,7 +195,7 @@ class OutboundDelivery:
             return require(self.tasks.submit(TaskSpec(task_id, request.context, owner.kind, identifier,
                 identifier, request.not_before, request.deadline_at)))
 
-    def _dispatch(self, run):
+    def _dispatch(self, run, *, private_guard=None):
         if run.supervisor is not self.tasks:
             raise ValueError("delivery must use its original supervisor")
         with self.runtime.transaction() as connection:
@@ -216,7 +217,7 @@ class OutboundDelivery:
             envelope = ImageDeliveryEnvelope if images else DeliveryEnvelope
             return envelope(row["delivery_id"], operation.operation_id, request.context, request.sequence,
                 text, row["payload_hash"], self.sender.binding, run.validate,
-                voice=content.voice, poke=content.poke,
+                voice=content.voice, poke=content.poke, before_private_dispatch=private_guard,
                 **({"images": images, "allow_cross_scope_images": content.allow_cross_scope_images}
                    if images else {}))
 
@@ -233,17 +234,19 @@ class OutboundDelivery:
                 self._operation_state(self._row(identifier), OperationState.UNKNOWN)
 
     async def deliver(self, run):
-        if self.private_account_router is not None:
-            request = DeliveryRequest.restore(self._row(run.task.spec.request_ref)["request_json"])
-            if not self.private_account_router.ready(request, delivery_id=run.task.spec.request_ref):
+        request = DeliveryRequest.restore(self._row(run.task.spec.request_ref)["request_json"])
+        guard_factory = self.owners[request.owner].private_dispatch_guard
+        private_guard = guard_factory(request) if guard_factory is not None else None
+        router = self.private_account_router if private_guard is None else None
+        if router is not None:
+            if not router.ready(request, delivery_id=run.task.spec.request_ref):
                 # No sender was entered and no effect begun: use the supervisor's
                 # established bounded backoff/deadline, keeping this exact outbox.
                 return TaskResult("failed", retryable=True)
-        envelope = self._dispatch(run)
+        envelope = self._dispatch(run, private_guard=private_guard)
         try:
-            if self.private_account_router is not None:
-                request = DeliveryRequest.restore(self._row(envelope.part_id)["request_json"])
-                receipt = await self.private_account_router.send(envelope, request, self.sender)
+            if router is not None:
+                receipt = await router.send(envelope, request, self.sender)
             else:
                 receipt = await self.sender.send(envelope)
             if not isinstance(receipt, DeliveryReceipt) or (receipt.part_id, receipt.operation_id) != (envelope.part_id, envelope.operation_id):

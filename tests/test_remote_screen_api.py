@@ -14,7 +14,7 @@ from astrbot_host.management_identity import dashboard_operator
 from astrbot_host.native_extensions.screen_source import ScreenSourceSettings
 from astrbot_host.screen_access_api import ScreenAccessWebAPI, PREFIX
 from companion_v2.identity_policy.models import AuthorizationTier
-from tests.test_management_access import ManagementFixture, NOW
+from tests.test_management_access import ManagementFixture, NOW, SCOPE
 
 
 class RemoteScreenSourceAPITests(ManagementFixture, unittest.IsolatedAsyncioTestCase):
@@ -56,6 +56,22 @@ class RemoteScreenSourceAPITests(ManagementFixture, unittest.IsolatedAsyncioTest
                              expected_revision=self.policy.revision, observed_at=NOW)
         result = await self.call()
         self.assertEqual(result["data"]["code"], "core_access_required", result)
+        self.assertFalse(self.source.path.exists())
+
+    async def test_core_binds_the_selected_private_window_without_supplying_its_key(self):
+        self.controller.session = NS(profile=NS(target=NS(scope=SCOPE)))
+        result = await self.call(command={**self.command, "scope": "current"})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(self.source.read()["owner_scope_key"], SCOPE.key)
+        self.assertEqual(result["data"]["capture_source"]["scope_binding"], "current")
+        self.assertNotIn(SCOPE.key, json.dumps(result))
+
+    async def test_private_binding_needs_an_active_target_and_does_not_accept_injected_hash(self):
+        result = await self.call(command={**self.command, "scope": "current"})
+        self.assertEqual(result["data"]["code"], "screen_private_required", result)
+        result = await self.call(command={**self.command, "updates": {
+            **self.command["updates"], "owner_scope_key": SCOPE.key}})
+        self.assertEqual(result["data"]["code"], "screen_source_invalid", result)
         self.assertFalse(self.source.path.exists())
 
     async def test_service_keys_and_identity_overrides_are_rejected(self):

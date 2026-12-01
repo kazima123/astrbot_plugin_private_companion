@@ -1,6 +1,7 @@
 """Remote Screen device selection, authentication, receipts and native host adoption."""
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import io
@@ -17,7 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from PIL import Image
 
-from astrbot_host.native_extensions.screen_source import DEFAULTS, ScreenSourceSettings, capture_remote, validate
+from astrbot_host.native_extensions.screen_source import (
+    DEFAULTS, ScreenSourceSettings, ShareUnavailable, capture_remote, fetch_share_session, validate,
+)
 from tests import test_native_screen_flow as native
 from companion_v2.capabilities import CapabilityAuthorizationState, CapabilityRepository
 from companion_v2.screen import SCREEN_EXTENSION, SCREEN_READ, SCREEN_PROCESS
@@ -76,6 +79,54 @@ class RemoteTransportTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(self.count, 1)
 
+    def test_managed_capture_rejects_unpinned_and_other_sessions_before_grabbing(self):
+        self.server.collector.config["require_session"] = True
+        active = fetch_share_session(self.settings)
+        self.assertEqual(active.started_at, self.now)
+        with self.assertRaises(HTTPError) as failure:
+            capture_remote(self.settings, "unpinned", now=self.now)
+        self.assertEqual(failure.exception.code, 409)
+        with self.assertRaises(ShareUnavailable):
+            capture_remote(self.settings, "stale", now=self.now, expected_session_id="0" * 32)
+        self.assertEqual(self.count, 0)
+        image = capture_remote(self.settings, "live", now=self.now, expected_session_id=active.session_id)
+        self.assertEqual(image.content, jpeg())
+        self.server.collector.close()
+        self.assertIsNone(fetch_share_session(self.settings))
+        with self.assertRaises(ShareUnavailable):
+            capture_remote(self.settings, "live", now=self.now, expected_session_id=active.session_id)
+        self.assertEqual(self.count, 1)
+
+    def test_session_health_requires_correct_credentials_and_device(self):
+        self.assertIsNone(fetch_share_session({**self.settings, "remote_token": secrets.token_urlsafe(48)}))
+        self.assertIsNone(fetch_share_session({**self.settings, "device_id": "other-desktop"}))
+        self.assertEqual(self.count, 0)
+
+    def test_closing_during_capture_discards_the_image_without_claiming_it_never_happened(self):
+        entered, release = threading.Event(), threading.Event()
+
+        def capture(_):
+            entered.set()
+            if not release.wait(3):
+                raise TimeoutError("test did not release the capture")
+            return self.capture(_)
+
+        self.server.collector.capture = capture
+        active = fetch_share_session(self.settings)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(capture_remote, self.settings, "waiting",
+                                  now=self.now, expected_session_id=active.session_id)
+            try:
+                self.assertTrue(entered.wait(2))
+                self.server.collector.close()
+                self.assertIsNone(fetch_share_session(self.settings))
+            finally:
+                release.set()
+            with self.assertRaises(HTTPError) as error:
+                pending.result(timeout=3)
+            self.assertEqual(error.exception.code, 503)
+        self.assertEqual(self.count, 1)
+
     def test_wrong_credential_is_rejected_before_capture(self):
         with self.assertRaises(HTTPError) as failure:
             capture_remote({**self.settings, "remote_token": secrets.token_urlsafe(48)}, "request-a", now=self.now)
@@ -122,6 +173,17 @@ class RemoteTransportTests(unittest.TestCase):
             self.assertEqual(source.read()["remote_token"], self.config["token"])
             with self.assertRaises(ValueError):
                 source.update({"mode": "local"}, first["revision"])
+
+    def test_old_sources_are_unrestricted_and_only_managed_sources_bind_the_owner(self):
+        legacy = {key: value for key, value in self.settings.items() if key != "owner_scope_key"}
+        self.assertEqual(validate(legacy)["owner_scope_key"], "")
+        with TemporaryDirectory() as temporary:
+            source = ScreenSourceSettings(temporary)
+            settings = {**legacy, "owner_scope_key": SCOPE.key}
+            saved = source.update(settings, source.snapshot()["revision"], scope_key=SCOPE.key)
+            self.assertEqual(saved["scope_binding"], "current")
+            self.assertNotIn(SCOPE.key, json.dumps(saved))
+            self.assertEqual(source.snapshot("other")["scope_binding"], "other")
 
     def test_insecure_public_endpoints_and_unknown_configuration_are_rejected(self):
         for updates in ({"remote_url": "http://8.8.8.8/capture"},

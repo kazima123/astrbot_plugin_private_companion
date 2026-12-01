@@ -247,6 +247,8 @@ class AstrBotPlatformSender:
             if isinstance(authorization, Outcome):
                 require(authorization)
             await route_bridge.verify_role(scope, context.role_binding)
+            if envelope.before_private_dispatch is not None:
+                await envelope.before_private_dispatch()
             route_bridge.client(scope)
             if envelope.before_dispatch is None:
                 return not_sent("dispatch_fence_missing")

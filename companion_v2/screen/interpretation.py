@@ -77,6 +77,10 @@ def screen_interpretation_profile(provider, *, max_output_tokens=MAX_OUTPUT_TOKE
         timeout_seconds=timeout_seconds)
 
 
+def interpretation_task_id(context, capture_id, purpose):
+    return "screen-interpretation:" + digest([context.key, capture_id, purpose])
+
+
 @dataclass(frozen=True)
 class ScreenInterpretationImage(PromptImage):
     """A background copy of one governed screen original; never a sendable image."""
@@ -220,7 +224,7 @@ class ScreenInterpretationService:
         if not material.is_success:
             return None
         units = material.unwrap().capture.coverage.units
-        task_id = "screen-interpretation:" + digest([context.key, capture.capture_id, purpose])
+        task_id = interpretation_task_id(context, capture.capture_id, purpose)
         if self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,)):
             return None
         job = {"context": context, "capture": capture, "purpose": purpose, "input_units": units,
