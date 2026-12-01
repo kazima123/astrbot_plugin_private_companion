@@ -1,4 +1,5 @@
 """Integration metadata and scoped workspaces; never touches live plugin stores."""
+import asyncio
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -333,6 +334,31 @@ class MultiIntegrationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(reassembled["data"]["installation"]["desired_state"], "active")
             self.assertEqual(reassembled["data"]["installation"]["retained_dataset_owners"],
                              retained["retained_dataset_owners"])
+
+    async def test_private_screen_enable_starts_native_service_without_lifecycle_command(self):
+        await self.start_host()
+        registry = self.controller.native_extensions
+        extension = "companion.screen.native"
+        self.assertEqual(registry.status(extension)["state"], "inactive")
+        targets = (await self.request(PREFIX + "/page/targets"))["data"]["targets"]
+        target = next(item for item in targets if item["target_id"] == "first")
+        role = next(item for item in target["roles"] if item["role_id"] == "role-a")
+        path = role["screen_access_api"]
+        initial = (await self.request(path))["data"]
+        enabled = await self.request(path + "/configure", method="POST", body={
+            "operation_key": "enable-private-screen-directly", "edit_token": initial["edit_token"], "enabled": True})
+        self.assertEqual(enabled["status"], "ok", enabled)
+        self.assertTrue(enabled["data"]["status"]["invokable"])
+        await asyncio.sleep(0)
+        self.assertEqual(registry.status(extension)["state"], "running")
+
+        current = enabled["data"]["status"]
+        disabled = await self.request(path + "/role-selection", method="POST", body={
+            "operation_key": "disable-private-screen-role", "expected_revision": current["role_revision"],
+            "enabled": False})
+        self.assertEqual(disabled["status"], "ok", disabled)
+        self.assertFalse(disabled["data"]["status"]["invokable"])
+        self.assertEqual(registry.status(extension)["state"], "running")
 
     async def test_bundled_package_drift_updates_without_uninstalling_or_losing_data(self):
         await self.start_host()

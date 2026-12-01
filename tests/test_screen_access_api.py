@@ -1,5 +1,6 @@
 """The native Screen consent route controls one private target and nothing wider."""
 
+import asyncio
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -61,6 +62,8 @@ class ScreenAccessAPITests(unittest.IsolatedAsyncioTestCase):
 
     async def test_enable_revoke_and_replay_are_scoped_to_the_current_private_window(self):
         await self.start()
+        registry = self.controller.native_extensions
+        self.assertEqual(registry.status(SCREEN_EXTENSION)["state"], "inactive")
         initial = (await self.call())["data"]
         self.assertFalse(initial["installed"])
         self.assertFalse(initial["invokable"])
@@ -71,6 +74,8 @@ class ScreenAccessAPITests(unittest.IsolatedAsyncioTestCase):
         command = {"operation_key": "screen-enable-1", "edit_token": initial["edit_token"], "enabled": True}
         enabled = await self.call(body=command)
         self.assertEqual(enabled["status"], "ok", enabled)
+        await asyncio.sleep(0)
+        self.assertEqual(registry.status(SCREEN_EXTENSION)["state"], "running")
         self.assertTrue(enabled["data"]["status"]["invokable"])
         self.assertTrue(enabled["data"]["status"]["consented"])
         self.assertFalse(enabled["data"]["status"]["upgrade_available"])
@@ -88,6 +93,7 @@ class ScreenAccessAPITests(unittest.IsolatedAsyncioTestCase):
             "edit_token": current["edit_token"], "enabled": False})
         self.assertFalse(revoked["data"]["status"]["invokable"])
         self.assertFalse(revoked["data"]["status"]["consented"])
+        self.assertEqual(registry.status(SCREEN_EXTENSION)["state"], "running")
         for capability in (SCREEN_READ, SCREEN_PROCESS):
             row = self.controller.runtime.read_one(
                 "SELECT state FROM capability_authorizations WHERE extension_id = ? AND capability_id = ?",

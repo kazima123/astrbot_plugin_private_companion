@@ -4,7 +4,7 @@ import json
 
 from astrbot.api.web import request
 
-from companion_v2.capabilities.screen_access import ACTION, PROVIDER, ScreenAccess
+from companion_v2.capabilities.screen_access import ACTION, EXTENSION, PROVIDER, ScreenAccess
 from companion_v2.capabilities.privacy import is_core
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
@@ -65,13 +65,15 @@ class ScreenAccessWebAPI:
                 elif "expected_revision" in command:
                     validate_role_selection_command(command, error_code="screen_access_request_invalid")
                     selection = set_role_selection(
-                        controller, operator, "companion.screen.native", session.profile.target, command, at)
+                        controller, operator, EXTENSION, session.profile.target, command, at)
                     result = {"replayed": selection.replayed,
                               "status": service.status(operator, at)}
                 else:
                     result = service.configure(operator, command, at)
+                if command is not None:
+                    await registry.reconcile_service(EXTENSION)
                 if is_core(controller.runtime, operator.subject):
-                    port = registry.api("companion.screen.native")
+                    port = registry.api(EXTENSION)
                     state = result if command is None else result["status"]
                     state["capture_source"] = port.source.snapshot(session.profile.target.scope.key)
                 return outcome_response(Outcome.success(result))
@@ -106,7 +108,7 @@ class ScreenAccessWebAPI:
                 operator = dashboard_operator(controller.runtime, username, at=controller.now())
                 if not is_core(controller.runtime, operator.subject):
                     raise TaskError("core_access_required", "only a core administrator can select the Screen device")
-                port = controller.native_extensions.api("companion.screen.native")
+                port = controller.native_extensions.api(EXTENSION)
                 if port is None or not hasattr(port, "source"):
                     raise TaskError("screen_provider_unavailable", "the native Screen provider is unavailable")
                 session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
