@@ -312,10 +312,13 @@ class ProactiveEndToEndIdentityPushTests(MemoryPluginDeclaration, ContactFixture
         )
         self.assertEqual(resolve_push_user_name(app.runtime, ctx, at=NOW), "阿星")
 
-        # Run real proactive contact end-to-end.
+        # Compose completion precedes the delivery receipt. Only the confirmed
+        # segment may reach the memory provider, with its authenticated identity.
         task = (await self.contact(app)).unwrap().task
         self.assertEqual((task.state, task.effect), ("succeeded", "committed"))
+        await self.until(lambda: bridge.calls)
         call = bridge.only("record_proactive_message")
+        self.assertEqual(call["kwargs"]["metadata"]["delivery_evidence"], "platform_confirmed")
         kw = call["kwargs"]
         self.assertEqual(kw["session_id"], f"{SCOPE.platform}:FriendMessage:{SCOPE.session_id}")
         self.assertEqual(kw["visibility"], "private_pair")
