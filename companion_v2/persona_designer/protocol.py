@@ -6,12 +6,21 @@ import json
 from pathlib import Path
 
 from companion_v2.execution.models import TaskError
+from companion_v2.persona_craft.json_extract import MAX_JSON_DECODE_ATTEMPTS, extract_json_object
+from companion_v2.persona_craft.models import MAX_DRAFT_CHARS, MAX_PERSONA_SOURCE_CHARS
 
 
 STAGES = ("positioning", "personality", "voice", "background", "review")
-TEXT_LIMITS = {"provider_id": 200, "source_persona_id": 200, "source_text": 30000,
-               "confirmed": 16000, "draft": 65536, "lorebook": 20000, "input": 8000}
-MAX_DOCUMENT_BYTES = 768000
+TEXT_LIMITS = {"provider_id": 200, "source_persona_id": 200, "source_text": MAX_PERSONA_SOURCE_CHARS,
+               "confirmed": 16000, "draft": MAX_DRAFT_CHARS, "lorebook": 20000, "input": 8000}
+MAX_DOCUMENT_BYTES = 1024 * 1024
+MAX_MODEL_CONTEXT_CHARS = 200000
+MAX_MODEL_RESPONSE_CHARS = 180000
+_RESPONSE_KEYS = frozenset({"reply", "options", "confirmed", "stage", "draft", "lorebook"})
+
+
+def _decode_response_object(raw: str) -> dict:
+    return extract_json_object(raw, max_attempts=MAX_JSON_DECODE_ATTEMPTS)
 
 
 def invalid():
@@ -61,41 +70,54 @@ def model_request(state, action):
         raise TaskError("persona_designer_draft_required", "先生成或填写一份人设稿，再试试它的口吻。")
     payload = {key: value for key, value in state.items() if key != "input"}
     payload["action"] = action
-    if len(json.dumps(payload, ensure_ascii=False)) > 140000:
+    if len(json.dumps(payload, ensure_ascii=False)) > MAX_MODEL_CONTEXT_CHARS:
         raise TaskError("persona_designer_context_full", "这次设计的内容较长，请保存草稿并精简当前对话后继续。")
     method = Path(__file__).with_name("methodology.md").read_text(encoding="utf-8")
     return method, json.dumps(payload, ensure_ascii=False)
 
 
-def model_response(raw):
-    if type(raw) is not str or not raw.strip() or len(raw) > 140000:
+def model_response(raw, *, default_stage="positioning", fallback_confirmed="",
+                   fallback_draft="", fallback_lorebook=""):
+    if type(raw) is not str or not raw.strip() or len(raw) > MAX_MODEL_RESPONSE_CHARS:
         raise TaskError("persona_designer_response_invalid", "模型没有返回完整的设计结果，可以重试本轮。")
-    text = raw.strip()
-    if text.startswith("```"):
-        text = text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
-
-    def unique(pairs):
-        result = {}
-        for key, value in pairs:
-            if key in result:
-                raise ValueError("duplicate result key")
-            result[key] = value
-        return result
-
     try:
-        result = json.loads(text, object_pairs_hook=unique,
-                            parse_constant=lambda _: (_ for _ in ()).throw(ValueError("invalid number")))
-        if type(result) is not dict or set(result) != {"reply", "options", "confirmed", "stage", "draft", "lorebook"}:
+        result = _decode_response_object(raw)
+        if type(result) is not dict or set(result) - _RESPONSE_KEYS:
             raise ValueError("invalid response fields")
-        for key, limit in {"reply": 16000, "confirmed": 16000, "draft": 65536, "lorebook": 20000}.items():
-            if type(result[key]) is not str or len(result[key]) > limit:
+        reply = result.get("reply")
+        if type(reply) is not str or not reply.strip() or len(reply) > 16000:
+            raise ValueError("missing or invalid reply")
+        stage = result.get("stage")
+        if stage is None and "stage" not in result:
+            stage = default_stage
+        if type(stage) is not str or stage not in STAGES:
+            raise ValueError("missing or invalid stage")
+        defaults = {
+            "confirmed": fallback_confirmed,
+            "draft": fallback_draft,
+            "lorebook": fallback_lorebook,
+        }
+        normalized = {"reply": reply, "stage": stage}
+        for key, limit in {"confirmed": TEXT_LIMITS["confirmed"], "draft": TEXT_LIMITS["draft"],
+                           "lorebook": TEXT_LIMITS["lorebook"]}.items():
+            if key not in result or result[key] is None:
+                value = defaults[key]
+            else:
+                value = result[key]
+            if type(value) is not str or len(value) > limit:
                 raise ValueError("invalid response text")
-        if not result["reply"].strip() or result["stage"] not in STAGES:
-            raise ValueError("missing reply or stage")
-        if (type(result["options"]) is not list or len(result["options"]) > 3
-                or any(type(value) is not str or not value.strip() or len(value) > 300
-                       for value in result["options"])):
+            normalized[key] = value
+        raw_options = result.get("options") if "options" in result and result["options"] is not None else []
+        if type(raw_options) is not list:
             raise ValueError("invalid options")
-        return result
+        options = []
+        for value in raw_options:
+            if type(value) is not str or len(value) > 300:
+                raise ValueError("invalid options")
+            cleaned = value.strip()
+            if cleaned:
+                options.append(cleaned)
+        normalized["options"] = options[:3]
+        return normalized
     except (ValueError, TypeError, KeyError) as error:
         raise TaskError("persona_designer_response_invalid", "模型返回的设计结果不完整，可以重试本轮。") from error

@@ -3,9 +3,16 @@
 import re
 
 
-VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*tts|tts)"
+VOICE_TAG_NAME_PATTERN = r"(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)"
 VOICE_PROTOCOL_LT = r"(?:<|＜|&lt;|&#0*60;|&#x0*3c;)"
 VOICE_PROTOCOL_GT = r"(?:>|＞|&gt;|&#0*62;|&#x0*3e;)"
+VOICE_LANGUAGES = frozenset(("zh", "ja", "en"))
+_VOICE_LANGUAGE_ALIASES = {
+    "zh": "zh", "zh-cn": "zh", "zh-tw": "zh", "zh-hans": "zh", "zh-hant": "zh", "cn": "zh", "chinese": "zh",
+    "ja": "ja", "ja-jp": "ja", "jp": "ja", "japanese": "ja",
+    "en": "en", "en-us": "en", "en-gb": "en", "english": "en",
+}
+_VOICE_LANG_ATTR = re.compile(r"""(?:^|\s)lang\s*=\s*(?:"([^"]*)"|'([^']*)'|([A-Za-z_-]+))""", re.I)
 SINGING_PROVIDER_CUE = "[singsing]"
 _SINGING_PROVIDER_CUE = re.compile(re.escape(SINGING_PROVIDER_CUE), re.I)
 _SINGING_BODY_CUE = re.compile(r"(?<!\[)\[singsing\](?!\]|\s*\()", re.I)
@@ -18,7 +25,18 @@ def strip_singing_provider_cue(text):
 def canonical_voice_tag(name):
     """Normalize common separator and doubled-letter slips in voice tags."""
     normalized = re.sub(r"[\s._-]+", "", str(name).casefold())
-    return "pc_tts" if normalized in {"pctts", "pcctts"} else normalized
+    return "pc_tts" if normalized in {"pctts", "pcctts", "pcvoice", "pccvoice"} else normalized
+
+
+def extract_voice_language(attrs):
+    """Parse an optional lang='ja|en|zh' attribute from a voice tag, or '' if absent/invalid."""
+    if not isinstance(attrs, str) or not attrs.strip():
+        return ""
+    match = _VOICE_LANG_ATTR.search(attrs)
+    if match is None:
+        return ""
+    raw = (match.group(1) or match.group(2) or match.group(3) or "").strip().lower()
+    return _VOICE_LANGUAGE_ALIASES.get(raw, "")
 
 
 _TAG_NAMES = ("whisper", "emphasis", "soft", "fast", "slow", "stress", "forceful",
@@ -40,7 +58,20 @@ _CONTROL_TAIL = rf"(?:(?!{_LT}\s*/?\s*(?:{_KNOWN}){_CONTROL_BOUNDARY})[^<\r\n])*
 _CONTROLS = re.compile(
     rf"{_LT}\s*(?P<close>/?)\s*(?P<tag>{'|'.join(_TAG_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
     rf"|{_LT}\s*(?P<pause>/?)\s*(?:{'|'.join(_PAUSE_NAMES)}){_CONTROL_BOUNDARY}{_CONTROL_TAIL}{_GT}"
-    r"|(?P<cue>(?<!\[)\[[^\[\]\r\n]+\](?!\]|\s*\())", re.I)
+    r"|(?P<cue>(?<!\[)\[[^\[\]\r\n]+\](?!\]|\s*\()|［[^［］\r\n]+］)", re.I)
+# FishAudio / TTS parenthetical performance cues stripped only when comparing
+# whether spoken speech covers visible text (never removed from ordinary prose).
+_COVERAGE_PAREN_CUES = re.compile(
+    r"\(\s*(?:"
+    r"laugh(?:s|ing)?|chuckle(?:s|ing)?|giggle(?:s|ing)?|snicker(?:s|ing)?|"
+    r"sigh(?:s|ing)?|whisper(?:s|ing)?|soft(?:ly)?|gentle|gently|quiet(?:ly)?|"
+    r"pause(?:s|d)?|breath(?:e|ing)?|inhale(?:s|ing)?|exhale(?:s|ing)?|gasp(?:s|ing)?|"
+    r"yawn(?:s|ing)?|pant(?:s|ing)?|cry(?:ing)?|sob(?:s|bing)?|sing(?:s|ing)?|hum(?:s|ming)?|"
+    r"happy|sad|angry|excited|calm|nervous|shy|serious|sarcastic|surprised|"
+    r"slow(?:ly)?|fast|loud(?:ly)?|low\s+voice|soft\s+voice|break|long-break"
+    r")(?:\s+[^()\r\n]{1,32})?\s*\)",
+    re.I,
+)
 # Body text outside a speech span may only lose controls that carry no wording:
 # the pause family and a fixed set of brackets that mark delivery. A paired
 # performance mark such as <soft>…</soft> stays verbatim there, because prose may
@@ -66,6 +97,11 @@ _BODY_CONTROL = re.compile(
 def visible_speech(text):
     """Unwrap known delivery tags and directions in an authored speech span."""
     return _CONTROLS.sub("", text)
+
+
+def strip_coverage_cues(text):
+    """Strip delivery controls including TTS parenthetical cues for coverage checks."""
+    return _COVERAGE_PAREN_CUES.sub("", visible_speech(text))
 
 
 def strip_performance_controls(text, *, singsing=False):

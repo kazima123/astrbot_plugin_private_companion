@@ -380,6 +380,24 @@ test("open-folder notice reports existing count without sync noise and maps albu
         if (mode === "already-synced") {
           return {path: "C:\\data\\media\\generated-album\\role-a", opened: true, synced_count: 0, total_count: 3};
         }
+        if (mode === "headless") {
+          return {
+            path: "/srv/astrbot/media/generated-album/role-a",
+            opened: false,
+            reason: "headless_environment",
+            synced_count: 2,
+            total_count: 5,
+          };
+        }
+        if (mode === "non-interactive") {
+          return {
+            path: "C:\\data\\media\\generated-album\\role-a",
+            opened: false,
+            reason: "non_interactive_desktop",
+            synced_count: 0,
+            total_count: 5,
+          };
+        }
         throw Object.assign(new Error("failed"), {code: "generated_album_open_failed"});
       }
       throw new Error(`unexpected ${method} ${endpoint}`);
@@ -392,6 +410,20 @@ test("open-folder notice reports existing count without sync noise and maps albu
   await new Promise(resolve => setImmediate(resolve));
   const gallery = state.single.get("#outputAlbumWorkspace");
   assert.match(gallery.innerHTML, /已打开产出图库目录（共 3 张）：C:\\data\\media\\generated-album\\role-a/);
+
+  mode = "headless";
+  state.clickAction("album-open-folder");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(gallery.innerHTML, /无桌面\/服务器环境/);
+  assert.match(gallery.innerHTML, /已同步 2 张，共 5 张/);
+  assert.match(gallery.innerHTML, /\/srv\/astrbot\/media\/generated-album\/role-a/);
+  assert.match(gallery.innerHTML, /导出选中/);
+
+  mode = "non-interactive";
+  state.clickAction("album-open-folder");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.match(gallery.innerHTML, /非交互桌面\/后台服务/);
+  assert.match(gallery.innerHTML, /C:\\data\\media\\generated-album\\role-a/);
 
   mode = "error";
   state.clickAction("album-open-folder");
@@ -937,5 +969,105 @@ test("Switching album filter clears hidden selection so bulk actions cannot affe
     false,
     "bulk actions must not touch images hidden by the active filter",
   );
+  s.page.unmount();
+});
+
+test("Album origin filter chips query backend origin_kind & group origin_scope_id and render badges", async () => {
+  const allItems = [
+    {
+      image_id: "img-priv-1",
+      thumbnail: "data:image/png;base64,PRIV",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T03:00:00Z",
+      action: "image.generate",
+      origin_kind: "private",
+      origin_scope_id: "peer-1",
+    },
+    {
+      image_id: "img-grp-1",
+      thumbnail: "data:image/png;base64,GRP1",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T02:00:00Z",
+      action: "image.generate",
+      origin_kind: "group",
+      origin_scope_id: "group-101",
+    },
+    {
+      image_id: "img-grp-2",
+      thumbnail: "data:image/png;base64,GRP2",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T01:30:00Z",
+      action: "image.edit",
+      origin_kind: "group",
+      origin_scope_id: "group-202",
+    },
+    {
+      image_id: "img-qzone-1",
+      thumbnail: "data:image/png;base64,QZ",
+      width: 512,
+      height: 512,
+      created_at: "2026-11-28T01:00:00Z",
+      action: "qzone.life_image",
+      origin_kind: "qzone",
+      origin_scope_id: "",
+    },
+  ];
+  const s = fixture(null, {
+    targets: [
+      {scope_kind: "group", group_id: "group-101", display_name: "测试群一号"},
+      {scope_kind: "group", group_id: "group-202", display_name: "测试群二号"},
+    ],
+    request(method, endpoint, body) {
+      if (endpoint === "image-materials/album") {
+        let items = allItems;
+        if (body?.origin_kind) items = items.filter(item => item.origin_kind === body.origin_kind);
+        if (body?.origin_scope_id) items = items.filter(item => item.origin_scope_id === body.origin_scope_id);
+        return {items, next_cursor: null, total: items.length};
+      }
+      throw new Error(`unexpected ${method} ${endpoint}`);
+    },
+  });
+
+  const settle = async () => {
+    await new Promise(resolve => setImmediate(resolve));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+
+  s.page.mount(s.root);
+  await settle();
+  const ws = s.single.get("#outputAlbumWorkspace");
+  assert.match(ws.innerHTML, /aria-label="按来源筛选"/);
+  assert.match(ws.innerHTML, /output-album-card-badge is-group">群聊</);
+  assert.match(ws.innerHTML, /output-album-card-badge is-qzone">QQ空间</);
+
+  // Switch to group origin -> queries origin_kind="group" and renders per-group scope chips.
+  s.clickAction("album-origin", {outputAlbumOrigin: "group"});
+  await settle();
+  const groupReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(groupReq.body.origin_kind, "group");
+  assert.equal(groupReq.body.origin_scope_id, undefined);
+  assert.match(ws.innerHTML, /aria-label="按群聊筛选"/);
+  assert.match(ws.innerHTML, /测试群一号/);
+  assert.match(ws.innerHTML, /测试群二号/);
+
+  // Filter to a specific group scope -> queries origin_kind="group" & origin_scope_id="group-101".
+  s.clickAction("album-origin-scope", {outputAlbumScope: "group-101"});
+  await settle();
+  const scopeReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(scopeReq.body.origin_kind, "group");
+  assert.equal(scopeReq.body.origin_scope_id, "group-101");
+  assert.match(ws.innerHTML, /共 <b>1<\/b> 张/);
+
+  // Switch to qzone -> clears origin_scope_id.
+  s.clickAction("album-origin", {outputAlbumOrigin: "qzone"});
+  await settle();
+  const qzoneReq = s.requests.filter(r => r.endpoint === "image-materials/album").at(-1);
+  assert.equal(qzoneReq.body.origin_kind, "qzone");
+  assert.equal(qzoneReq.body.origin_scope_id, undefined);
+  assert.match(ws.innerHTML, /空间配图/);
+
   s.page.unmount();
 });

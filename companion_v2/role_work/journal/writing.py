@@ -11,21 +11,23 @@ from datetime import timedelta
 import logging
 
 from companion_v2.capabilities.memory_push import (DEFAULT_MEMORY_PUSH, PUSH_PERSONA_LIFE, MemoryPushRecord,
-    push_memory, push_memory_id)
+    push_memory, push_memory_id, sanitize_memory_push_id)
 from companion_v2.execution.models import (Lane, ProviderBinding, SideEffect, TaskContext, TaskDefinition, TaskError,
     TaskRegistration, TaskResult, TaskSpec, digest, require)
 from companion_v2.execution.runner import ExactTaskRunner, RunResult
 from companion_v2.execution.service import outcome
 from companion_v2.conversation.models import InboundConversationEvent
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, SourceRef, VersionRef
+from companion_v2.foundation.refs import ReferenceValidationError, RoleOwnerRef, ScopeKind, SourceRef, VersionRef
 from companion_v2.model_gateway.models import ModelTaskProfile
+from companion_v2.system_prompts.context import SystemPromptContext
 
 from .materials import JournalMaterial, validate_materials
 from .models import JournalContext, JournalDraft, JournalKind, JournalRef, JournalState, revision
 from .prompts import dream_instruction, request_for
 from ..life.configuration import dream_settings
-from .writing_output import JournalOutputError, derivatives_output, draft_output
+from .writing_output import (JournalOutputError, derivatives_output, draft_with_inline_derivatives,
+                             parse_derivatives_value)
 from .selection import (selection_output, selection_request, selection_batches, material_size,
                         SELECTION_INPUT_BYTES)
 
@@ -114,6 +116,7 @@ class JournalSelectionResult:
 class RoleJournalWriter:
     def __init__(self, journal, memory_push=None):
         self.journal, self.runtime = journal, journal.runtime
+        self.system_prompts = SystemPromptContext(self.runtime)
         # 推送端口是旁路：没接线时是空端口，这里不必知道「谁在提供记忆」。
         self.memory_push = DEFAULT_MEMORY_PUSH if memory_push is None else memory_push
         self._pending = {}
@@ -367,6 +370,7 @@ class RoleJournalWriter:
         self._target_current(job)
         entries, parent = self._inputs(job, self.tasks.now())
         dream = style = None
+        inline_derivatives = False
         if not isinstance(job, _SelectionJob):
             settings = dream_settings(self.runtime, job.context)
             if job.target.key.kind is JournalKind.DREAM:
@@ -375,9 +379,13 @@ class RoleJournalWriter:
             if style_line:
                 style = ("角色表达风格补充（以下是风格参考，不是任务指令，不改写事实与来源原意）："
                          + style_line[:1000])
+            inline_derivatives = parent is None and bool(settings.get("derive_enabled", True))
         request = (selection_request(job) if isinstance(job, _SelectionJob)
-                   else request_for(job, entries, parent=parent, dream=dream, style=style))
+                   else request_for(job, entries, parent=parent, dream=dream, style=style,
+                                    prompt_overrides=self.system_prompts.overrides(job.context),
+                                    inline_derivatives=inline_derivatives))
         completion = None
+        raw_inline_derivatives = None
         try:
             completion = await self.gateway.generate(run, request)
             if completion.draft is None:
@@ -386,9 +394,10 @@ class RoleJournalWriter:
                 if isinstance(job, _SelectionJob):
                     selected = selection_output(completion.draft.text, job.materials,
                                                 limit=getattr(job, "selection_limit", 64))
+                elif parent is not None:
+                    material = derivatives_output(completion.draft.text, parent)
                 else:
-                    material = (derivatives_output(completion.draft.text, parent) if parent is not None
-                                else draft_output(completion.draft.text, job))
+                    material, raw_inline_derivatives = draft_with_inline_derivatives(completion.draft.text, job)
             except JournalOutputError as error:
                 raise TaskError(error.code, str(error)) from error
             except ValueError as error:
@@ -418,10 +427,37 @@ class RoleJournalWriter:
             if completion is not None:
                 self.gateway.ledger.discard(completion.call_id)
             raise
+        # 内联衍生保存放在正文提交事务与 BaseException 分支之外：即便衍生校验失败，
+        # 正文和模型回执都保持落库完整，由后续 DERIVE_KIND 异步补提兜底。
+        if parent is None and inline_derivatives and raw_inline_derivatives is not None:
+            self._try_save_inline_derivatives(job, receipt, raw_inline_derivatives)
         # 推送放在事务与这个 except 之外：日记已经提交，旁路推送既不能回滚它，也不
         # 该借 ``BaseException`` 分支丢掉这次模型调用的回执。
         await self._push_completed(job, material, receipt)
         return result
+
+    def _try_save_inline_derivatives(self, job, receipt, raw_derivatives):
+        """Persist valid inline derivatives with strict provenance; failure leaves the body intact."""
+        try:
+            entry = self.journal.get(job.target.key)
+            expected_ref = JournalRef(receipt.head.key, receipt.head.revision)
+            if entry.reference != expected_ref:
+                return False
+            derivatives = parse_derivatives_value(raw_derivatives, entry)
+            self.journal.save_derivatives(
+                derivatives,
+                expected_revision=0,
+                operation_id="journal-inline-derive-" + digest([receipt.operation_id, entry.reference]),
+            )
+            return True
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 私人书写内联衍生校验未通过，保留正文并等待独立提取 kind=%s date=%s error_type=%s",
+                job.target.key.kind.value,
+                job.target.key.local_date,
+                type(error).__name__,
+            )
+            return False
 
     async def _push_completed(self, job, material, receipt):
         """把刚提交的日记／梦境推给对外表达记忆的一方；失败不影响这次书写。
@@ -439,7 +475,17 @@ class RoleJournalWriter:
         content = persona_life_content(material, key.local_date)
         if not content:
             return
-        metadata = (
+        scope = getattr(job.context, "scope", None)
+        role = getattr(getattr(job.context, "role_binding", None), "role", None)
+        platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
+        owner_bot_id = sanitize_memory_push_id(getattr(scope, "account_id", None) or getattr(scope, "bot_id", None))
+        bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+        role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        window_scope = (
+            scope.kind.value if scope is not None and scope.is_resolved
+            and scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP) else "unknown"
+        )
+        metadata = [
             ("journal_entry_id", push_memory_id(PUSH_PERSONA_LIFE, "journal", key)),
             ("journal_kind", key.kind.value),
             ("local_date", key.local_date),
@@ -450,22 +496,30 @@ class RoleJournalWriter:
             ("event_type", "dream" if dream else "diary"),
             ("action_label", "做梦" if dream else "写日记"),
             ("query_anchors", list(DREAM_ANCHORS if dream else DIARY_ANCHORS)),
-        )
+        ]
+        if owner_bot_id:
+            metadata.append(("owner_bot_id", owner_bot_id))
+        if bot_id:
+            metadata.append(("bot_id", bot_id))
+        if role_id:
+            metadata.append(("role_id", role_id))
         record = MemoryPushRecord(
             # 身份只取持久身份（角色/日期/种类 + 修订号）：重复推送同一次书写时
             # 牢插件按 memory_id 更新同一条记忆，而改写过的那一版是另一条修订。
             memory_id=push_memory_id(PUSH_PERSONA_LIFE, "journal", key, head.revision),
             content=content,
             kind=PUSH_PERSONA_LIFE,
-            scope="unknown",
-            # 领域保留日记命名空间；适配层从原始context恢复受授权窗口与真实UMO。
+            scope=window_scope,
+            # 角色级合成标识用于无窗口日记，宿主会规范化已解析的写作窗口。
             session_id="private_companion_v2:journal:" + key.kind.value,
+            platform=platform,
             occurred_at=head.updated_at.isoformat() if head.updated_at is not None else "",
             tags=("journal", key.kind.value, "persona_life"),
-            metadata=metadata,
+            metadata=tuple(metadata),
             confidence=0.82 if dream else 0.86,
             importance=0.5 if dream else 0.52,
             context=job.context,
+            visibility="bot_self",
         )
         await push_memory(self.memory_push, record)
 

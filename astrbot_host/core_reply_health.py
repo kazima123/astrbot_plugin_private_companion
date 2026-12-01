@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 
+from companion_v2.capabilities.privacy import is_core
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.conversation.health_context import project_health_context
 from companion_v2.execution.models import require
@@ -25,6 +26,8 @@ def _consent_active(runtime, context):
     subject = getattr(getattr(context, "actor", None), "subject", None)
     if subject is None or getattr(getattr(context, "scope", None), "kind", None) != ScopeKind.PRIVATE:
         return False
+    if is_core(runtime, subject):
+        return True
     row = runtime.read_one(
         """SELECT 1 FROM capability_authorizations
            WHERE extension_id = ? AND capability_id = ? AND subject_kind = ? AND subject_id = ?
@@ -57,6 +60,27 @@ def _role_enabled(runtime, context):
         extension_id=REALITY_EXTENSION, role=context.role_binding.role, scope=context.scope)
     selection = require(projection).role_selection
     return bool(selection and selection.enabled)
+
+
+def reality_mobile_window_capable(application, context) -> bool:
+    """Return True when this private window has Reality mobile sensing enabled and consented.
+
+    Strictly checks window/role capability state without reading per-turn mobile
+    snapshots so static contract feature-gating remains turn-invariant.
+    """
+    if getattr(getattr(context, "scope", None), "kind", None) != ScopeKind.PRIVATE:
+        return False
+    runtime = getattr(application, "runtime", None)
+    registry = _reality_registry(application)
+    if runtime is None or registry is None:
+        return False
+    service = registry.active_service(REALITY_EXTENSION)
+    if service is None or not callable(getattr(service, "mobile_context", None)):
+        return False
+    try:
+        return bool(_role_enabled(runtime, context) and _consent_active(runtime, context))
+    except Exception:
+        return False
 
 
 def authorized_mobile_snapshot(application, context):
@@ -102,4 +126,4 @@ def health_perception_snapshot(application, context, at):
         return None
 
 
-__all__ = ["authorized_mobile_snapshot", "health_perception_snapshot"]
+__all__ = ["authorized_mobile_snapshot", "health_perception_snapshot", "reality_mobile_window_capable"]

@@ -4,6 +4,8 @@ These rows describe AstrBot's real run and send callback. They do not create V2
 reply batches or platform receipts, and do not run a model or send a message.
 """
 
+import asyncio
+from collections import OrderedDict
 from datetime import datetime
 import json
 import threading
@@ -104,6 +106,49 @@ def has_inflight_turn(runtime, context_key):
             mapping.pop(context_key, None)
             return False
         return True
+
+
+def note_private_window_input(runtime, window, at):
+    """Observe the trusted native window before debounce or database capture."""
+    with _INFLIGHT_LOCK:
+        windows = getattr(runtime, "_private_window_inputs", None)
+        if windows is None:
+            windows = runtime._private_window_inputs = OrderedDict()
+        previous, wake = windows.pop(window, (None, None))
+        windows[window] = (max(previous, at) if previous is not None else at, None)
+        if len(windows) > 4096:
+            windows.popitem(last=False)
+    if wake is not None:
+        wake.set()
+
+
+def _private_window(scope):
+    return scope.platform, scope.account_id, scope.bot_id, scope.session_id
+
+
+def watch_private_window_input(runtime, scope):
+    """Share a signal between native sends waiting in the same private window."""
+    window = _private_window(scope)
+    with _INFLIGHT_LOCK:
+        windows = getattr(runtime, "_private_window_inputs", None)
+        if windows is None:
+            windows = runtime._private_window_inputs = OrderedDict()
+        previous, wake = windows.pop(window, (None, None))
+        if wake is None:
+            wake = asyncio.Event()
+        windows[window] = (previous, wake)
+        if len(windows) > 4096:
+            windows.popitem(last=False)
+    return wake
+
+
+def private_window_input_after(runtime, scope, at):
+    if scope.kind.value != "private":
+        return False
+    with _INFLIGHT_LOCK:
+        windows = getattr(runtime, "_private_window_inputs", {})
+        previous, _ = windows.get(_private_window(scope), (None, None))
+    return previous is not None and previous > at
 
 
 def turns_available(runtime):
@@ -413,10 +458,16 @@ class NativeConversationTurns:
     def interrupt_open(self, *, at):
         """Close runs whose host runner disappeared; never retry model or send."""
         clear_inflight_turns(self.runtime)
+        stamped_at = stamp(at)
         with self.runtime.transaction() as connection:
-            return connection.execute("""UPDATE conversation_native_turns
+            completed = connection.execute("""UPDATE conversation_native_turns
+                SET generation_state = 'completed', phase_at = ?
+                WHERE generation_state IN ('prepared', 'running')
+                  AND last_sent_at IS NOT NULL AND trim(last_sent_at) <> ''""", (stamped_at,)).rowcount
+            failed = connection.execute("""UPDATE conversation_native_turns
                 SET generation_state = 'failed', phase_at = ?
-                WHERE generation_state IN ('prepared', 'running')""", (stamp(at),)).rowcount
+                WHERE generation_state IN ('prepared', 'running')""", (stamped_at,)).rowcount
+            return completed + failed
 
     def admit(self, context, native_input, turn_id, input_reference):
         at = stamp(native_input.at)

@@ -1,5 +1,6 @@
 """Role perception defaults with private-window overrides, fixed at input sealing."""
 
+from datetime import timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError
@@ -7,10 +8,31 @@ from companion_v2.configuration.role_settings import RoleSharedSettingsOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
 
+from .life_context import (DEFAULT_JOURNAL_LIMIT, JOURNAL_MODES, MAX_ACTIVITIES,
+                           MAX_JOURNALS, MAX_JOURNALS_PER_KIND, MAX_PAYLOAD_CHARS)
+
+
+# Mirror module hard ceilings without importing runtime consumers (avoids cycles
+# through native_history -> messages -> perception_settings).
+MAX_PRIVATE_REPLY_BEFORE_TURNS = 24
+MAX_PRIVATE_REPLY_AFTER_TURNS = 12
+MAX_RELATIONSHIP_MEMORIES = 8
+MAX_RELATIONSHIP_CHARS = 8192
+MAX_GROWTH_RECORDS = 8
+MAX_GROWTH_CHARS = 10000
+MAX_SELF_REVIEW_ITEMS = 6
+MAX_SELF_REVIEW_CHARS = 4000
+MAX_OPEN_ITEMS = 3
+MAX_OPEN_ITEMS_CHARS = 8192
+MAX_AWARENESS_ITEMS = 8
+MAX_AWARENESS_CHARS = 4096
+MAX_INSPIRATIONS_ITEMS = 8
+MAX_INSPIRATIONS_CHARS = 8192
 
 GROUP = "conversation.perception"
 OWNER = GROUP
 DEFAULTS = {
+    "current_time_enabled": True,
     "calendar_enabled": True,
     "calendar_timezone": "Asia/Shanghai",
     "health_enabled": False,
@@ -25,7 +47,126 @@ DEFAULTS = {
     "model_route_enabled": True,
     "configured_modalities_enabled": True,
     "guidance": "",
+    "sent_history_round_limit": 8,
+    "sent_history_max_chars": 3200,
+    "sent_history_lookback_hours": 0,
+    "life_activity_limit": MAX_ACTIVITIES,
+    "life_diary_limit": MAX_JOURNALS_PER_KIND,
+    "life_dream_limit": MAX_JOURNALS_PER_KIND,
+    "life_journal_limit": DEFAULT_JOURNAL_LIMIT,
+    "life_diary_mode": "auto",
+    "life_dream_mode": "auto",
+    "life_max_chars": MAX_PAYLOAD_CHARS,
+    **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
+    **{f"life_{kind}_lookback_days": 0 for kind in ("activity", "diary", "dream")},
+    "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
+    "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
+    "relationship_context_limit": MAX_RELATIONSHIP_MEMORIES,
+    "relationship_context_max_chars": MAX_RELATIONSHIP_CHARS,
+    "growth_context_limit": MAX_GROWTH_RECORDS,
+    "growth_context_max_chars": MAX_GROWTH_CHARS,
+    "self_review_context_limit": MAX_SELF_REVIEW_ITEMS,
+    "self_review_context_max_chars": MAX_SELF_REVIEW_CHARS,
+    "open_items_context_limit": MAX_OPEN_ITEMS,
+    "open_items_context_max_chars": MAX_OPEN_ITEMS_CHARS,
+    "awareness_context_limit": MAX_AWARENESS_ITEMS,
+    "awareness_context_max_chars": MAX_AWARENESS_CHARS,
+    "inspirations_context_limit": MAX_INSPIRATIONS_ITEMS,
+    "inspirations_context_max_chars": MAX_INSPIRATIONS_CHARS,
 }
+CONTEXT_LIMITS = {
+    "sent_history_round_limit": 64, "sent_history_max_chars": 8192,
+    "sent_history_lookback_hours": 720,
+    "life_activity_limit": MAX_ACTIVITIES, "life_diary_limit": MAX_JOURNALS_PER_KIND,
+    "life_dream_limit": MAX_JOURNALS_PER_KIND, "life_journal_limit": MAX_JOURNALS,
+    "life_max_chars": MAX_PAYLOAD_CHARS,
+    **{f"life_{kind}_max_chars": MAX_PAYLOAD_CHARS for kind in ("activity", "diary", "dream")},
+    **{f"life_{kind}_lookback_days": 365 for kind in ("activity", "diary", "dream")},
+    "private_reply_before_turns": MAX_PRIVATE_REPLY_BEFORE_TURNS,
+    "private_reply_after_turns": MAX_PRIVATE_REPLY_AFTER_TURNS,
+    "relationship_context_limit": MAX_RELATIONSHIP_MEMORIES,
+    "relationship_context_max_chars": MAX_RELATIONSHIP_CHARS,
+    "growth_context_limit": MAX_GROWTH_RECORDS,
+    "growth_context_max_chars": MAX_GROWTH_CHARS,
+    "self_review_context_limit": MAX_SELF_REVIEW_ITEMS,
+    "self_review_context_max_chars": MAX_SELF_REVIEW_CHARS,
+    "open_items_context_limit": MAX_OPEN_ITEMS,
+    "open_items_context_max_chars": MAX_OPEN_ITEMS_CHARS,
+    "awareness_context_limit": MAX_AWARENESS_ITEMS,
+    "awareness_context_max_chars": MAX_AWARENESS_CHARS,
+    "inspirations_context_limit": MAX_INSPIRATIONS_ITEMS,
+    "inspirations_context_max_chars": MAX_INSPIRATIONS_CHARS,
+}
+
+
+def _budget_options(values, mapping, *, non_default_only=False):
+    source = values if isinstance(values, dict) else {}
+    resolved = {}
+    for option_name, field_name in mapping:
+        default = DEFAULTS[field_name]
+        value = source.get(field_name, default)
+        if not non_default_only or value != default:
+            resolved[option_name] = value
+    return resolved
+
+
+def life_context_options(values):
+    return {name.removeprefix("life_"): value for name, value in values.items() if name.startswith("life_")}
+
+
+def sent_history_options(values, at):
+    hours = values["sent_history_lookback_hours"]
+    return {"limit": values["sent_history_round_limit"], "max_chars": values["sent_history_max_chars"],
+            **({"since": at - timedelta(hours=hours)} if hours else {})}
+
+
+def private_reply_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("before_turns", "private_reply_before_turns"),
+        ("after_turns", "private_reply_after_turns"),
+    ), non_default_only=non_default_only)
+
+
+def relationship_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "relationship_context_limit"),
+        ("max_chars", "relationship_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def growth_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "growth_context_limit"),
+        ("max_chars", "growth_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def self_review_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "self_review_context_limit"),
+        ("max_chars", "self_review_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def open_items_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "open_items_context_limit"),
+        ("max_chars", "open_items_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def awareness_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("max_items", "awareness_context_limit"),
+        ("max_chars", "awareness_context_max_chars"),
+    ), non_default_only=non_default_only)
+
+
+def inspirations_context_options(values, *, non_default_only=False):
+    return _budget_options(values, (
+        ("limit", "inspirations_context_limit"),
+        ("max_chars", "inspirations_context_max_chars"),
+    ), non_default_only=non_default_only)
 
 
 def target_for(context):
@@ -42,11 +183,17 @@ def validate(values):
     if type(values) is not dict or set(values) != set(DEFAULTS):
         raise ConfigurationError("perception_configuration_invalid", "provide the declared perception settings")
     if any(type(values[name]) is not bool for name in (
-            "calendar_enabled", "health_enabled", "health_proactive_enabled", "screen_context_enabled",
+            "current_time_enabled", "calendar_enabled", "health_enabled", "health_proactive_enabled", "screen_context_enabled",
             "holiday_enabled", "lunar_enabled",
             "automatic_solar_terms_enabled", "almanac_enabled",
             "platform_enabled", "model_route_enabled", "configured_modalities_enabled")):
         raise ConfigurationError("perception_configuration_invalid", "perception switches must be boolean")
+    for name, maximum in CONTEXT_LIMITS.items():
+        if type(values[name]) is not int or not 0 <= values[name] <= maximum:
+            raise ConfigurationError("perception_configuration_invalid",
+                                     f"{name} must be an integer from 0 to {maximum}")
+    if any(values[name] not in JOURNAL_MODES for name in ("life_diary_mode", "life_dream_mode")):
+        raise ConfigurationError("perception_configuration_invalid", "choose a supported journal context mode")
     if values["holiday_country"] not in ("CN", "WEEKEND_ONLY"):
         raise ConfigurationError("perception_holiday_country_invalid", "choose China holidays or weekend-only recognition")
     if (type(values["calendar_timezone"]) is not str or len(values["calendar_timezone"]) > 128
@@ -72,8 +219,9 @@ def validate_snapshot(values):
 
 def configuration_fields():
     return tuple(FieldDefinition(GROUP + "." + name, GROUP, GROUP,
-        ValueKind.BOOLEAN if type(value) is bool else ValueKind.TEXT, value,
-        layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW), owner_id=OWNER)
+        ValueKind.BOOLEAN if type(value) is bool else ValueKind.INTEGER if name in CONTEXT_LIMITS else ValueKind.TEXT,
+        value, layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW), owner_id=OWNER,
+        **({"minimum": 0, "maximum": CONTEXT_LIMITS[name]} if name in CONTEXT_LIMITS else {}))
         for name, value in DEFAULTS.items())
 
 

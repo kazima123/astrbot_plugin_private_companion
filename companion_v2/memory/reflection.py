@@ -23,7 +23,7 @@ from . import codec
 from .configuration import target_for
 from .models import AtomRef, owner_key, text, timestamp
 from .prompts import REFLECTION_INSTRUCTION
-from .reflection_output import REFLECTION_SCHEMA, proposal_for_repair
+from .reflection_output import GROUP_REFLECTION_SCHEMA, REFLECTION_SCHEMA, proposal_for_repair
 from . import reflection_recovery as recovery
 from .reflection_selection import ReflectionSelection
 from .reflection_jobs import describe_job
@@ -38,6 +38,7 @@ KIND = "memory.reflect"
 # cap (often 2048) truncates that JSON, and the repair path then resends the
 # same material and truncates again. Extraction must not inherit the reply cap.
 REFLECTION_MIN_OUTPUT_TOKENS = 8192
+MAX_AUTO_REPAIRS = 2
 
 
 def reflection_output_tokens(configured):
@@ -55,8 +56,9 @@ def reflection_profile(provider, *, max_output_tokens=4096):
 
 
 class MemoryReflection:
-    def __init__(self, runtime):
+    def __init__(self, runtime, *, notify=None):
         self.runtime = runtime
+        self.notify = notify
         self.memory = self.gateway = self.runner = None
         self._require_running = None
         self._closed, self._invocations = False, set()
@@ -163,10 +165,12 @@ class MemoryReflection:
                 manifest["inherited_fact_handles"] = original.get("fact_handles", {})
                 manifest["inherited_fact_records"] = original.get("fact_records", {})
                 rejected = json.loads(parent["result_json"] or "{}").get("rejected", [])
-                if rejected:
-                    allowed = original.get("repair_item_ids")
-                    manifest["repair_item_ids"] = sorted({v["item_id"] for v in rejected
-                        if allowed is None or v["item_id"] in allowed})
+                allowed = original.get("repair_item_ids")
+                if rejected or allowed is not None:
+                    remaining = {item["item_id"] for item in rejected} if rejected else set(allowed)
+                    if allowed is not None and rejected:
+                        remaining.intersection_update(allowed)
+                    manifest["repair_item_ids"] = sorted(remaining)
                     manifest["repair_material"]["allowed_item_ids"] = manifest["repair_item_ids"]
                     # Keep only pending decisions from this repair's input set.
                     pending_ids = {identifier[8:] for identifier in manifest["repair_item_ids"] if identifier.startswith("pending:")}
@@ -213,11 +217,28 @@ class MemoryReflection:
             recovery.current_schedule(self, context, schedule)
         if self.memory.settings and manifest.get("settings_token") != self.memory.settings.read(context)[1]:
             raise TaskError("memory_settings_changed", "memory settings changed after the reflection was prepared")
-        for raw in manifest["evidence"]:
-            self.memory.writer.access.evidence(context, codec.evidence(raw), action="memory.reflect")
         receipts = json.loads(row["receipts_json"])
         if self._sequence(context) != receipts["sequence"]:
             raise TaskError("memory_reflection_stale", "new memory changes require a fresh reflection before applying old analysis")
+        batch_persisted = (
+            row["state"] == "modelled"
+            and any(isinstance(item, dict) and item.get("state") == "persisted"
+                    for item in receipts.get("items", {}).values())
+        )
+        for raw in manifest["evidence"]:
+            evidence = codec.evidence(raw)
+            try:
+                self.memory.writer.access.evidence(context, evidence, action="memory.reflect")
+            except TaskError as error:
+                # A confirmed bot reply's historical memory_context may point to
+                # a fact revision that an earlier proposal in this very batch
+                # just corrected, retracted or superseded.  Each proposal still
+                # validates its own evidence strictly inside MemoryWriter.
+                if (batch_persisted
+                        and evidence.source.owner == "conversation.confirmed_reply"
+                        and error.code == "memory_revision_conflict"):
+                    continue
+                raise
         if row["state"] in ("prepared", "running", "received"):
             for ref in manifest["facts"]:
                 require(self.memory.writer.read(context, AtomRef(**ref)))
@@ -265,15 +286,14 @@ class MemoryReflection:
                 result = self.apply(context, batch_id)
                 if not result.is_success:
                     recovery.quarantine_stale(self, context, batch_id, result.failure.code)
-                return result
+                    return result
+                return await self._after_run(context, batch_id)
             if row["state"] == "running":
                 return Outcome.failed("memory_reflection_uncertain", "the original model attempt must be reconciled; it is not replayed")
             if row["state"] in ("failed", "partial"):
-                chain = self._repair_chain(context, batch_id)
-                linked = chain[-1] if len(chain) > 1 else None
-                if linked and self._row(context, linked)["state"] in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
-                    await self.run(context, linked)
-                    return self.status(context, batch_id)
+                continuation = await self._continue_repair(context, batch_id)
+                if continuation is not None:
+                    return self.status(context, batch_id) if continuation.is_success else continuation
                 return Outcome.failed("memory_reflection_failed", "the known failed attempt needs an explicit retry request")
             if KIND not in self.gateway.router.profiles:
                 raise TaskError("model_task_unregistered", "host has not configured memory reflection")
@@ -337,8 +357,9 @@ class MemoryReflection:
         with self.runtime.transaction() as connection:
             connection.execute("UPDATE memory_reflections SET manifest_json = ? WHERE batch_id = ?", (encode(manifest), batch_id))
         changes = require(self.memory.writer.changes(context, limit=100))
+        schema = GROUP_REFLECTION_SCHEMA if context.scope.kind is ScopeKind.GROUP else REFLECTION_SCHEMA
         materials.append(PromptMaterial("memory", "correction_receipts", encode_prompt(changes)))
-        materials.append(PromptMaterial("memory", "proposal_format", encode(REFLECTION_SCHEMA)))
+        materials.append(PromptMaterial("memory", "proposal_format", encode(schema)))
         materials.append(PromptMaterial("memory", "pending_proposals", encode_prompt(manifest.get("pending", []))))
         if context.scope.kind is ScopeKind.GROUP:
             # Safety hits are bounded evidence for review. They are never facts,
@@ -362,11 +383,16 @@ class MemoryReflection:
                     "direction": safety["direction"], "severity": safety["severity"],
                     "evidence": evidence, "occurred_at": safety["occurred_at"],
                     "review_state": safety["review_state"]})
+            manifest["safety_hit_ids"] = [hit["hit_id"] for hit in hits]
+            with self.runtime.transaction() as connection:
+                connection.execute("UPDATE memory_reflections SET manifest_json = ? WHERE batch_id = ?", (encode(manifest), batch_id))
             materials.append(PromptMaterial("group.member_safety", "daily_hits", encode({
                 "start": manifest["start"], "end": manifest["end"], "hits": hits,
                 "guidance": [
                     "These deterministic rule hits are evidence, not established facts.",
                     "Only produce a review suggestion when the evidence supports it and cite hit_id.",
+                    "If deterministic group joke_guard or tension signals were clearly triggered by game banter, joking or harmless context, you may optionally output top-level atmosphere_calibration={joke_guard_false_positive, tension_false_positive, reason}.",
+                    "For listed pending safety hits whose context clearly shows a false positive or confirmed review concern, you may optionally output top-level safety_hit_verdicts=[{hit_id, verdict: 'false_positive'|'confirmed', reason}].",
                     "Do not create a member profile or infer identity from a rule hit.",
                     "Do not mute, ban, change permissions, or take any other enforcement action.",
                     ADDRESSING_REFLECTION_INSTRUCTION,
@@ -405,7 +431,7 @@ class MemoryReflection:
                   "pending: 编号使用 pending_decisions，不新增编号。")
         return PromptRequest(event, manifest["role_instruction"], SealedForegroundContext(tuple(materials), (), ()),
                              instruction, context.role_binding, output_format="memory_reflection",
-                             response_format=mode, response_schema_json=encode(REFLECTION_SCHEMA))
+                             response_format=mode, response_schema_json=encode(schema))
 
     async def _generate(self, run):
         context, batch_id = run.task.spec.context, run.task.spec.request_ref
@@ -441,21 +467,31 @@ class MemoryReflection:
 
     async def _after_run(self, context, batch_id):
         row = recovery.reconcile_prepared(self, context, batch_id)
-        manifest = json.loads(row["manifest_json"])
-        enabled = self.memory.settings.read(context)[0]["memory.reflection_auto_repair"] if self.memory.settings else True
-        if enabled and manifest.get("repair_depth", 0) == 0 and recovery.repair_allowed(row):
-            receipts = json.loads(row["receipts_json"])
-            child_id = receipts.get("repair_batch")
-            if child_id is None:
-                prepared = self.retry(context, batch_id, request_id="auto-repair:" + batch_id)
-                if prepared.is_success:
-                    child_id = prepared.unwrap()["batch_id"]
-            if child_id is not None:
-                child = self._row(context, child_id)
-                if child["state"] in ("selecting", "prepared", "received", "modelled"):
-                    await self.run(context, child_id)
+        if row["state"] in ("failed", "partial"):
+            continuation = await self._continue_repair(context, batch_id)
+            if continuation is not None and not continuation.is_success:
+                return continuation
         recovery.finish_parent(self, context, batch_id)
         return self.status(context, batch_id)
+
+    async def _continue_repair(self, context, batch_id):
+        leaf_id = self._repair_chain(context, batch_id)[-1]
+        leaf = self._row(context, leaf_id)
+        if leaf["state"] == "running":
+            return Outcome.failed("memory_reflection_uncertain", "the linked model attempt still needs reconciliation")
+        if leaf["state"] in ("failed", "partial"):
+            depth = json.loads(leaf["manifest_json"]).get("repair_depth", 0)
+            if depth >= MAX_AUTO_REPAIRS or not recovery.repair_allowed(leaf):
+                return None
+            if self.memory.settings and not self.memory.settings.read(context)[0]["memory.reflection_auto_repair"]:
+                return None
+            prepared = self.retry(context, leaf_id, request_id="auto-repair:" + leaf_id)
+            if not prepared.is_success:
+                return prepared
+            leaf_id = prepared.unwrap()["batch_id"]
+        elif leaf["state"] not in ("selecting", "prepared", "received", "modelled", "complete", "empty"):
+            return None
+        return await self.run(context, leaf_id)
 
     @outcome
     def retry(self, context, batch_id, *, request_id):
@@ -519,6 +555,21 @@ class MemoryReflection:
                 receipts["sequence"] = self._sequence(context)
                 connection.execute("UPDATE memory_reflections SET receipts_json = ?, result_json = ? WHERE batch_id = ?",
                                    (encode(receipts), encode(output), batch_id))
+        for entry in output.get("skipped", []):
+            with self.runtime.transaction() as connection:
+                row = self._row(context, batch_id)
+                self._validate_inputs(context, row)
+                receipts = json.loads(row["receipts_json"])
+                if entry["item_id"] in receipts["items"]:
+                    continue
+                receipts["items"][entry["item_id"]] = {
+                    "state": "skipped",
+                    "reason": entry["reason"],
+                    "discourse_basis": entry.get("discourse_basis", ""),
+                    "confidence": entry.get("confidence"),
+                }
+                connection.execute("UPDATE memory_reflections SET receipts_json = ?, updated_at = ? WHERE batch_id = ?",
+                                   (encode(receipts), stamp(self.tasks.now()), batch_id))
         for entry in output["proposals"]:
             with self.runtime.transaction() as connection:
                 row = self._row(context, batch_id)
@@ -532,9 +583,13 @@ class MemoryReflection:
                         and proposal.operation == "correct"):
                     # The model naturally treats "this fact changed" as a correction
                     # even when its predicate/qualifiers differ from the target.  A
-                    # separate fact preserves the new information instead of burning
-                    # the whole item on a wording mismatch.
-                    fallback = replace(proposal, operation="add", target=None)
+                    # separate fact preserves the new information and supersedes the
+                    # mismatched old target atomically so contradictory facts do not coexist.
+                    fallback_supersedes = proposal.supersedes_targets
+                    if proposal.target is not None and proposal.target not in fallback_supersedes:
+                        fallback_supersedes = (proposal.target, *fallback_supersedes)
+                    fallback = replace(proposal, operation="add", target=None,
+                                       supersedes_targets=fallback_supersedes)
                     retry = self.memory.writer.submit(context, fallback,
                         operation_key=batch_id + ":" + entry["item_id"] + ":add")
                     if retry.is_success:
@@ -571,6 +626,57 @@ class MemoryReflection:
                 receipts["sequence"] = self._sequence(context)
                 connection.execute("UPDATE memory_reflections SET receipts_json = ?, result_json = ?, updated_at = ? WHERE batch_id = ?",
                                    (encode(receipts), encode(output), stamp(self.tasks.now()), batch_id))
+        if context.scope.kind is ScopeKind.GROUP and (
+                output.get("atmosphere_calibration") or output.get("safety_hit_verdicts")):
+            with self.runtime.transaction() as connection:
+                row = self._row(context, batch_id)
+                self._validate_inputs(context, row)
+                receipts = json.loads(row["receipts_json"])
+                group_owner = group_memory_owner_key(context)
+                now = self.tasks.now()
+                calibration = output.get("atmosphere_calibration")
+                if isinstance(calibration, dict) and "group:atmosphere_calibration" not in receipts["items"]:
+                    from companion_v2.conversation.group_observation import GroupPresenceStore, calibrate_atmosphere
+                    changes = calibrate_atmosphere(
+                        GroupPresenceStore(self.runtime), connection, group_owner,
+                        joke_guard_false_positive=calibration.get("joke_guard_false_positive") is True,
+                        tension_false_positive=calibration.get("tension_false_positive") is True,
+                        reason=calibration.get("reason", ""), at=now,
+                    )
+                    receipts["items"]["group:atmosphere_calibration"] = {
+                        "state": "applied" if changes else "no_op",
+                        "changes": changes,
+                        "permissions_changed": False,
+                    }
+                for item in output.get("safety_hit_verdicts") or ():
+                    hit_id = item.get("hit_id")
+                    verdict = item.get("verdict")
+                    receipt_key = "group:safety_hit:" + str(hit_id)
+                    if not hit_id or receipt_key in receipts["items"]:
+                        continue
+                    next_state = "dismissed" if verdict == "false_positive" else "reviewed"
+                    review_doc = {
+                        "source": "group_reflection",
+                        "batch_id": batch_id,
+                        "verdict": verdict,
+                        "review_state": next_state,
+                        "reason": str(item.get("reason") or "")[:240],
+                        "reviewed_at": stamp(now),
+                        "permissions_changed": False,
+                    }
+                    cursor = connection.execute(
+                        """UPDATE group_member_safety_hits
+                           SET review_state = ?, review_json = ?
+                           WHERE owner_key = ? AND hit_id = ? AND review_state = 'pending'""",
+                        (next_state, encode(review_doc), group_owner, hit_id),
+                    )
+                    receipts["items"][receipt_key] = {
+                        "state": "applied" if cursor.rowcount else "skipped",
+                        "review_state": next_state,
+                        "permissions_changed": False,
+                    }
+                connection.execute("UPDATE memory_reflections SET receipts_json = ?, updated_at = ? WHERE batch_id = ?",
+                                   (encode(receipts), stamp(now), batch_id))
         with self.runtime.transaction() as connection:
             self._validate_inputs(context, self._row(context, batch_id))
             self.memory.writer._complete(batch_id)

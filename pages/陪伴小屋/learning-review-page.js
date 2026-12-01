@@ -22,8 +22,15 @@ window.CompanionLearningReviewPage = (() => {
     expression_view_stale:"候选已变化，请重新读取。",expression_decided:"这条规则已经处理。",
     self_review_view_stale:"指导已变化，请重新读取。",self_review_decided:"这条指导已经处理。",
     bridge_unavailable:"连接暂不可用，请重新读取。",staging_not_initialized:"角色数据尚未加载，请重新读取。"};
+  const UNAVAILABLE_REASONS = {
+    expression_rule_window_rotated: "该条目所属会话窗口已轮换，无法在当前窗口采纳。",
+    expression_rule_review_revoked: "相关样本审批已撤回或驳回，无法采纳。",
+    expression_sample_changed: "依据原文已不可读取，无法采纳，只能驳回。",
+    expression_applicability_invalid: "适用条件格式无效，无法采纳，只能驳回。",
+  };
   const e = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const norm = value => typeof value === "string" ? value.trim() : "";
+  const unavailableNotice = reason => UNAVAILABLE_REASONS[norm(reason)] || "依据已不可读取，只能驳回。";
   const sameText = (left, right) => Boolean(left && right && left === right);
   const when = value => typeof value === "string" && Number.isFinite(Date.parse(value))
     ? new Date(value).toLocaleString("zh-CN",{hour12:false,month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}) : "时间未知";
@@ -31,6 +38,37 @@ window.CompanionLearningReviewPage = (() => {
   const relative = value => typeof value === "string" && value.startsWith(PREFIX) ? value.slice(PREFIX.length) : "";
   const MAX_REFRESH_PAGES = 10;
   let root = null, ticket = 0, readTicket = 0, sources = [], getSourcesFn = null, pages = [], data = null, lastRenderedSelected = "";
+  let autoLoader = null, appendError = false;
+  function destroyAutoLoader() {
+    try { autoLoader?.destroy?.(); } catch (_) {}
+    autoLoader = null;
+  }
+  function hasMoreReviews() {
+    return pages.some(page => Boolean(page.next));
+  }
+  function syncAutoLoader() {
+    const host = root?.querySelector?.("[data-review-autoscroll]");
+    if (!host || !window.CompanionAutoScroll || !data) { destroyAutoLoader(); return; }
+    if (!autoLoader) {
+      autoLoader = window.CompanionAutoScroll.mount({
+        host,
+        hasMore: hasMoreReviews,
+        isLoading: () => Boolean(data?.loading || data?.writing),
+        hasError: () => appendError,
+        errorMessage: () => appendError ? "加载更多待批阅记录失败，已保留已加载记录。" : "",
+        loadedCount: () => (data?.items || []).length,
+        cursor: () => pages.map(page => `${page.source?.key || ""}:${page.type}:${page.next || ""}`).sort(),
+        itemLabel: "条待批阅",
+        manualButtonAttrs: () => ({"data-review-more": "", ...(data?.loading || data?.writing ? {disabled: ""} : {})}),
+        manualButtonLabel: "加载更多",
+        scrollTopTarget: () => root?.querySelector?.(".lh-review-queue"),
+        onLoadMore: () => read(ticket, "append"),
+        onRetry: () => { appendError = false; return read(ticket, "append"); },
+      });
+    } else {
+      autoLoader.refresh(host);
+    }
+  }
   const live = current => root?.isConnected && current === ticket;
   function routeFor(source, base, suffix) {
     return base + suffix;
@@ -154,12 +192,15 @@ window.CompanionLearningReviewPage = (() => {
     if (!append && !refresh) {
       const previousNotice = data?.notice || "";
       const previousError = !!data?.error;
+      appendError = false;
+      autoLoader?.reset?.();
       data = {loading:true, refreshing:false, writing:false, items:[], selected:"", checked:new Set(), filter:data?.filter || "all",
         notice:previousNotice, error:previousError, confirming:null, errors:0, failedLabels:[], refreshedAt:""};
       pages = buildPages();
     } else {
       data.loading = true;
       data.refreshing = refresh;
+      appendError = false;
       if (manual) { data.notice = ""; data.error = false; }
     }
     render({resetScroll: !append && !refresh});
@@ -209,6 +250,7 @@ window.CompanionLearningReviewPage = (() => {
       page.loaded = true;
     });
     data.failedLabels = [...failedLabels];
+    appendError = append && data.errors > 0;
     const seen = new Set();
     data.items = pages.flatMap(page => page.items).filter(item => {
       const key = keyFor(item); if (seen.has(key)) return false; seen.add(key); return true;
@@ -413,7 +455,7 @@ window.CompanionLearningReviewPage = (() => {
           ${current._type==="style"&&current.source_kind==="shared_pack"?`<p class="lh-review-meta">分享包 · ${e(current.source_title||"导入规则")}</p>`:""}
           ${current._type==="style"&&(current.positive_feedback||current.negative_feedback)?`<p class="lh-review-meta">明确反馈 · 认可 ${e(current.positive_feedback||0)} / 不喜欢 ${e(current.negative_feedback||0)}</p>`:""}
           ${current._type==="style"&&current.review_reason?`<p class="lh-review-feedback-reason">${e(current.review_reason)}</p>`:""}
-          ${current.unavailable_reason?`<p class="lh-review-unavailable">依据已不可读取，只能驳回。</p>`:""}
+          ${current.unavailable_reason?`<p class="lh-review-unavailable">${e(unavailableNotice(current.unavailable_reason))}</p>`:""}
           ${proof.length?`<details class="lh-review-evidence"${proof.length<=3?" open":""}><summary>依据 · ${proof.length} 条</summary><ol>${proof.map(text=>`<li>${e(text)}</li>`).join("")}</ol></details>`:""}
         </div>
         <div class="lh-review-detail-bottom">
@@ -450,7 +492,9 @@ window.CompanionLearningReviewPage = (() => {
         <header class="lh-review-queue-head"><div><h3>待批阅</h3><p>按记录时间排列 · 逐条读，逐条定</p></div><span>${visible.length} / ${data.items.length}</span></header>
         <div class="lh-review-queue-list">${list}</div>
         <footer class="lh-review-queue-foot"><span>显示 ${visible.length} / ${data.items.length} 条</span>
-          ${pages.some(page=>page.next)?`<button type="button" class="lh-command" data-review-more${data.loading||data.writing?" disabled":""}>加载更多</button>`:""}</footer></section>
+          ${window.CompanionAutoScroll
+            ? (hasMoreReviews() || visible.length ? `<div class="lh-review-autoscroll" data-review-autoscroll></div>` : "")
+            : (hasMoreReviews() ? `<button type="button" class="lh-command" data-review-more${data.loading||data.writing?" disabled":""}>加载更多</button>` : "")}</footer></section>
         ${detail}</div>`;
     root.innerHTML = `<header class="lh-review-head"><div class="lh-review-head-copy">
         <h2>审阅中心</h2>
@@ -474,6 +518,7 @@ window.CompanionLearningReviewPage = (() => {
       const detailNode = detailBodyNode();
       if (detailNode) detailNode.scrollTop = savedDetailScroll;
     }
+    syncAutoLoader();
     window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
   }
 
@@ -635,7 +680,7 @@ window.CompanionLearningReviewPage = (() => {
   function onClick(event) {
     if(!data||data.writing)return;
     const filter = event.target.closest("[data-review-filter]");
-    if (filter) { data.filter=filter.dataset.reviewFilter; data.confirming=null; render({resetScroll:true}); return; }
+    if (filter) { data.filter=filter.dataset.reviewFilter; data.confirming=null; autoLoader?.reset?.(); render({resetScroll:true}); return; }
     if (event.target.closest("[data-review-refresh]")) { void read(ticket, {mode: "refresh", manual: true}); return; }
     if (event.target.closest("[data-review-more]")) { void read(ticket, "append"); return; }
     if (event.target.closest("[data-review-prev]")) { selectStep(-1); return; }
@@ -685,6 +730,6 @@ window.CompanionLearningReviewPage = (() => {
     const current=++ticket;
     if (sources.length) void read(current); else render();
   }
-  function unmount() { ticket++;readTicket++; root?.removeEventListener("click",onClick);root?.removeEventListener("change",onChange);window.removeEventListener?.("keydown",onKeydown);root=null;sources=[];getSourcesFn=null;pages=[];data=null;lastRenderedSelected=""; }
+  function unmount() { destroyAutoLoader(); appendError=false; ticket++;readTicket++; root?.removeEventListener("click",onClick);root?.removeEventListener("change",onChange);window.removeEventListener?.("keydown",onKeydown);root=null;sources=[];getSourcesFn=null;pages=[];data=null;lastRenderedSelected=""; }
   return {mount,unmount,get state(){return data;}};
 })();

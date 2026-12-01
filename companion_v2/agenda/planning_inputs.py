@@ -12,8 +12,9 @@ from companion_v2.memory.models import AtomRef
 from companion_v2.memory.pinned import visible_fact
 from companion_v2.role_work.growth.configuration import INFLUENCE_NOTES, skill_settings, skills_enabled
 from companion_v2.role_work.life.scheduling import sleep_schedule_summary
-from .planning_config import (SCHEDULE_MODE_ORCHESTRATED, configured_annual_calendars,
-                              configured_weather_location, configured_weather_max_age, planning_values)
+from .planning_config import (PLANNING_DENSITY_SPARSE, SCHEDULE_MODE_ORCHESTRATED,
+                              configured_annual_calendars, configured_weather_location,
+                              configured_weather_max_age, planning_values)
 from .weather_material import planning_weather_material
 
 
@@ -78,11 +79,15 @@ def planning_calendar_context(at, end, zone, annual_calendars=(), *, holiday_ena
              "years": sorted(item.year for item in annual_calendars), "days": days, "partial": partial}}
 
 
-def _role_state_summary(app, context, at):
+def _role_state_summary(app, context, at, *, role_global=False):
     service = getattr(app, "role_state", None)
     if service is None:
         return None
     try:
+        if role_global:
+            record = service.records.get(context, "current")
+            if service.records.storage(context) != "role" or record.get("sources"):
+                return None
         state = service.read(context, at=at)
     except Exception:
         return None
@@ -405,6 +410,7 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
                 for item in inventory["items"] if item["state"] != "cancelled" and item["id"] not in refresh_ids]
     material = {"mode": mode, "now": at.isoformat(), "end": end.isoformat(),
         "timezone": settings["planning_timezone"], "max_items": settings["planning_max_items"],
+        "planning_density": settings.get("planning_density", PLANNING_DENSITY_SPARSE),
         "planning_preferences": settings["planning_prompt"], "calendar_context": calendar_context,
         "planning_scope": "role" if role_global else "conversation",
         "current_reports": inputs,
@@ -420,13 +426,13 @@ def capture(planner, context, instruction, mode, slot, occurrence=None, *, weath
         if used_chars + size <= MATERIAL_CHARS:
             material["sleep_schedule"] = sleep_schedule
             used_chars += size
-    role_state = _role_state_summary(app, context, at)
+    role_state = _role_state_summary(app, context, at, role_global=role_global)
     if role_state is not None:
         size = len(json.dumps(role_state, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:
             material["role_state"] = role_state
             used_chars += size
-    recent_life = _recent_life_summary(app, context, at)
+    recent_life = None if role_global else _recent_life_summary(app, context, at)
     if recent_life is not None:
         size = len(json.dumps(recent_life, ensure_ascii=False, separators=(",", ":")))
         if used_chars + size <= MATERIAL_CHARS:

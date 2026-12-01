@@ -75,15 +75,17 @@ from .configuration import (application_subject_allowed_for_context, read_settin
 from .sample_review import PREFIX as SAMPLE_REVIEW_PREFIX
 from .style_evidence import (INPUT_SAMPLE_SOURCE, MAX_WINDOW_HOURS, sample_document,
                              sample_handles, sample_snapshot)
-from .window_scope import active_rule_count, row_usable
+from .window_scope import active_rule_count, row_usable, usable_rule_counts
 
 _DEFAULT_ROLE_PRIVATE_CONTEXTS = _private_scope.role_private_contexts
+PENDING_REVIEW_BACKPRESSURE_LIMIT = 20
 _CACHEABLE_EMPTY_PREPARE_STATES = frozenset({
     "insufficient_samples",
     "waiting_for_new_messages",
     "waiting_for_sample_review",
     "learning_disabled",
     "source_not_selected",
+    "pending_review_backlog",
 })
 MAX_EMPTY_PREPARE_WATERMARKS = 512
 PRIVATE_DISCOVERY_CACHE_SECONDS = 300
@@ -321,18 +323,31 @@ def _carried_flag(job, completion, name):
     return "unknown"
 
 
-def parse_output(raw, *, allowed_evidence, default_channels=None, limit=learning.MAX_SIGNALS_PER_RUN):
+def parse_output(raw, *, allowed_evidence, default_channels=None, limit=learning.MAX_SIGNALS_PER_RUN,
+                 tolerate_invalid_signals=True):
     """Bridge the candidate contract onto this service's error vocabulary.
 
     ``limit`` is the count the dispatched request actually asked for; it stays a
     hard cap here, so an answer wider than its own schema is refused instead of
-    accepted up to the product maximum.
+    accepted up to the product maximum. When ``tolerate_invalid_signals`` is
+    enabled, valid candidates in the same batch are retained while invalid ones
+    are filtered out with exact parse sub-reasons and field paths.
     """
     try:
         return learning.parse_output(raw, allowed_evidence=allowed_evidence,
-                                     default_channels=default_channels, limit=limit)
+                                     default_channels=default_channels, limit=limit,
+                                     tolerate_invalid_signals=tolerate_invalid_signals)
     except ValueError as error:
-        raise TaskError("expression_output_invalid", str(error) or "expression output is invalid") from error
+        parse_reason = getattr(error, "reason", None) or str(error) or "invalid_output"
+        field_path = getattr(error, "field_path", "") or ""
+        details = {"parse_error": parse_reason}
+        if field_path:
+            details["field_path"] = field_path
+        rejected_count = int(getattr(error, "rejected_count", 0) or 0)
+        if rejected_count > 0:
+            details["rejected_signals"] = rejected_count
+        raise TaskError("expression_output_invalid", str(error) or "expression output is invalid",
+                        details=details) from error
 
 
 # How long one admitted attempt may keep a material batch to itself. A model
@@ -639,15 +654,25 @@ class ExpressionStyleService:
     def _active_signal_count(self, context, family_keys=None):
         """Rules this window can inject among the family its owner already holds.
 
-        The family supplies the budget's scope, but only rules this exact window
-        can inject may spend it: a group dialogue rule from a rotated window, or
-        one whose sample approval was withdrawn, is listed by the review page yet
-        can never be injected here.
+        The family supplies the budget's scope, and only rules this conversation
+        can inject may spend it: a rule outside the group's stable scope family,
+        or one whose sample approval was withdrawn, is listed by the review page
+        yet can never be injected here.
         """
         keys = tuple(self._family_keys(context) if family_keys is None else family_keys)
         return active_rule_count(self.runtime, context,
                                  digest(self.samples.role_owner(context)), keys,
                                  samples=self.samples, at=self.tasks.now())
+
+    def _pending_signal_count(self, context, family_keys=None):
+        """Unreviewed pending rules currently queued for this window's scope family."""
+        if not callable(getattr(self.runtime, "read_all", None)):
+            return 0
+        keys = tuple(self._family_keys(context) if family_keys is None else family_keys)
+        counts = usable_rule_counts(self.runtime, context,
+                                    digest(self.samples.role_owner(context)), keys,
+                                    samples=self.samples, at=self.tasks.now())
+        return int(counts.get("pending", 0))
 
     def _note_skipped(self, identifier, job, receipt, *, epoch, at):
         """Say which earlier attempt owns this batch instead of only skipping it.
@@ -768,14 +793,17 @@ class ExpressionStyleService:
         return "lease_expired"
 
     def _note_refusal(self, observation, code):
-        """Say which saved value refused this round, when the refusal named it.
-
-        A route that refuses a plan because the saved output ceiling is above what
-        the selected provider declares is not a prompt that grew too long; without
-        these numbers the operator has to guess which of the two ends to edit.
-        """
+        """Say which saved value or parse sub-reason refused this round, when recorded."""
         diagnosis = observation.get("diagnosis")
         if not isinstance(diagnosis, dict) or not diagnosis:
+            return
+        if code == "expression_output_invalid" or "parse_error" in diagnosis:
+            logger.warning("[CompanionV2] 表达学习输出校验失败 stage=%s code=%s parse_error=%s "
+                           "field_path=%s rejected_signals=%s",
+                           observation.get("stage") or "parse", code,
+                           diagnosis.get("parse_error", "unknown"),
+                           diagnosis.get("field_path", "unknown"),
+                           diagnosis.get("rejected_signals", 0))
             return
         logger.warning("[CompanionV2] 表达学习上限配置与模型能力不匹配 stage=%s code=%s "
                        "saved_max_output_tokens=%s provider_max_output_tokens=%s "
@@ -1137,9 +1165,19 @@ class ExpressionStyleService:
             self._set_result(self._work_key(context), {"state": "source_not_selected"})
             return None
         family_keys = self._family_keys(context)
-        if self._active_signal_count(context, family_keys=family_keys) >= policy.active_signal_limit:
+        active_count = self._active_signal_count(context, family_keys=family_keys)
+        if active_count >= policy.active_signal_limit:
             self._set_result(self._work_key(context), {"state": "capacity_reached", "limit": policy.active_signal_limit})
             return None
+        if active_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+            pending_count = self._pending_signal_count(context, family_keys=family_keys)
+            if pending_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+                self._set_result(self._work_key(context), {
+                    "state": "pending_review_backlog",
+                    "pending": pending_count,
+                    "limit": PENDING_REVIEW_BACKPRESSURE_LIMIT,
+                })
+                return None
         progress = self._progress(context)
         latest_sequence = progress["input_sequence"]
         if context.scope.kind is ScopeKind.GROUP:
@@ -1198,7 +1236,7 @@ class ExpressionStyleService:
         forms_by_id = rule_details.read_many(self.runtime, [row["signal_id"] for row in all_prior_rows])
         existing_rows = []
         for row in all_prior_rows[:RULE_READ_LIMIT]:
-            if row_usable(context, row, samples=self.samples, at=at):
+            if row_usable(context, row, samples=self.samples, at=at, family_keys=family_keys):
                 existing_rows.append(row)
         existing_rows.sort(key=lambda row: (row["created_at"], row["signal_id"]), reverse=True)
         existing_rules = tuple(
@@ -1526,12 +1564,12 @@ class ExpressionStyleService:
     def _note_parsed(task_id, job, proposed, counters):
         """How many candidates the model proposed and what happened to each."""
         logger.info("[CompanionV2] 表达学习解析结果 task=%s material=%s mode=%s proposed=%d "
-                    "dedup_signature=%d dedup_form=%d capacity_dropped=%d confidence_dropped=%d "
-                    "inserted=%d pending=%d adopted=%d support=%d",
+                    "invalid_dropped=%d dedup_signature=%d dedup_form=%d capacity_dropped=%d "
+                    "confidence_dropped=%d inserted=%d pending=%d adopted=%d support=%d",
                     task_id, str(job.get("material_hash") or "")[:12], job["policy"].learning_mode,
-                    proposed, counters["signature"], counters["form"], counters["capacity"],
-                    counters.get("confidence", 0), counters["inserted"], counters["inserted"], 0,
-                    counters["support"])
+                    proposed, counters.get("invalid", 0), counters["signature"], counters["form"],
+                    counters["capacity"], counters.get("confidence", 0), counters["inserted"],
+                    counters["inserted"], 0, counters["support"])
 
     def _checkpoint_state(self, context):
         """Whether this window holds a scan checkpoint; read-only, log-only.
@@ -1646,16 +1684,27 @@ class ExpressionStyleService:
         enter_stage(job, "parse")
         try:
             if completion.draft is None:
-                raise TaskError("expression_output_invalid", "style learning needs a complete response")
+                raise TaskError("expression_output_invalid", "style learning needs a complete response",
+                                details={"parse_error": "missing_draft", "field_path": "$"})
             output = parse_output(completion.draft.text,
                 allowed_evidence=sample_handles(job["samples"]),
-                default_channels=(context.scope.kind.value,), limit=limit)
+                default_channels=(context.scope.kind.value,), limit=limit,
+                tolerate_invalid_signals=True)
+            if output.rejected_signals:
+                rejected_summary = ",".join(
+                    f"{entry.reason}@{entry.field_path}" for entry in output.rejected_signals[:6]
+                )
+                logger.warning("[CompanionV2] 表达学习过滤无效候选并保留有效项 task=%s material=%s "
+                               "kept=%d rejected=%d reasons=%s",
+                               run.task.task_id, str(job.get("material_hash") or "")[:12],
+                               len(output.signals), len(output.rejected_signals), rejected_summary)
             leave_stage(job, "parse")
             await self.guard(context, job["instruction"])
             enter_stage(job, "commit")
             # Counters exist only for the parse log line; the accepted list and
             # every write keep exactly the order and conditions they had.
-            counters = {"signature": 0, "form": 0, "capacity": 0, "support": 0, "confidence": 0}
+            counters = {"invalid": len(output.rejected_signals), "signature": 0, "form": 0,
+                        "capacity": 0, "support": 0, "confidence": 0}
             with self.runtime.transaction() as connection:
                 run.validate()
                 run.begin_effect()
@@ -1687,7 +1736,8 @@ class ExpressionStyleService:
                 existing_rows = []
                 for row in raw_existing_rows:
                     if row["state"] in ("pending", "adopted"):
-                        if row_usable(context, row, samples=self.samples, at=now_commit):
+                        if row_usable(context, row, samples=self.samples, at=now_commit,
+                                      family_keys=family_keys):
                             existing_rows.append(row)
                     else:
                         # Keep rejected/retired rules as suppression priors even if their
@@ -2225,6 +2275,10 @@ class ExpressionStyleService:
                 return None
             max_inputs = read_one("SELECT COALESCE(MAX(rowid), 0) FROM conversation_inputs", ())
             max_runs = read_one("SELECT COALESCE(MAX(rowid), 0) FROM expression_style_runs", ())
+            pending_signals = read_one(
+                "SELECT COUNT(*) FROM expression_style_signals WHERE state = 'pending'",
+                (),
+            )
             # Always include review_marker regardless of sample_review_enabled:
             # rejected samples are excluded from eligible() even when sample review is off.
             owner = self.samples.role_owner(context)
@@ -2265,6 +2319,7 @@ class ExpressionStyleService:
             input_marker,
             max_inputs[0] if max_inputs is not None else 0,
             max_runs[0] if max_runs is not None else 0,
+            pending_signals[0] if pending_signals is not None else 0,
             review_marker,
             cfg_row[0] if cfg_row is not None else "",
             policy_sig,
@@ -2323,9 +2378,19 @@ class ExpressionStyleService:
         # scope families and validates stored rule evidence).
         if not self.due(context, at, scan_minutes=scan_minutes):
             return False
-        if self._active_signal_count(context) >= policy.active_signal_limit:
+        active_count = self._active_signal_count(context)
+        if active_count >= policy.active_signal_limit:
             self._set_result(work_key, {"state": "capacity_reached", "limit": policy.active_signal_limit})
             return False
+        if active_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+            pending_count = self._pending_signal_count(context)
+            if pending_count >= PENDING_REVIEW_BACKPRESSURE_LIMIT:
+                self._set_result(work_key, {
+                    "state": "pending_review_backlog",
+                    "pending": pending_count,
+                    "limit": PENDING_REVIEW_BACKPRESSURE_LIMIT,
+                })
+                return False
         watermark = self._empty_prepare_watermark(context, policy, at)
         if watermark is not None:
             with self._lock():

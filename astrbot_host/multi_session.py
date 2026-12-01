@@ -157,8 +157,11 @@ class MultiPrivateBridge(NativePrivateBridge):
         """Extract private baseline text (Plain, stickers, Face/Mface, trusted STT) without forwards."""
         from companion_v2.adapters.astrbot.voice_stt import VOICE_TRANSCRIPT_PREFIX, trusted_stt_transcript
 
+        from .telegram_private_media import redact, sticker_label
+
         message = getattr(event, "message_obj", None)
         stt_text = trusted_stt_transcript(event)
+        sticker = sticker_label(event)
         stt_used = False
         pieces = []
         for part in getattr(message, "message", ()):
@@ -167,6 +170,8 @@ class MultiPrivateBridge(NativePrivateBridge):
                 if stt_text and part.text.strip() == "[语音消息]" and not stt_used:
                     pieces.append(VOICE_TRANSCRIPT_PREFIX + stt_text)
                     stt_used = True
+                elif sticker and part.text.startswith("Sticker: "):
+                    continue
                 else:
                     if stt_text and stt_text in part.text:
                         stt_used = True
@@ -184,7 +189,9 @@ class MultiPrivateBridge(NativePrivateBridge):
             for segment in raw_segments:
                 if _is_sticker_segment(segment):
                     pieces.append("[表情包]")
-        return "".join(pieces)
+        if sticker:
+            pieces.append(sticker)
+        return redact(event, "".join(pieces))
 
     async def capture_core_reply(self, event):
         """Authenticate a private route for AstrBot's reply path without reading attachments."""
@@ -632,7 +639,7 @@ class MultiHostSession:
             # 核心不反向导入宿主包。写入端口复用同一条发现路径：日记、梦境与主动
             # 消息完成后推给当前对外表达记忆的一方，失败不影响已完成的领域动作。
             memory_owner=memory_owner_provider(native_context),
-            memory_push=memory_push_provider(native_context),
+            memory_push=memory_push_provider(native_context, identity_resolver=self._memory_push_identity),
             weather_port=weather_port,
             weather_alert_port=weather_alert_port,
             balance_port=balance_port,
@@ -691,6 +698,56 @@ class MultiHostSession:
         return ScopeRef(self.runtime.installation_id, target.platform_id, ScopeKind.PRIVATE, target.participant_id,
                         target.bot_id, target.account_id, conversation_id, self.bridge.private_session_id(
                             self.bridge.accounts[(target.platform_id, target.account_id)], target.participant_id))
+
+    def _memory_push_identity(self, context):
+        """Resolve AstrBot persona, bot, and private user display identity for external memory pushes."""
+        from companion_v2.capabilities.memory_push import (
+            resolve_push_user_name,
+            sanitize_memory_push_id,
+            sanitize_memory_push_name,
+        )
+
+        scope = getattr(context, "scope", None)
+        role = getattr(getattr(context, "role_binding", None), "role", None)
+        role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
+        bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+        account_id = sanitize_memory_push_id(getattr(scope, "account_id", None))
+        persona_id = ""
+        for projection in tuple(getattr(self.bridge, "personas", {}).values()):
+            proj_role = getattr(getattr(projection, "role", None), "subject_id", "")
+            proj_bot = getattr(projection, "bot_id", "")
+            candidate = sanitize_memory_push_id(getattr(projection, "persona_id", None), limit=96)
+            if proj_role == role_id and (not bot_id or proj_bot == bot_id) and candidate and candidate != "[%None]":
+                persona_id = candidate
+                break
+        if not persona_id:
+            for item in tuple(getattr(self.settings, "personas", ()) or ()):
+                candidate = sanitize_memory_push_id(getattr(item, "persona_id", None), limit=96)
+                if (getattr(item, "role_id", "") == role_id
+                        and (not bot_id or getattr(item, "bot_id", "") == bot_id)
+                        and candidate and candidate != "[%None]"):
+                    persona_id = candidate
+                    break
+        bot_name = (
+            sanitize_memory_push_name(persona_id)
+            if persona_id and persona_id.casefold() not in {"default", "[%none]"}
+            else ""
+        )
+        user_name = resolve_push_user_name(self.runtime, context, at=self.now())
+        info = {}
+        if account_id or bot_id:
+            info["owner_bot_id"] = account_id or bot_id
+        if bot_id:
+            info["bot_id"] = bot_id
+        if role_id:
+            info["role_id"] = role_id
+        if persona_id:
+            info["persona_id"] = persona_id
+        if bot_name:
+            info["bot_name"] = bot_name
+        if user_name:
+            info["user_name"] = user_name
+        return info
 
     def _wake_snapshot(self, context):
         """Read the Reality wake signals for this exact private target.
@@ -992,8 +1049,8 @@ class MultiHostSession:
         happened before the savepoint was visible, the whole message was
         rejected as ``role_binding_missing``.  V1's early observer avoided
         this coupling.  Materialize the same authenticated group binding here
-        and commit it before the reply path starts.  No source, model call or
-        platform send happens in this preflight.
+        and commit it before the reply path starts.  Only an enabled semantic
+        review can call a model during reply-candidate preflight.
         """
         if not isinstance(target, GroupTarget):
             return Outcome.failed("host_scene_unsupported", "group preflight requires a configured group target")
@@ -1080,6 +1137,45 @@ class MultiHostSession:
                         persona_name=projection.persona_id if projection is not None else "", event_id=captured.event_id,
                         continuation=continuation, merged_event_ids=merged_event_ids, **facts)
                     from companion_v2.conversation import group_high_intensity
+                    from companion_v2.conversation.reply_settings import group_wakeup_settings
+                    wakeup = group_wakeup_settings(settings)
+                    semantic_review = None
+                    question = None
+                    if (wakeup["group_wakeup_semantic_review_enabled"] and wakeup["group_wakeup_enabled"]
+                            and reason in ("", "question") and not continuation["limit_reached"]
+                            and not any(facts.get(name) for name in ("mentioned", "native_wakeup", "mentions_others", "has_image"))):
+                        threshold = wakeup["group_wakeup_question_threshold"]
+                        if wakeup["group_wakeup_question_enabled"]:
+                            question = participation.admission.question_reference(
+                                context, text=captured.text, instruction=captured.instruction, at=captured.at,
+                                settings=settings, event_id=captured.event_id, merged_event_ids=merged_event_ids)
+                        score = question["score"] if question else 0
+                        near_threshold = max(1, threshold - 20) <= score <= threshold
+                        interest = not reason and any(word.casefold() in captured.text.casefold()
+                                                       for word in wakeup["group_wakeup_interest_keywords"])
+                        if near_threshold or interest:
+                            from companion_v2.decision.conversation import decision_advice
+                            from .core_reply_decision import review_group_candidate
+                            candidate_reason = "question" if near_threshold else "interest"
+                            semantic_review = await review_group_candidate(event, {
+                                "channel": "group", "context": context, "native_input": captured,
+                                "instruction": captured.instruction,
+                                "group_trigger": facts, "group_admission": {
+                                    "reason": candidate_reason, "question_reference": question,
+                                    "continuation": continuation,
+                                    "participation_policy": {
+                                        "question_enabled": wakeup["group_wakeup_question_enabled"],
+                                        "question_threshold": threshold,
+                                        "interjection_enabled": values["enable_group_interjection"],
+                                        "gray_zone_review": True,
+                                    },
+                                },
+                            }, application=self.application, at=captured.at)
+                            active, _ = decision_advice(semantic_review)
+                            if active.get("action") in ("wait", "silent"):
+                                reason = ""
+                            elif active.get("action") in ("reply", "clarify"):
+                                reason = candidate_reason
                     closeout = participation.high_intensity_state(
                         context, captured.instruction, at=captured.at, settings=settings)
                     # Issue #836: mention/wakeup candidates are direct addresses;
@@ -1117,9 +1213,8 @@ class MultiHostSession:
                         except Exception as error:
                             logger.warning("[CompanionV2] 群表情后台收录调度降级 error_type=%s",
                                            type(error).__name__)
-                    from companion_v2.conversation.reply_settings import group_wakeup_settings
-                    wakeup = group_wakeup_settings(settings)
                     return Outcome.success({"admitted": bool(reason), "reason": reason,
+                        **({"semantic_review": semantic_review} if semantic_review is not None else {}),
                         "continuation": continuation,
                         "trigger_facts": facts,
                         "mentioned": facts["mentioned"], "context_key": context.key, "event_id": captured.event_id,
@@ -1132,10 +1227,10 @@ class MultiHostSession:
                             **({"mention_force_reply_enabled": True}
                                if values["mention_force_reply_enabled"] else {}),
                         },
-                        "question_reference": participation.admission.question_reference(context,
+                        "question_reference": (question or participation.admission.question_reference(context,
                             text=captured.text, instruction=captured.instruction, at=captured.at,
                             settings=settings, event_id=captured.event_id,
-                            merged_event_ids=merged_event_ids) if reason == "question" else None})
+                            merged_event_ids=merged_event_ids)) if reason == "question" else None})
                 return Outcome.success(context)
             except TaskError as error:
                 return Outcome.failed(error.code, str(error))
@@ -1233,6 +1328,22 @@ class MultiHostSession:
             logger.warning("[CompanionV2] 华为健康感知读取降级 error_type=%s", type(error).__name__)
             return None
 
+    async def _prepare_telegram_media(self, event, context):
+        """Read Telegram attachments within the turn limits before AstrBot collects them."""
+        from companion_v2.conversation.media.understanding import settings as understanding_settings
+        from .telegram_private_media import needs_preparation, prepare_private_media
+
+        if not needs_preparation(event):
+            return
+        try:
+            settings = (self.bridge.file_settings(context.scope, context.role_binding.role)
+                        if self.bridge.file_settings is not None else understanding_settings({}))
+        except Exception as error:
+            # Unreadable settings must not open documents or quoted videos.
+            logger.warning("[CompanionV2] Telegram 附件设置暂不可读 error_type=%s", type(error).__name__)
+            settings = None
+        await prepare_private_media(event, context.scope, settings)
+
     async def prepare_core_reply(self, event, target, *, group_admission=None, plan=None):
         """Prepare only V2 identity and prompt data for AstrBot's normal reply pipeline."""
         async with self._intake[target.target_id]:
@@ -1261,6 +1372,9 @@ class MultiHostSession:
                     context = self._select_core_reply_context(target, captured)
                 self.bridge.connections.assert_current(connection_lease)
                 self._validate_core_group_admission(group_admission, context, captured)
+                if context.scope.kind is ScopeKind.PRIVATE:
+                    await self._prepare_telegram_media(event, context)
+                    self.bridge.connections.assert_current(connection_lease)
                 turn_id = "core-reply:" + digest([context.key, captured.event_id])
                 from companion_v2.conversation.native_turns import begin_inflight_turn
                 begin_inflight_turn(self.runtime, context.key, turn_id)
@@ -1327,6 +1441,11 @@ class MultiHostSession:
                             "streaming", "part_gap_mode", "part_gap_ms", "part_gap_min_ms",
                             "part_gap_max_ms", "part_gap_log_base"}
                         segmentation_settings = {name: snapshot.values[GROUP + "." + name] for name in names}
+                        t2i_mode = snapshot.values.get(GROUP + ".t2i_segmentation_mode", "per_segment")
+                        if t2i_mode in ("per_segment", "whole_reply", "off"):
+                            segmentation_settings["t2i_segmentation_mode"] = t2i_mode
+                        else:
+                            segmentation_settings["t2i_segmentation_mode"] = "per_segment"
                         if context.scope.kind is ScopeKind.PRIVATE:
                             try:
                                 from companion_v2.role_work.state import humanized
@@ -1382,6 +1501,9 @@ class MultiHostSession:
                 perception_options = None
                 perception_context, perception_instructions, perception_guidance = "", (), ""
                 perception_style = None
+                perception_policy = None
+                static_contract_features = None
+                native_contact_parts = ()
                 context_materials, preparation_steps = (), ()
                 try:
                     from .core_reply_context import build_core_reply_prompt
@@ -1428,6 +1550,9 @@ class MultiHostSession:
                         perception_instructions = getattr(prompt, "perception_instructions", ())
                         perception_guidance = getattr(prompt, "perception_guidance", "")
                         perception_style = getattr(prompt, "perception_style", None)
+                        perception_policy = getattr(prompt, "perception_policy", None)
+                        static_contract_features = getattr(prompt, "static_contract_features", None)
+                        native_contact_parts = getattr(prompt, "native_contact_parts", ())
                         preparation_steps = ({"name": "context_build", "state": "returned",
                             "started_at": stamp(build_started_at), "finished_at": stamp(self.now()),
                             "elapsed_ms": getattr(prompt, "build_ms", None)},)
@@ -1445,6 +1570,8 @@ class MultiHostSession:
                         logger.warning("[CompanionV2] 表情回复准备降级 error_type=%s", type(error).__name__)
                 voice_policy, configured_voice_policy = None, None
                 singsing_enabled = False
+                configured_singsing_enabled = False
+                voice_primary_mention = False
                 is_group_repeat = group_admission and group_admission.get("reason") == "repeat"
                 if not is_group_repeat:
                     from companion_v2.conversation.voice_reply import eligible, voice_policy_for_turn
@@ -1460,6 +1587,14 @@ class MultiHostSession:
                         admin_override = admin_voice_override(
                             configured_voice_policy, captured.text,
                             tts_provider_catalog(self.bridge.context))
+                    if configured_voice_policy is not None and (
+                            getattr(self.settings.common, "voice_singsing_enabled", False)
+                            and configured_voice_policy.uses_model_tags
+                            and configured_voice_policy.direction_mode != "off"):
+                        configured_singsing_enabled = await singsing_route_available(
+                            self.bridge.context, event.unified_msg_origin,
+                            configured_voice_policy.provider_for_language(channel),
+                            config_umo=singsing_config_origin(event))
                     if admin_override is not None:
                         configured_voice_policy = configured_voice_policy or admin_override
                         voice_policy = admin_override
@@ -1474,11 +1609,16 @@ class MultiHostSession:
                         if allow_singing and (voice_eligible or eligible(
                                 candidate, input_text=captured.text, kind=channel, batch_id=turn_id,
                                 primary_mention=primary_mention, allow_singing=True)):
-                            singsing_enabled = await singsing_route_available(
-                                self.bridge.context, event.unified_msg_origin,
-                                candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
+                            if (candidate.provider_for_language(channel)
+                                    == configured_voice_policy.provider_for_language(channel)):
+                                singsing_enabled = configured_singsing_enabled
+                            else:
+                                singsing_enabled = await singsing_route_available(
+                                    self.bridge.context, event.unified_msg_origin,
+                                    candidate.provider_for_language(channel), config_umo=singsing_config_origin(event))
                         if voice_eligible or singsing_enabled:
                             if primary_mention:
+                                voice_primary_mention = True
                                 mention_prompt = "主要用户的已认证账号在本轮原生消息中被提及，且正文命中定向语音词。"
                                 extra_prompt = "\n".join(part for part in (
                                     candidate.extra_prompt.strip(), mention_prompt,
@@ -1489,6 +1629,13 @@ class MultiHostSession:
                             voice_policy = candidate
                 from .fish_audio import provider_direction
                 voice_direction = await provider_direction(self.bridge.context, voice_policy, event.unified_msg_origin, channel)
+                if configured_voice_policy is None:
+                    configured_voice_direction = ""
+                elif voice_policy == configured_voice_policy:
+                    configured_voice_direction = voice_direction
+                else:
+                    configured_voice_direction = await provider_direction(
+                        self.bridge.context, configured_voice_policy, event.unified_msg_origin, channel)
                 source_future = None
                 if self.core_reply_observations is not None:
                     try:
@@ -1509,6 +1656,7 @@ class MultiHostSession:
                     "prompt_instruction": prompt_instruction,
                     "prompt_context_instruction": prompt_context_instruction,
                     "prompt_context_blocks": prompt_context_blocks,
+                    "native_contact_parts": native_contact_parts,
                     "stable_prompt_instruction": stable_prompt_instruction,
                     "target_id": target.target_id,
                     "channel": channel,
@@ -1520,6 +1668,8 @@ class MultiHostSession:
                     "perception_instructions": perception_instructions,
                     "perception_guidance": perception_guidance,
                     "perception_style": perception_style,
+                    "perception_policy": perception_policy,
+                    "static_contract_features": static_contract_features,
                     "context_materials": context_materials,
                     "preparation_steps": preparation_steps,
                     "expression_signal_ids": expression_signal_ids,
@@ -1538,6 +1688,9 @@ class MultiHostSession:
                     "voice_reply_policy": voice_policy,
                     "voice_singsing_enabled": singsing_enabled,
                     "configured_voice_reply_policy": configured_voice_policy,
+                    "configured_voice_singsing_enabled": configured_singsing_enabled,
+                    "configured_voice_provider_instruction": configured_voice_direction,
+                    "voice_primary_mention": voice_primary_mention,
                     "voice_provider_instruction": voice_direction,
                     "reaction_reply_enabled": reaction_reply_enabled,
                 })

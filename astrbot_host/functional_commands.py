@@ -9,7 +9,7 @@ import logging
 import re
 
 from .binding import message_text
-from .native_extensions.request_context import set_system_instruction
+from .native_extensions.request_context import set_turn_context
 
 
 logger = logging.getLogger(__name__)
@@ -148,7 +148,7 @@ _MANAGEMENT_PAGES = {
 
 _HELP = (
     "私聊：陪伴 状态、能力列表、主动判定；陪伴 日程/查看日程、日记、梦境、记忆 <线索>、"
-    "长期记忆 <线索>、片段 <线索>、答疑 <问题>；待审建议用“陪伴 答疑确认 <编号>”或“陪伴 答疑取消 <编号>”；"
+    "长期记忆 <线索>、片段 <线索>、答疑 <问题>；待审建议发“陪伴 答疑确认”查列表，用“陪伴 答疑确认 <编号或后4位短码>”或“陪伴 答疑取消 <编号或后4位短码>”立即执行；"
     "日记、梦境、画像；生成日程、刷新日程、重新生成日程；"
     "陪伴画图 <描述>、陪伴合照 <修改要求>；重要日期用 陪伴 日期列表、日期添加 <名称> <日期>、日期删除 <名称>；"
     "日期列表也会列出每日反思自动记下的互动纪念日；探索笔记用 陪伴 探索笔记 查看。\n"
@@ -275,8 +275,8 @@ def _base_instruction(command: FunctionalCommand | None) -> str:
                 "若本回合没有独立回执，说明没有执行：只说明「没有重置任何数据」，不要声称已重置，"
                 "也不要调用工具自行清除记忆。")
     if intent == "open_loop_delete":
-        return ("用户要求删除一条未完话头或便签。先用本轮授权的 companion_v2_memo_list（purpose=open_loop）"
-                "按用户给的线索找到唯一原件，再用 companion_v2_memo_delete 带上 memo_id 与 expected_revision；"
+        return ("用户要求删除一条未完话头或便签。先用本轮授权的 companion_v2_agenda_memo（action=list，purpose=open_loop）"
+                "按用户给的线索找到唯一原件，再用 companion_v2_agenda_memo（action=delete）带上 memo_id 与 expected_revision；"
                 "只有成功回执才能说已删除。找不到、匹配多条、未授权或工具不可用时，如实说明没有删除并给出"
                 "「陪伴小屋 → 关系与记忆」入口，不要凭标题直接断言已删。")
     if intent in {"dates_list", "dates_add", "dates_remove"}:
@@ -695,9 +695,9 @@ def inject_functional_command_instruction(event, request, *, channel: str, own_m
     _store_core_functional_command(event, command)
     if command is not None:
         logger.info("[CompanionV2] 功能指令识别 surface=%s intent=%s", command.surface, command.intent)
-    set_system_instruction(request, "functional_command", command_instruction(command))
-    set_system_instruction(request, "functional_command_receipt",
-                           functional_command_receipt(event, command, application=application, context=context))
+    set_turn_context(request, "functional_command", command_instruction(command))
+    set_turn_context(request, "functional_command_receipt",
+                     functional_command_receipt(event, command, application=application, context=context))
     return command
 
 

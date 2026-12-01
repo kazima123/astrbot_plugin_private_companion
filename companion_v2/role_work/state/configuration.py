@@ -11,6 +11,13 @@ from .cycle import DEFAULTS as CYCLE_DEFAULTS, validate_settings
 from .humanized import DEFAULTS as HUMANIZED_DEFAULTS, LIMITS as HUMANIZED_LIMITS
 from .humanized import validate_settings as validate_humanized
 from .settings_scope import PRESENCE_FIELDS, PhysicalSettingsOwner, role_preference
+
+DEFAULT_DIALOGUE_LOOKBACK_DAYS = 3
+MAX_DIALOGUE_LOOKBACK_DAYS = 14
+DEFAULT_DIALOGUE_LIMIT = 32
+MAX_DIALOGUE_LIMIT = 64
+DEFAULT_DIALOGUE_MAX_CHARS = 10000
+MAX_DIALOGUE_MAX_CHARS = 20000
 from companion_v2.agenda.planning_config import DEFAULTS as PLANNING_DEFAULTS, MAXIMUMS as PLANNING_MAXIMUMS
 from companion_v2.agenda.planning_config import WEATHER_MAX_AGE_MINIMUM
 from companion_v2.agenda.planning_config import validate_settings as validate_planning
@@ -23,6 +30,8 @@ FEATURE_SWITCHES = {name: name + "_enabled" for name in (
 SPECIAL_DISPLAY_FEATURES = ("health", "hunger", "sleep", "cycle", "busy")
 DEFAULT_GRANT_SCOPE = "role"
 GRANT_SCOPES = frozenset({"window", "role"})
+DEFAULT_PRESENCE_PRIORITY = "custom_first"
+PRESENCE_PRIORITIES = frozenset({"custom_first", "online_first"})
 DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
     "maintenance_minutes": 30, "hunger_enabled": True,
     "health_enabled": True, "cycle_enabled": False, "calendar_enabled": True,
@@ -35,7 +44,7 @@ DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
     # Refresh without a stop/start toggle. Four seconds reduces request frequency;
     # actual expiry and flicker depend on the QQ client and need field validation.
     "typing_enabled": False, "typing_refresh_seconds": 4, "presence_enabled": False,
-    "online_status_enabled": False,
+    "online_status_enabled": False, "presence_priority": DEFAULT_PRESENCE_PRIORITY,
     # Bounded mood dynamics. The probability shape the update, the half-life shapes the
     # regression, and the step cap keeps one message from swinging an axis to an extreme.
     # Retained for stored-config compatibility; role simulation is always persona-wide.
@@ -43,9 +52,17 @@ DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
     "mood_interest_window_minutes": 120, "mood_update_max_delta": 2,
     "mood_decay_half_life_minutes": 90, "mood_neutral_band": 3,
     # Bounded humanised expression plus the V1 daily-review cadence/retention.
+    "maintenance_dialogue_lookback_days": DEFAULT_DIALOGUE_LOOKBACK_DAYS,
+    "maintenance_dialogue_limit": DEFAULT_DIALOGUE_LIMIT,
+    "maintenance_dialogue_max_chars": DEFAULT_DIALOGUE_MAX_CHARS,
     **HUMANIZED_DEFAULTS, **CYCLE_DEFAULTS, **PLANNING_DEFAULTS}
 MOOD_LIMITS = {"mood_interest_window_minutes": (5, 1440), "mood_update_max_delta": (1, 4),
     "mood_decay_half_life_minutes": (5, 1440), "mood_neutral_band": (1, 4)}
+MAINTENANCE_CONTEXT_LIMITS = {
+    "maintenance_dialogue_lookback_days": (1, MAX_DIALOGUE_LOOKBACK_DAYS),
+    "maintenance_dialogue_limit": (0, MAX_DIALOGUE_LIMIT),
+    "maintenance_dialogue_max_chars": (0, MAX_DIALOGUE_MAX_CHARS),
+}
 PERMISSIONS = {"enabled": ("role.state.read", "role.state.maintain"),
     "typing_enabled": ("platform.typing",), "presence_enabled": ("platform.presence",),
     "online_status_enabled": ("platform.presence",)}
@@ -64,6 +81,23 @@ def validate_grant_scope(values):
     if scope not in GRANT_SCOPES:
         raise ConfigurationError("state_grant_scope_invalid",
             "maintenance_grant_scope must be 'window' or 'role'")
+
+
+def validate_presence_priority(values):
+    priority = values.get("presence_priority", DEFAULT_PRESENCE_PRIORITY)
+    if priority not in PRESENCE_PRIORITIES:
+        raise ConfigurationError("state_presence_priority_invalid",
+            "presence_priority must be 'custom_first' or 'online_first'")
+
+
+def validate_maintenance_context(values):
+    for name, (low, high) in MAINTENANCE_CONTEXT_LIMITS.items():
+        value = values.get(name, DEFAULTS[name])
+        if type(value) is not int or not low <= value <= high:
+            raise ConfigurationError(
+                "state_maintenance_context_invalid",
+                f"{name} must be an integer from {low} to {high}",
+            )
 
 
 def validate_mood_settings(values):
@@ -189,6 +223,9 @@ def configuration_fields():
         bounds = {}
         if name in MOOD_LIMITS:
             bounds = {"minimum": MOOD_LIMITS[name][0], "maximum": MOOD_LIMITS[name][1]}
+        elif name in MAINTENANCE_CONTEXT_LIMITS:
+            bounds = {"minimum": MAINTENANCE_CONTEXT_LIMITS[name][0],
+                      "maximum": MAINTENANCE_CONTEXT_LIMITS[name][1]}
         elif name in HUMANIZED_LIMITS:
             bounds = {"minimum": HUMANIZED_LIMITS[name][0], "maximum": HUMANIZED_LIMITS[name][1]}
         elif name == "planning_weather_max_age_minutes":
@@ -220,6 +257,8 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
         validate_mood_settings(values)
         validate_humanized(values)
         validate_grant_scope(values)
+        validate_presence_priority(values)
+        validate_maintenance_context(values)
         return result
 
     def write(self, target, fields, *, changes, reset, expected_revision, observed_at):
@@ -244,6 +283,8 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
             validate_mood_settings(proposed)
             validate_humanized(proposed)
             validate_grant_scope(proposed)
+            validate_presence_priority(proposed)
+            validate_maintenance_context(proposed)
             saved = super().write(target, fields, changes=changes, reset=reset,
                                   expected_revision=expected_revision, observed_at=observed_at)
             changed = {key.rsplit(".", 1)[-1] for key in (*changes, *reset)}

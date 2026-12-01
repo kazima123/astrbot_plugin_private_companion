@@ -61,8 +61,9 @@ class ImageMaterialsWebAPI:
             raise TaskError("dashboard_identity_required", "sign in to the AstrBot Dashboard")
         query = request.query
         query_keys = tuple(query.keys())
-        if set(query_keys).difference(allowed_query) or any(
-                len(query.getlist(key)) != 1 for key in query_keys):
+        getlist = getattr(query, "getlist", None)
+        if set(query_keys).difference(allowed_query) or (
+                callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys)):
             raise TaskError("image_material_request_invalid", "unexpected query fields")
         if controller._terminated:
             raise TaskError("staging_host_terminated", "the plugin has stopped")
@@ -154,10 +155,14 @@ class ImageMaterialsWebAPI:
                 if action == "daily_outfit_photo":
                     return manager.daily_outfit_photo(operator, ctx, at=observed_at)
                 if action == "generate_daily_outfit_photo":
-                    return manager.generate_daily_outfit_photo(operator, ctx, at=observed_at, **body)
+                    return manager.prepare_daily_outfit_photo(operator, ctx, at=observed_at, **body)
                 return manager.select_daily_outfit(operator, ctx, body["item_id"], at=observed_at)
 
             value = await asyncio.to_thread(execute)
+            if action == "generate_daily_outfit_photo":
+                prepared, value = value
+                if prepared is not None:
+                    session.application.daily_outfit._launch(*prepared)
             return outcome_response(Outcome.success(value))
         except (TaskError, ConfigurationError) as error:
             return outcome_response(Outcome.failed(error.code, str(error)))
@@ -180,10 +185,13 @@ class ImageMaterialsWebAPI:
 
     async def album(self):
         from .web_api import outcome_response
+        from companion_v2.references.management import ALBUM_ORIGIN_KINDS
 
         query = request.query
         query_keys = tuple(query.keys())
-        if set(query_keys) - {"cursor", "limit"} or any(len(query.getlist(key)) != 1 for key in query_keys):
+        getlist = getattr(query, "getlist", None)
+        if (set(query_keys) - {"cursor", "limit", "origin_kind", "origin_scope_id"}
+                or (callable(getlist) and any(len(getlist(key)) != 1 for key in query_keys))):
             return outcome_response(Outcome.failed("image_material_request_invalid", "unknown or repeated album query fields"))
         cursor = query.get("cursor")
         if cursor is not None and (type(cursor) is not str or not 8 <= len(cursor) <= 1024):
@@ -199,7 +207,22 @@ class ImageMaterialsWebAPI:
         if not 1 <= limit <= ALBUM_MAX_LIMIT:
             return outcome_response(Outcome.failed(
                 "generated_album_limit_invalid", "the album page size is outside its bounds"))
-        return await self._run("album", query={"cursor": cursor, "limit": limit})
+        album_query = {"cursor": cursor, "limit": limit}
+        if "origin_kind" in query:
+            origin_kind = query.get("origin_kind")
+            if type(origin_kind) is not str or origin_kind not in ALBUM_ORIGIN_KINDS:
+                return outcome_response(Outcome.failed(
+                    "generated_album_filter_invalid", "unsupported album origin filter"))
+            album_query["origin_kind"] = origin_kind
+        if "origin_scope_id" in query:
+            origin_scope_id = query.get("origin_scope_id")
+            if (type(origin_scope_id) is not str or len(origin_scope_id) > 128
+                    or origin_scope_id != origin_scope_id.strip()
+                    or any(ord(ch) < 32 for ch in origin_scope_id)):
+                return outcome_response(Outcome.failed(
+                    "generated_album_filter_invalid", "invalid album origin scope filter"))
+            album_query["origin_scope_id"] = origin_scope_id
+        return await self._run("album", query=album_query)
 
     async def album_image(self):
         from .web_api import outcome_response

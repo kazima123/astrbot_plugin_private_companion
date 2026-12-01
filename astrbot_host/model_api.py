@@ -7,9 +7,11 @@ import json
 import logging
 import re
 import sqlite3
+import traceback
 from copy import deepcopy
 from pathlib import Path
 from time import monotonic
+from typing import Any
 from uuid import uuid4
 
 from astrbot.api.web import request
@@ -849,9 +851,13 @@ class ModelWebAPI:
                             "provider_label": port.provider_label, "currency_label": port.currency_label,
                             "observed_at": None, "amount": None, **extra_meta, **balance_failure_data(error)}
                 else:
-                    from .service_balance import balance_observation_data
+                    from .service_balance import balance_observation_data, legacy_balance_currency_context
                     meta_fn = getattr(port, "balance_metadata", None)
                     extra_meta = meta_fn(observation) if callable(meta_fn) else {"source_kind": "legacy_balance"}
+                    if "currency_context" not in extra_meta:
+                        legacy_ctx = legacy_balance_currency_context(port, observation, runtime_root=runtime_root)
+                        if legacy_ctx is not None:
+                            extra_meta = {**extra_meta, "currency_context": legacy_ctx}
                     data = {"configured": True, "available": True, "provider": port.provider,
                             "provider_label": port.provider_label, "state": "available",
                             **extra_meta, **balance_observation_data(port, observation)}
@@ -1643,6 +1649,35 @@ class ModelWebAPI:
         status = require(ReplyManagement(session.application, session.profile.target,
             layer=ConfigLayer.ROLE).status(operator))
         settings = status["settings"]
+        effective_settings = settings
+        active_channel = ""
+        target_ctx = getattr(session.profile, "target", None)
+        scope_kind = getattr(getattr(target_ctx, "scope", None), "kind", None)
+        if scope_kind is not None and getattr(scope_kind, "value", "") in VOICE_CHANNELS:
+            active_channel = scope_kind.value
+            try:
+                window_status = require(ReplyManagement(
+                    session.application, target_ctx, layer=ConfigLayer.WINDOW).status(operator))
+                if isinstance(window_status, dict) and isinstance(window_status.get("settings"), dict):
+                    effective_settings = window_status["settings"]
+            except Exception:
+                effective_settings = settings
+        raw_lang = str(
+            effective_settings.get("voice_language") or settings.get("voice_language") or ""
+        ).strip().lower()
+        active_language = raw_lang if raw_lang in LANGUAGES else "zh"
+        active_provider_id = ""
+        if active_channel in VOICE_CHANNELS:
+            ch_field = CHANNEL_VOICE_FIELDS[active_channel][active_language]
+            active_provider_id = str(effective_settings.get(ch_field) or settings.get(ch_field) or "").strip()
+        if not active_provider_id:
+            lang_field = VOICE_FIELDS[active_language]
+            active_provider_id = str(effective_settings.get(lang_field) or settings.get(lang_field) or "").strip()
+        if not active_provider_id:
+            active_provider_id = str(
+                effective_settings.get("voice_provider_id") or settings.get("voice_provider_id") or ""
+            ).strip()
+        effective_voice_enabled = bool(effective_settings.get("voice_enabled", settings.get("voice_enabled", False)))
         catalog = ReplyWebAPI(self.controller)._tts_catalog()
         return {"languages": [{"k": lang, "n": label, "bind": settings[field]}
                                for lang, label in LANGUAGES.items() for field in (VOICE_FIELDS[lang],)],
@@ -1652,7 +1687,13 @@ class ModelWebAPI:
                              for channel, label in VOICE_CHANNELS.items()],
                 "providers": catalog["providers"], "catalog_state": catalog["state"],
                 "timeout_seconds": settings["voice_timeout_seconds"],
-                "voice_enabled": settings["voice_enabled"], "edit_token": status["edit_token"]}
+                "voice_enabled": settings["voice_enabled"],
+                "effective_voice_enabled": effective_voice_enabled,
+                "voice_language": active_language,
+                "active_language": active_language,
+                "active_channel": active_channel,
+                "active_provider_id": active_provider_id,
+                "edit_token": status["edit_token"]}
 
     async def image_schema(self):
         """按 provider 类型返回生图字段声明（只读，不涉及凭证）。
@@ -1690,7 +1731,7 @@ class ModelWebAPI:
                 raise ValueError("invalid voice changes")
             for name, value in changes.items():
                 if name == "voice_timeout_seconds":
-                    if type(value) is not int or not 1 <= value <= 120:
+                    if type(value) is not int or not 1 <= value <= 300:
                         raise ValueError("invalid voice timeout")
                 elif type(value) is not str or len(value) > 128:
                     raise ValueError("invalid voice binding")
@@ -2458,7 +2499,10 @@ class ModelWebAPI:
             return self._response(Outcome.success(data))
         except TaskError as error:
             return self._response(Outcome.failed(error.code, str(error)))
-        except Exception:
+        except Exception as error:
+            frames = traceback.extract_tb(error.__traceback__, limit=-4)
+            logger.error("[CompanionV2] 图像执行器重连接口异常 error_type=%s\n%s",
+                         type(error).__name__, "".join(traceback.format_list(frames)))
             return self._response(Outcome.failed("staging_native_reconnect_failed", "the V2 session could not reconnect"))
 
     async def image_review_providers(self):

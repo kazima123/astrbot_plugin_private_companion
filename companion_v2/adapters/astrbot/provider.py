@@ -21,7 +21,7 @@ from companion_v2.model_gateway.models import Amount, CapturedModelOutput, Local
 from companion_v2.model_gateway.pricing import UsageTariff
 from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics, ResponseTextSummary
 
-from .model_wire import build_wire, decode_response, decode_text_response
+from .model_wire import build_wire, decode_response, decode_text_response, estimate_wire_tokens
 from .native import check_version, native_id
 from .memory_output import capture, explicit_refusal, response_format, responses_text_format
 from .streaming import StreamTranscript
@@ -438,6 +438,14 @@ class AstrBotTextProvider:
             raise ValueError("provider needs the verified native provider class")
         self.context, self.bridge, self.binding, self.provider_id = context, bridge, binding, provider_id
         self.native = context.get_provider_by_id(provider_id)
+        if self.native is None:
+            # Name the missing provider instead of reporting a generic type
+            # failure: the usual cause is that the provider was deleted or
+            # renamed in AstrBot after this binding was saved.
+            raise ValueError(
+                f"provider '{provider_id}' was not found; "
+                "it may have been deleted or renamed in AstrBot"
+            )
         self.verified_type = isinstance(self.native, classes)
         self.compat = (not self.verified_type
                        and not looks_like_text_provider(self.native)
@@ -571,12 +579,19 @@ class AstrBotTextProvider:
     def _current(self):
         current = self.context.get_provider_by_id(self.provider_id)
         if current is None:
-            raise TaskError("host_provider_changed", "original host provider is unavailable")
+            raise TaskError(
+                "host_provider_changed",
+                f"original host provider '{self.provider_id}' is unavailable; "
+                "it may have been deleted or renamed in AstrBot",
+            )
         if not self._provider_class_matches(current) and not (
                 looks_like_text_provider(current) and self._same_provider_kind(current)
                 or self.compat and callable(getattr(current, "text_chat", None))
                 and self._same_provider_kind(current)):
-            raise TaskError("host_provider_changed", "original host provider is unavailable")
+            raise TaskError(
+                "host_provider_changed",
+                f"original host provider '{self.provider_id}' is unavailable",
+            )
         # AstrBot may rebuild provider instances when its provider registry is
         # refreshed. That is not a provider change if the model, configuration
         # and accepted parameters are still the same. Rebind the live instance
@@ -614,14 +629,19 @@ class AstrBotTextProvider:
         estimated = wire.input_estimate()
         structured = response_format(envelope.original)
         if structured is not None:
-            estimated += len(encode(structured).encode("utf-8"))
+            estimated += estimate_wire_tokens(encode(structured))
         # 输入越界与输出预算越界是两种不同的处置动作（调输入上限 / 调输出上限），
         # 因此分成两个 code；reason 只带配置数值，不带提示词正文。
         if estimated > self.maximum_input_estimate:
             raise TaskError("host_model_limit_input",
-                            f"input limit exceeded: estimated={estimated} maximum={self.maximum_input_estimate}",
+                            f"input limit exceeded: estimated={estimated} maximum={self.maximum_input_estimate} "
+                            f"(inline_images={wire.image_count}, inline_image_bytes={wire.image_bytes}, "
+                            f"omitted_images={wire.omitted_image_count})",
                             details={"estimated_input_tokens": estimated,
-                                     "provider_max_input_tokens": self.maximum_input_estimate})
+                                     "provider_max_input_tokens": self.maximum_input_estimate,
+                                     "inline_image_count": wire.image_count,
+                                     "inline_image_bytes": wire.image_bytes,
+                                     "omitted_image_count": wire.omitted_image_count})
         if (type(envelope.max_output_tokens) is not int
                 or not 1 <= envelope.max_output_tokens <= self.maximum_output_tokens):
             raise TaskError("host_model_limit_output",
@@ -987,9 +1007,10 @@ class AstrBotTextProvider:
             error_type, task_error_code, status_code = self._error_metadata(error)
             diagnostics = replace(diagnostics, failure=ModelFailure.PREPARATION,
                 error_type=error_type, error_code=task_error_code, status_code=status_code)
-            logger.warning("[CompanionV2] 模型请求准备失败 provider=%s failure=%s error_type=%s "
+            logger.warning("[CompanionV2] 模型请求准备失败 provider=%s model=%s failure=%s error_type=%s "
                            "task_error_code=%s status_code=%s",
-                           self.provider_id, ModelFailure.PREPARATION.value,
+                           self.provider_id, envelope.model_override or self.model,
+                           ModelFailure.PREPARATION.value,
                            error_type or "unavailable", task_error_code or "unavailable",
                            status_code if status_code is not None else "unavailable")
             return ProviderResponse("not_started", usage=Amount(0, 0), receipt_ref=receipt,
@@ -1128,8 +1149,11 @@ class AstrBotTextProvider:
             status_label = status_code if status_code is not None else "unavailable"
             if (raw is None and transcript is None
                     and (definitely_not_sent(error) or rejected_before_generation(error))):
-                logger.warning("[CompanionV2] 模型请求确认未生成，标记为未开始 provider=%s error_type=%s status_code=%s",
-                               self.provider_id, error_type, status_label)
+                logger.warning(
+                    "[CompanionV2] 模型请求确认未生成，标记为未开始 provider=%s model=%s failure=%s "
+                    "error_type=%s task_error_code=%s status_code=%s",
+                    self.provider_id, envelope.model_override or self.model,
+                    final_failure.value, error_type, task_error_code or "unavailable", status_label)
                 return ProviderResponse("not_started", usage=Amount(0, 0), receipt_ref=receipt,
                                         failure=final_failure, diagnostics=diagnostics)
             logger.warning(
