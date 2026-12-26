@@ -17,7 +17,13 @@ only possible where the relationship's quiet hours leave room for it.
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
+from companion_v2.conversation.date_context import period_label
 from companion_v2.execution.models import TaskError, digest, require, stamp
+from companion_v2.role_work.life.timezone_policy import (
+    resolve_role_timezone_policy,
+    sleep_receipt_plausible_for_wake,
+)
+from companion_v2.role_work.state.humanized import energy_phrase
 
 from .configuration import anchor_window, local_time
 from .contact_models import ContactIntent
@@ -39,8 +45,36 @@ def window_bounds(value):
     return local_time(start), local_time(end)
 
 
-def _minutes(wall):
-    return wall.hour * 60 + wall.minute
+def _local_wall_to_utc(day, wall_time, zone, *, bound="start"):
+    """Anchor a local (date, wall_time) boundary onto the real UTC timeline.
+
+    - Unambiguous local wall times convert directly to their unique UTC instant.
+    - Fall-back repeated wall times (fold=0 earlier than fold=1) anchor window
+      starts at fold=0 (first occurrence) and window ends at fold=1 (second
+      occurrence) so every instant inside the local wall window satisfies
+      ``opened_utc <= at_utc < closed_utc``.
+    - Spring-forward nonexistent gap wall times (fold=0 later than fold=1 in
+      PEP 495 arithmetic) snap to the exact UTC transition instant where local
+      clocks jump forward past ``wall_time``.
+    """
+    base = datetime.combine(day, wall_time, tzinfo=zone)
+    utc0 = base.replace(fold=0).astimezone(timezone.utc)
+    utc1 = base.replace(fold=1).astimezone(timezone.utc)
+    if utc0 == utc1:
+        return utc0
+    if utc0 < utc1:
+        return utc0 if bound == "start" else utc1
+    target_naive = datetime.combine(day, wall_time)
+    lo_s = int(utc1.timestamp())
+    hi_s = int(utc0.timestamp())
+    while lo_s < hi_s:
+        mid_s = (lo_s + hi_s) // 2
+        mid_local = datetime.fromtimestamp(mid_s, tz=zone).replace(tzinfo=None)
+        if mid_local < target_naive:
+            lo_s = mid_s + 1
+        else:
+            hi_s = mid_s
+    return datetime.fromtimestamp(lo_s, tz=timezone.utc)
 
 
 class GreetingContactEvents:
@@ -88,15 +122,25 @@ class GreetingContactEvents:
         body_clock = getattr(self.role_state, "body_clock", None)
         if body_clock is not None:
             try:
-                body_sleep = (state.get("body_sleep") or {})
-                if isinstance(body_sleep, dict) and body_sleep.get("state") == "awake":
+                sleep_exec = state.get("sleep_execution")
+                body_sleep = state.get("body_sleep") or {}
+                if (isinstance(sleep_exec, dict) and sleep_exec.get("state") == "awake"
+                        and isinstance(sleep_exec.get("ended_at"), str)):
+                    if sleep_receipt_plausible_for_wake(self.runtime, context, sleep_exec):
+                        woke_at = datetime.fromisoformat(sleep_exec["ended_at"])
+                        elapsed_min = int((at - woke_at).total_seconds() // 60)
+                        if 0 <= elapsed_min <= 90:
+                            slept_min = max(1, int(sleep_exec.get("slept_minutes") or 0))
+                            return f"角色已醒来约{elapsed_min}分钟（共睡约{slept_min}分钟）"
+                elif isinstance(body_sleep, dict) and body_sleep.get("state") == "awake":
                     last = body_sleep.get("last_completed")
-                    if isinstance(last, dict) and isinstance(last.get("completed_at"), str):
+                    if (isinstance(last, dict) and isinstance(last.get("completed_at"), str)
+                            and sleep_receipt_plausible_for_wake(self.runtime, context, body_sleep)):
                         woke_at = datetime.fromisoformat(last["completed_at"])
                         elapsed_min = int((at - woke_at).total_seconds() // 60)
                         if 0 <= elapsed_min <= 90:
                             slept_min = max(1, int((last.get("slept_seconds") or 0) // 60))
-                            return f"角色刚醒来约{elapsed_min}分钟（共睡约{slept_min}分钟）"
+                            return f"角色已醒来约{elapsed_min}分钟（共睡约{slept_min}分钟）"
             except Exception:
                 pass
         return ""
@@ -114,7 +158,9 @@ class GreetingContactEvents:
             return ""
         parts = []
         if isinstance(values.get("energy"), int):
-            parts.append(f"精力={values['energy']}")
+            phrase = energy_phrase(values["energy"])
+            if phrase:
+                parts.append(phrase)
         for key in ("sleep", "busy"):
             if isinstance(values.get(key), str) and values[key].strip():
                 parts.append(values[key].strip()[:60])
@@ -132,18 +178,17 @@ class GreetingContactEvents:
     def _anchor_slot(self, context, preferences, at):
         if not preferences.values["enable_daily_greetings"] or preferences.reason(ANCHOR_PURPOSE):
             return None
+        at_utc = at.astimezone(timezone.utc)
         zone = self._zone(preferences)
-        local = at.astimezone(zone)
-        day, minute = local.date(), local.hour * 60 + local.minute
-        midnight = datetime.combine(day, datetime.min.time(), tzinfo=zone)
+        day = at_utc.astimezone(zone).date()
         for name in DAY_ANCHORS:
             start, end = window_bounds(preferences.values["greeting_" + name.split("_")[0] + "_window"])
-            if not _minutes(start) <= minute < _minutes(end):
+            opened_utc = _local_wall_to_utc(day, start, zone, bound="start")
+            expires_utc = _local_wall_to_utc(day, end, zone, bound="end")
+            if expires_utc <= opened_utc or not opened_utc <= at_utc < expires_utc:
                 continue
-            opened = midnight + timedelta(minutes=_minutes(start))
-            expires = midnight + timedelta(minutes=_minutes(end))
             opportunity = Opportunity("greeting-" + digest([context.key, name, day.isoformat()]),
-                context.scope, opened.astimezone(timezone.utc), expires.astimezone(timezone.utc))
+                context.scope, opened_utc, expires_utc)
             marker = {"kind": "day_anchor", "anchor": name, "local_date": day.isoformat(),
                       "timezone": zone.key, "opened_at": stamp(opportunity.opened_at),
                       "expires_at": stamp(opportunity.expires_at)}
@@ -152,35 +197,39 @@ class GreetingContactEvents:
 
     # ---- insomnia night --------------------------------------------------
     def _night(self, preferences, at):
-        """The current night slot: a bounded, evenly divided window around local midnight."""
+        """The current night slot: a bounded, evenly divided UTC-anchored window."""
         limit = preferences.values["insomnia_night_daily_limit"]
         if limit <= 0:
             return None
+        at_utc = at.astimezone(timezone.utc)
         zone = self._zone(preferences)
-        local = at.astimezone(zone)
+        local_day = at_utc.astimezone(zone).date()
         start = local_time(preferences.values["insomnia_night_start"])
         end = local_time(preferences.values["insomnia_night_end"])
         if start == end:
             return None
-        wall = local.time().replace(tzinfo=None)
-        if start < end:
-            if not start <= wall < end:
-                return None
-            night = local.date()
-        elif wall >= start:
-            night = local.date()
-        elif wall < end:
-            night = local.date() - timedelta(days=1)
-        else:
-            return None
-        midnight = datetime.combine(night, datetime.min.time(), tzinfo=zone)
-        opened = midnight + timedelta(hours=start.hour, minutes=start.minute)
-        closed = midnight + timedelta(days=0 if start < end else 1, hours=end.hour, minutes=end.minute)
-        width = (closed - opened) / limit
-        index = min(limit - 1, max(0, int((local.astimezone(zone) - opened) / width)))
-        return {"night_key": night.isoformat(), "slot": index, "limit": limit, "zone": zone.key,
-                "opened": (opened + width * index).astimezone(timezone.utc),
-                "expires": (opened + width * (index + 1)).astimezone(timezone.utc)}
+        candidate_nights = (local_day,) if start < end else (local_day, local_day - timedelta(days=1))
+        for night in candidate_nights:
+            end_day = night if start < end else night + timedelta(days=1)
+            opened_utc = _local_wall_to_utc(night, start, zone, bound="start")
+            closed_utc = _local_wall_to_utc(end_day, end, zone, bound="end")
+            if closed_utc <= opened_utc or not opened_utc <= at_utc < closed_utc:
+                continue
+            width = (closed_utc - opened_utc) / limit
+            if width <= timedelta(0):
+                continue
+            index = min(limit - 1, max(0, (at_utc - opened_utc) // width))
+            slot_opened = opened_utc + width * index
+            slot_expires = closed_utc if index == limit - 1 else opened_utc + width * (index + 1)
+            return {
+                "night_key": night.isoformat(),
+                "slot": index,
+                "limit": limit,
+                "zone": zone.key,
+                "opened": slot_opened,
+                "expires": slot_expires,
+            }
+        return None
 
     def _insomnia_slot(self, context, preferences, at):
         if not preferences.values["allow_insomnia_night_message"] or preferences.reason(INSOMNIA_PURPOSE):
@@ -215,6 +264,21 @@ class GreetingContactEvents:
         if (self.runtime.read_one("SELECT 1 FROM execution_tasks WHERE task_id = ?", (task_id,))
                 or self.runtime.read_one("SELECT 1 FROM proactive_contacts WHERE task_id = ?", (task_id,))):
             return None
+        if marker["kind"] == "day_anchor" and marker.get("anchor") == "morning_greeting":
+            # Do not stack a second morning greeting on the same local day when the
+            # morning chain already sent or queued a role_morning greeting.
+            existing_morning = self.runtime.read_one(
+                """SELECT 1 FROM proactive_contacts
+                   WHERE origin_key = ?
+                     AND json_extract(record_json, '$.automatic_origin.morning_event.kind') = 'morning'
+                     AND json_extract(record_json, '$.automatic_origin.morning_event.action') = 'role_morning'
+                     AND json_extract(record_json, '$.automatic_origin.morning_event.local_date') = ?
+                     AND COALESCE(json_extract(record_json, '$.decision'), 'send') != 'skip'
+                   LIMIT 1""",
+                (context.key, marker["local_date"]),
+            )
+            if existing_morning is not None:
+                return None
         if marker["kind"] == "insomnia_night":
             hint = self._sleep_hint(context, at)
             summary = ("现在落在配置的夜间低压力问候窗口，可以留一句轻的话；不把时段当成事实，不报时、不报日期和星期、不追问、不要求回应。"
@@ -222,12 +286,25 @@ class GreetingContactEvents:
             purpose = INSOMNIA_PURPOSE
         else:
             why, topic = ANCHOR_MEANING[marker["anchor"]]
-            state_hint = self._state_hint(context, at)
             user_sleep = self._user_sleep_hint(context, at) if marker["anchor"] == "morning_greeting" else ""
-            summary = (f"按已配置时区，现在的本地日期是{marker['local_date']}，这是「{topic}」的问候窗口：{why}。"
-                       "窗口只提供一个可以自然碰面的时机，不代表对方刚醒、刚吃完饭或已经空闲；没有合适的具体话头就跳过。"
-                       + ("（角色当前自身状态参考：" + state_hint + "）" if state_hint else "")
-                       + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else ""))
+            tz_policy = resolve_role_timezone_policy(
+                self.runtime, context, user_timezone=preferences.values["quiet_timezone"],
+            )
+            cross_tz_hint = ""
+            if tz_policy.is_cross_timezone:
+                role_local = at.astimezone(ZoneInfo(tz_policy.effective_role_timezone))
+                role_period = period_label(role_local.hour)
+                cross_tz_hint = (
+                    f"（对方时区 {tz_policy.user_timezone} 的问候窗口；角色自身当前当地时间为 "
+                    f"{role_local.strftime('%H:%M')}（{role_period}，{tz_policy.effective_role_timezone}），"
+                    "不要因为对方的时段而写成角色刚醒或刚起床。）"
+                )
+            summary = (
+                f"现在是本地日期 {marker['local_date']} 的「{topic}」时段：{why}。"
+                "结合角色此刻真实的身心状态、手边日常或昨晚余温顺口搭一句即可，没有自然切口再留白。"
+                + cross_tz_hint
+                + ("（用户最近睡眠参考：" + user_sleep + "）" if user_sleep else "")
+            )
             purpose = ANCHOR_PURPOSE
         thought = Thought("greeting-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
                           summary, EvidenceSnapshot(context.scope, at), 1.0)

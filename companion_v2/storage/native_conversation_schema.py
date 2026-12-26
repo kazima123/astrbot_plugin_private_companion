@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from companion_v2.storage.hot_indexes import ensure_archive_and_native_indexes
 from companion_v2.storage.native_dedup import (
     DEDUP_INDEX_STATEMENTS,
     DEDUP_TABLE_STATEMENTS,
@@ -117,12 +118,23 @@ MATERIALIZED_INDEX_STATEMENTS = (
     # Fast index seek on deduplicated context hashes for latest_scope & scope_family.
     "CREATE INDEX IF NOT EXISTS idx_native_turns_context_hash "
     "ON conversation_native_turns(context_hash, observed_at)",
+    # Covering index for ``ContactRhythm.first_opening`` MAX(last_sent_at) lookups per context.
+    "CREATE INDEX IF NOT EXISTS idx_native_turns_context_last_sent "
+    "ON conversation_native_turns(context_key, last_sent_at)",
     # Materialized effective_at = COALESCE(sent_at, observed_at) lets
     # ``native_history.rows`` scan backwards in exact (effective_at DESC, rowid DESC)
     # order with zero temp B-tree even when LEFT JOINing conversation_native_sends.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_effective "
     "ON conversation_native_observations(context_key, effective_at) "
     "WHERE delivery_state IN ('input_observed', 'send_returned')",
+    # Dedicated covering partial index for ``native_turns.latest_assistant_reply_at``
+    # (WHERE context_key=? AND kind='assistant' AND delivery_state='send_returned'
+    # AND effective_at<=? ORDER BY effective_at DESC, rowid DESC LIMIT 1):
+    # ascending effective_at aligns with implicit trailing rowid ASC so a single
+    # backwards scan satisfies both ORDER BY terms with zero temp B-tree.
+    "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_kind_effective "
+    "ON conversation_native_observations(context_key, kind, effective_at) "
+    "WHERE delivery_state = 'send_returned'",
     # Materialized (memory_owner, scope_kind, effective_at, observation_id) serves
     # ``native_observations.rows_for_context`` backwards with zero json_extract or temp B-tree.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_owner_kind_effective "
@@ -135,6 +147,19 @@ MATERIALIZED_INDEX_STATEMENTS = (
     # Fast index seek on deduplicated context hashes for private_scope & recalls/reset.
     "CREATE INDEX IF NOT EXISTS idx_native_obs_context_hash "
     "ON conversation_native_observations(kind, context_hash, observed_at)",
+    # Covering partial index for role-wide private input workload queries in body_clock.
+    "CREATE INDEX IF NOT EXISTS idx_native_obs_private_role_observed "
+    "ON conversation_native_observations("
+    "json_extract(role_binding_key, '$.role.subject_id'), "
+    "json_extract(role_binding_key, '$.scope.bot_id'), "
+    "json_extract(role_binding_key, '$.scope.installation_id'), "
+    "observed_at DESC) "
+    "WHERE kind = 'input' AND delivery_state = 'input_observed' "
+    "AND scope_kind = 'private' AND role_binding_key <> ''",
+    # Partial time-range index for 24h inbound workload counts on legacy observations.
+    "CREATE INDEX IF NOT EXISTS idx_native_obs_input_observed "
+    "ON conversation_native_observations(kind, delivery_state, observed_at) "
+    "WHERE kind = 'input' AND delivery_state = 'input_observed'",
 )
 
 TURN_TRIGGER_STATEMENTS = (
@@ -450,6 +475,11 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "CREATE INDEX IF NOT EXISTS idx_native_turns_context_hash "
                 "ON conversation_native_turns(context_hash, observed_at)",
             ),
+            (
+                "idx_native_turns_context_last_sent",
+                "CREATE INDEX IF NOT EXISTS idx_native_turns_context_last_sent "
+                "ON conversation_native_turns(context_key, last_sent_at)",
+            ),
         ):
             if name not in existing_indexes:
                 connection.execute(stmt)
@@ -583,6 +613,12 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "WHERE delivery_state IN ('input_observed', 'send_returned')",
             ),
             (
+                "idx_native_obs_ctx_kind_effective",
+                "CREATE INDEX IF NOT EXISTS idx_native_obs_ctx_kind_effective "
+                "ON conversation_native_observations(context_key, kind, effective_at) "
+                "WHERE delivery_state = 'send_returned'",
+            ),
+            (
                 "idx_native_obs_owner_kind_effective",
                 "CREATE INDEX IF NOT EXISTS idx_native_obs_owner_kind_effective "
                 "ON conversation_native_observations(memory_owner, scope_kind, effective_at, observation_id) "
@@ -603,6 +639,23 @@ def ensure_native_conversation_migrations(connection) -> bool:
                 "idx_native_obs_context_hash",
                 "CREATE INDEX IF NOT EXISTS idx_native_obs_context_hash "
                 "ON conversation_native_observations(kind, context_hash, observed_at)",
+            ),
+            (
+                "idx_native_obs_private_role_observed",
+                "CREATE INDEX IF NOT EXISTS idx_native_obs_private_role_observed "
+                "ON conversation_native_observations("
+                "json_extract(role_binding_key, '$.role.subject_id'), "
+                "json_extract(role_binding_key, '$.scope.bot_id'), "
+                "json_extract(role_binding_key, '$.scope.installation_id'), "
+                "observed_at DESC) "
+                "WHERE kind = 'input' AND delivery_state = 'input_observed' "
+                "AND scope_kind = 'private' AND role_binding_key <> ''",
+            ),
+            (
+                "idx_native_obs_input_observed",
+                "CREATE INDEX IF NOT EXISTS idx_native_obs_input_observed "
+                "ON conversation_native_observations(kind, delivery_state, observed_at) "
+                "WHERE kind = 'input' AND delivery_state = 'input_observed'",
             ),
         ):
             if name not in existing_indexes:
@@ -641,6 +694,7 @@ def ensure_native_conversation_schema(runtime) -> None:
             connection.execute(statement)
         for statement in MATERIALIZED_INDEX_STATEMENTS:
             connection.execute(statement)
+        ensure_archive_and_native_indexes(connection, tables={TABLE})
 
     ensure = getattr(runtime, "ensure_schema", None)
     if callable(ensure):

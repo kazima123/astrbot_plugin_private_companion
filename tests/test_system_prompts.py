@@ -11,9 +11,10 @@ from companion_v2.system_prompts.context import SystemPromptContext
 
 def test_catalog_has_bounded_defaults_for_every_editable_block():
     keys = {entry.key for entry in catalog.ENTRIES}
-    assert keys == {"voice_rules", "voice_drama", "voice_indextts", "background",
-                    "relationship", "knowledge", "memory", "reply_style", "reply_time_style",
-                    "reply_policy", "contact_compose", "contact_continuity", "contact_plan", "contact_write",
+    assert keys == {"voice_rules", "voice_drama", "voice_s3_pro", "voice_indextts", "voice_breeze",
+                    "background", "relationship", "knowledge", "memory", "reply_style",
+                    "first_person_thinking_monologue", "reply_time_style",
+                    "reply_policy", "reply_cycle", "reply_life", "contact_compose", "contact_continuity", "contact_plan", "contact_write", "contact_image",
                     "contact_greeting", "contact_night_greeting", "proactive_judge",
                     "state_maintenance", "state_expression", "state_cycle", "state_mood",
                     "journal_common", "journal_diary", "journal_dream", "journal_derivatives"}
@@ -92,8 +93,7 @@ def test_tts_provider_direction_uses_the_role_override():
 
 def test_reply_policy_override_replaces_editable_body_while_keeping_private_reply_protocol():
     from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
-    from astrbot_host.core_reply_perception import inject_core_reply_perception_policy
-    from companion_v2.conversation.private_reply_context import INSTRUCTION as PRIVATE_REPLY_INSTRUCTION
+    from astrbot_host.core_reply_perception import SLIM_PRIVATE_REPLY_INSTRUCTION, inject_core_reply_perception_policy
 
     def run_inject(perception_policy):
         extra = {CORE_REPLY_CONTEXT_EXTRA: {"prepared": {"perception_policy": perception_policy}}}
@@ -104,16 +104,16 @@ def test_reply_policy_override_replaces_editable_body_while_keeping_private_repl
 
     default_prompt = run_inject(None)
     assert catalog.CORE_REPLY_POLICY in default_prompt
-    assert PRIVATE_REPLY_INSTRUCTION in default_prompt
+    assert SLIM_PRIVATE_REPLY_INSTRUCTION in default_prompt
 
     custom_prompt = run_inject("自定义感知与媒体边界")
     assert "自定义感知与媒体边界" in custom_prompt
     assert catalog.CORE_REPLY_POLICY not in custom_prompt
-    assert PRIVATE_REPLY_INSTRUCTION in custom_prompt
+    assert SLIM_PRIVATE_REPLY_INSTRUCTION in custom_prompt
 
     disabled_prompt = run_inject("")
     assert catalog.CORE_REPLY_POLICY not in disabled_prompt
-    assert PRIVATE_REPLY_INSTRUCTION in disabled_prompt
+    assert SLIM_PRIVATE_REPLY_INSTRUCTION in disabled_prompt
 
 
 def test_proactive_judge_prompt_includes_anti_boilerplate_rewrite_and_honors_override():
@@ -155,21 +155,21 @@ def test_proactive_judge_prompt_includes_anti_boilerplate_rewrite_and_honors_ove
         ),
     }
     default_req = persona_judge.judge_request(job)
-    assert "不用急着回" in default_req.instruction
-    assert background_rules.PROACTIVE_JUDGE_FORMAT in default_req.instruction
+    assert "不用急着回" in default_req.user_instruction
+    assert background_rules.PROACTIVE_JUDGE_FORMAT in default_req.user_instruction
 
     custom_req = persona_judge.judge_request(
         job,
         prompt_overrides={"proactive_judge": "自定义自检准则", "contact_continuity": "自定义话题承接"},
     )
-    assert "自定义自检准则" in custom_req.instruction
-    assert "自定义话题承接" in custom_req.instruction
-    assert "替这个角色对已写好的主动消息做一次发送前自检" not in custom_req.instruction
-    assert background_rules.PROACTIVE_JUDGE_FORMAT in custom_req.instruction
+    assert "自定义自检准则" in custom_req.user_instruction
+    assert "自定义话题承接" in custom_req.user_instruction
+    assert "替这个角色对已写好的主动消息做一次发送前自检" not in custom_req.user_instruction
+    assert background_rules.PROACTIVE_JUDGE_FORMAT in custom_req.user_instruction
 
     disabled_req = persona_judge.judge_request(job, prompt_overrides={"proactive_judge": ""})
-    assert "替这个角色对已写好的主动消息做一次发送前自检" not in disabled_req.instruction
-    assert background_rules.PROACTIVE_JUDGE_FORMAT in disabled_req.instruction
+    assert "替这个角色对已写好的主动消息做一次发送前自检" not in disabled_req.user_instruction
+    assert background_rules.PROACTIVE_JUDGE_FORMAT in disabled_req.user_instruction
 
 
 def test_build_role_preview_resolves_live_overrides_conditions_and_char_token_breakdown():
@@ -222,7 +222,7 @@ def test_build_role_preview_resolves_live_overrides_conditions_and_char_token_br
     assert scenes["reply"]["summary"]["active_estimated_tokens"] == expected_tokens
     assert scenes["reply"]["summary"]["customized_count"] == 1
     assert scenes["reply"]["summary"]["disabled_count"] == 1
-    assert scenes["reply"]["summary"]["inactive_count"] == 2
+    assert scenes["reply"]["summary"]["inactive_count"] == 3
 
     judge_blocks = {block.get("key") or block["label"]: block for block in scenes["proactive-judge"]["blocks"]}
     assert judge_blocks["proactive_judge"]["active"] is False

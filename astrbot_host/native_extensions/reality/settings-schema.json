@@ -3,7 +3,7 @@
     "description": "启用现实触及",
     "type": "bool",
     "hint": "总开关。开启不等于用户授权；音频和摄像头仍需分别在私聊中完成知情确认。",
-    "default": false
+    "default": true
   },
   "authorized_user_ids": {
     "description": "额外授权用户 ID",
@@ -311,7 +311,7 @@
   "mobile": {
     "description": "陪伴终端 Android 联动",
     "type": "object",
-    "hint": "默认关闭。开启后会启动独立移动端网关，Android 可配对并获取通话房间、上报前台位置和屏幕共享状态。位置与会话只保留在内存中。请仅监听可信的组网地址。",
+    "hint": "默认关闭。开启后会启动独立移动端网关（v2.0），支持扫码配对、30 天滑动自动续签与设备管理。已配对会话通过哈希安全持久化在本机，重启 AstrBot 后自动恢复不掉配对；仅手动吊销设备或轮换主令牌时失效。请仅监听可信的组网或局域网地址。",
     "items": {
       "enabled": {
         "description": "启用移动端网关",
@@ -386,6 +386,15 @@
           "step": 60
         },
         "default": 900,
+        "condition": {
+          "enabled": true
+        }
+      },
+      "allow_prompt_coordinates": {
+        "description": "私聊允许传入精确坐标与轨迹",
+        "type": "bool",
+        "default": false,
+        "hint": "仅在私聊主人本人窗口生效，群聊始终强制忽略。默认关闭，开启后可向私聊上下文附带精确经纬度与轨迹线索。",
         "condition": {
           "enabled": true
         }

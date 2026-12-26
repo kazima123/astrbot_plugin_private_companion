@@ -5,28 +5,31 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from datetime import timedelta
+import inspect
 import json
 from logging import getLogger
 import math
 from time import perf_counter
 from uuid import uuid4
 
-from companion_v2.conversation.foreground import ModelDraft, PromptRequest
+from companion_v2.conversation.foreground import BackgroundPromptTrigger, ModelDraft, PromptRequest
 from companion_v2.execution.models import Lane, TaskContext, TaskDeferred, TaskError, digest, encode, require, stamp
 from companion_v2.execution.runner import TaskRun
+from companion_v2.execution.sap_json_repair import format_validation_feedback
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.role_profile.task_reference import TaskRoleReference
 from companion_v2.sources.repositories import SourceRepository
 from companion_v2.sources.dependencies import validation_batch
 
+from .background_circuit import BackgroundProviderCircuitBreaker
 from .budget import BudgetDeferral, BudgetLedger
-from .failures import ModelFailure
+from .failures import ModelFailure, is_permanent_model_config_error, routing_change_signature
 from .media_budget import ImageHistoryBudgetPolicy
 from .models import (MAX_MODEL_OUTPUT_TOKENS, MAX_TOOL_CATALOG, RELEASE_WITHOUT_USAGE, Amount, LocalProvider,
                      ModelCompletion, ModelEnvelope, ProviderResponse, ToolSpec)
 from .refusal import matches_refusal_text
 from .routing import ModelRouter
-from .response_diagnostics import checked_response_diagnostics
+from .response_diagnostics import ResponseDiagnostics, checked_response_diagnostics
 
 
 logger = getLogger(__name__)
@@ -43,6 +46,7 @@ TASK_ROLE_REFERENCE_KINDS = frozenset({
     "calendar.plan", "memory.reflect",
     "screen.interpretation",
     "content.authoring.draft",
+    "image.prompt_authoring",
     "conversation.image_narration", "conversation.video_narration",
     "conversation.context_image_caption",
 })
@@ -91,7 +95,54 @@ _ACCOUNT_OFFLINE_CODES = frozenset({"host_account_offline", "host_platform_unava
 _CONNECT_TIMEOUT_TYPES = frozenset({"ConnectTimeout", "PoolTimeout"})
 _CONNECT_FAILED_TYPES = frozenset({"ConnectError", "UnsupportedProtocol"})
 ACCOUNT_OFFLINE_DEFER_SECONDS = 15.0
-TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({429, 500, 502, 503, 504})
+TRANSIENT_UPSTREAM_FALLBACK_STATUSES = frozenset({408, 429, 500, 502, 503, 504, 520, 521, 522, 524, 530})
+BACKGROUND_FALLBACK_MIN_SECONDS = 5
+BACKGROUND_FALLBACK_RESERVE_SECONDS = 30
+BACKGROUND_TRANSIENT_TRANSPORT_ERRORS = frozenset({
+    "ReadTimeout", "WriteTimeout", "APITimeoutError",
+    "APIConnectionError", "RemoteProtocolError",
+})
+BACKGROUND_EMPTY_PARSE_ERRORS = frozenset({"EmptyModelOutputError"})
+_NON_STRUCTURED_RETRY_FORMATS = frozenset({"conversation", "memory_reflection"})
+
+
+def is_background_structured_format(output_format: object) -> bool:
+    """Return True for every non-interactive structured JSON background format.
+
+    Interactive foreground ``conversation`` and raw-capture ``memory_reflection``
+    (which owns its own durable repair queue) are excluded; all other host
+    structured formats automatically qualify for same-channel format retry before
+    falling back to another provider.
+    """
+    return (
+        isinstance(output_format, str)
+        and bool(output_format)
+        and output_format not in _NON_STRUCTURED_RETRY_FORMATS
+    )
+
+
+BACKGROUND_WIRE_RETRY_FORMATS = frozenset({
+    "calendar_planning",
+    "proactive_contact",
+    "proactive_plan",
+    "role_expression_learning",
+    "role_expression_review",
+    "poke_reply",
+    "role_self_review",
+    "role_growth_progress",
+    "journal",
+    "journal_derivatives",
+    "journal_selection",
+    "role_reading",
+    "content_authoring",
+    "image_review",
+    "screen_interpretation",
+})
+BACKGROUND_VALIDATION_RETRY_FORMATS = frozenset({
+    "calendar_planning", "role_state", "phone_action", *BACKGROUND_WIRE_RETRY_FORMATS,
+})
+MAX_BACKGROUND_VALIDATION_RETRIES = 1
+VALIDATION_RETRY_MIN_SECONDS = 5
 
 
 def _classify_not_started(attempts: list[dict]) -> tuple[str, str, dict]:
@@ -177,6 +228,7 @@ class CeilingRetryPolicy:
     factor: int = 4
     min_seconds: int = 30
     finish_reserve_seconds: int = 30
+    max_dispatches_per_task: int = 2
 
     def __post_init__(self):
         if type(self.enabled) is not bool:
@@ -189,6 +241,8 @@ class CeilingRetryPolicy:
             raise ValueError("ceiling retry needs a positive time budget")
         if type(self.finish_reserve_seconds) is not int or self.finish_reserve_seconds < 0:
             raise ValueError("ceiling retry must reserve nonnegative finishing time")
+        if type(self.max_dispatches_per_task) is not int or self.max_dispatches_per_task < 1:
+            raise ValueError("ceiling retry max_dispatches_per_task must be >= 1")
 
 
 def _visible_tokens(text: str) -> int:
@@ -223,6 +277,23 @@ class _PhoneFormatRejected(Exception):
         self.timeout_seconds = timeout_seconds
 
 
+class _BackgroundFormatRejected(Exception):
+    def __init__(self, provider_position: int, timeout_seconds: float, providers: tuple = ()):
+        self.provider_position = provider_position
+        self.timeout_seconds = timeout_seconds
+        self.providers = providers
+
+
+class BackgroundValidationError(Exception):
+    """Structured parse/schema validation error returned by a background task validator."""
+
+    def __init__(self, original: Exception, feedback: str, *, parsed_json: bool = False):
+        super().__init__(feedback)
+        self.original = original
+        self.feedback = feedback
+        self.parsed_json = bool(parsed_json)
+
+
 def _redact_prompt_media(value):
     if isinstance(value, list):
         return [_redact_prompt_media(item) for item in value]
@@ -248,7 +319,8 @@ def _redact_prompt_media(value):
 class LocalModelGateway:
     def __init__(self, router: ModelRouter, ledger: BudgetLedger, tasks: TaskSupervisor, *,
                  ceiling_retry: CeilingRetryPolicy | None = None,
-                 image_history_budget: ImageHistoryBudgetPolicy | None = None):
+                 image_history_budget: ImageHistoryBudgetPolicy | None = None,
+                 background_circuit: BackgroundProviderCircuitBreaker | None = None):
         if router.configuration.runtime is not tasks.runtime or ledger.runtime is not tasks.runtime:
             raise ValueError("gateway components must share the original runtime")
         policy = CeilingRetryPolicy() if ceiling_retry is None else ceiling_retry
@@ -257,11 +329,15 @@ class LocalModelGateway:
         image_budget = ImageHistoryBudgetPolicy() if image_history_budget is None else image_history_budget
         if not isinstance(image_budget, ImageHistoryBudgetPolicy):
             raise ValueError("image history budget policy must be explicit")
+        circuit = BackgroundProviderCircuitBreaker() if background_circuit is None else background_circuit
+        if not isinstance(circuit, BackgroundProviderCircuitBreaker):
+            raise ValueError("background circuit breaker must be explicit")
         self.router = router
         self.ledger = ledger
         self.tasks = tasks
         self.ceiling_retry = policy
         self.image_history_budget = image_budget
+        self.background_circuit = circuit
         self.runtime = tasks.runtime
         self.role_reference = TaskRoleReference(self.runtime)
 
@@ -285,20 +361,208 @@ class LocalModelGateway:
         # open_session may replace the captured persona with the task role
         # reference. Continue with the exact request frozen into the plan so
         # ModelSession's first-round context check compares like with like.
-        return await session.generate(session.plan.envelope.original,
-                                      allow_ceiling_retry=allow_ceiling_retry)
+        original = session.plan.envelope.original
+        retry_format = (is_background_structured_format(original.output_format)
+                        and session.plan.audit["profile"]["lane"] == Lane.BACKGROUND.value)
+        return await session.generate(original, allow_ceiling_retry=allow_ceiling_retry,
+                                      allow_background_format_retry=retry_format)
+
+    async def generate_with_validation_retry(
+        self,
+        run: TaskRun,
+        request: PromptRequest,
+        validator,
+        *,
+        max_validation_retries: int = MAX_BACKGROUND_VALIDATION_RETRIES,
+        allow_ceiling_retry: bool | None = None,
+        before_retry=None,
+    ):
+        """Generate and validate a non-interactive background structured payload with <= 1 retry.
+
+        Strictly forbidden for interactive foreground conversation turns. When native
+        strict ``json_schema`` is not enforced (or was downgraded by an upstream
+        provider/proxy) and schema/parse validation still fails after SAP repair,
+        performs at most one bounded retry passing concise error feedback in
+        ``user_instruction`` (preserving the static system prompt prefix).
+        """
+        registration = run.supervisor.registrations.get(run.task.spec.kind)
+        is_background_lane = (
+            registration is not None and registration.definition.lane is Lane.BACKGROUND
+        )
+        if (not is_background_structured_format(request.output_format)
+                or not is_background_lane):
+            raise ValueError(
+                "bounded validation retries are permitted strictly for non-interactive background structured tasks"
+            )
+        if (type(max_validation_retries) is not int
+                or not 0 <= max_validation_retries <= MAX_BACKGROUND_VALIDATION_RETRIES):
+            raise ValueError(
+                f"max_validation_retries must be between 0 and {MAX_BACKGROUND_VALIDATION_RETRIES}"
+            )
+
+        session = self.open_session(run, request)
+        base_request = session.plan.envelope.original
+        completion = await session.generate(
+            base_request,
+            allow_ceiling_retry=allow_ceiling_retry,
+            allow_background_format_retry=(max_validation_retries > 0),
+        )
+        first_error: BackgroundValidationError | None = None
+        try:
+            validated = validator(completion)
+            return completion, validated
+        except BackgroundValidationError as caught:
+            first_error = caught
+        except BaseException:
+            await asyncio.to_thread(self.ledger.discard, completion.call_id)
+            raise
+        assert first_error is not None
+
+        def _round_stats():
+            row = self.runtime.read_one(
+                "SELECT COUNT(*) AS n, COALESCE(MAX(round_no), -1) AS max_round "
+                "FROM model_rounds WHERE task_id = ?",
+                (run.task.task_id,),
+            )
+            dispatched_row = self.runtime.read_one(
+                "SELECT COUNT(*) AS n FROM model_calls WHERE task_id = ? AND state != 'not_started'",
+                (run.task.task_id,),
+            )
+            dispatched = int(dispatched_row["n"]) if dispatched_row is not None else 0
+            return (int(row["n"]), int(row["max_round"]), dispatched) if row is not None else (0, -1, dispatched)
+
+        round_count, max_round, dispatched_count = await asyncio.to_thread(_round_stats)
+        strict_schema_enforced = (
+            base_request.response_format == "json_schema"
+            and not completion.response_format_downgraded
+        )
+        downgraded_or_unconstrained = (
+            completion.response_format_downgraded
+            or base_request.response_format == "text"
+        )
+        eligible_for_retry = (
+            max_validation_retries > 0
+            and round_count <= 1
+            and dispatched_count < self.ceiling_retry.max_dispatches_per_task
+            and completion.usage_known
+            and not strict_schema_enforced
+            and (downgraded_or_unconstrained or first_error.parsed_json or base_request.output_format == "phone_action")
+        )
+        if not eligible_for_retry:
+            await asyncio.to_thread(
+                self.ledger.discard,
+                completion.call_id,
+                failure=ModelFailure.WIRE_DECODE,
+                observed_at=self.tasks.now(),
+            )
+            raise first_error.original from None
+
+        if before_retry is not None:
+            try:
+                guard_result = before_retry()
+                if inspect.isawaitable(guard_result):
+                    await guard_result
+            except BaseException:
+                await asyncio.to_thread(self.ledger.discard, completion.call_id)
+                raise
+
+        try:
+            remaining = (run.validate().spec.deadline_at - self.tasks.now()).total_seconds()
+        except BaseException:
+            await asyncio.to_thread(self.ledger.discard, completion.call_id)
+            raise
+
+        timeout_seconds = min(
+            float(session.plan.audit["timeout_seconds"]),
+            remaining - VALIDATION_RETRY_MIN_SECONDS,
+        )
+        if timeout_seconds < VALIDATION_RETRY_MIN_SECONDS:
+            await asyncio.to_thread(
+                self.ledger.discard,
+                completion.call_id,
+                failure=ModelFailure.WIRE_DECODE,
+                observed_at=self.tasks.now(),
+            )
+            raise first_error.original from None
+
+        await asyncio.to_thread(
+            self.ledger.discard,
+            completion.call_id,
+            failure=ModelFailure.WIRE_DECODE,
+            observed_at=self.tasks.now(),
+        )
+        feedback = format_validation_feedback(first_error.feedback)
+        retry_user_instruction = (
+            (base_request.user_instruction + "\n\n" + feedback)
+            if base_request.user_instruction else feedback
+        )
+        retry_request = replace(base_request, user_instruction=retry_user_instruction)
+        retry_round = max_round + 1
+        retry_envelope = replace(session.plan.envelope, original=retry_request, tools=(), tool_history=())
+        logger.warning(
+            "[CompanionV2] 后台结构化输出校验失败，附校验反馈重试 1 次 task=%s output_format=%s downgraded=%s",
+            run.task.task_id, base_request.output_format, completion.response_format_downgraded,
+        )
+        try:
+            retry_completion = await self._generate_chain(
+                run,
+                session.plan,
+                retry_envelope,
+                retry_round,
+                tuple(enumerate(session.plan.providers)),
+                allow_fallback=False,
+                allow_ceiling_retry=False,
+                allow_background_format_retry=False,
+                retry_round=True,
+                record_deferral=False,
+                timeout_seconds=timeout_seconds,
+                begin_round=lambda: self._begin_round(run, session.plan, retry_envelope, retry_round),
+            )
+        except BudgetDeferral:
+            raise first_error.original from None
+        except TaskError as retry_error:
+            if retry_error.code in CEILING_RETRY_REFUSAL_CODES:
+                raise first_error.original from None
+            raise
+
+        try:
+            validated = validator(retry_completion)
+            return retry_completion, validated
+        except BackgroundValidationError as retry_validation_error:
+            await asyncio.to_thread(
+                self.ledger.discard,
+                retry_completion.call_id,
+                failure=ModelFailure.WIRE_DECODE,
+                observed_at=self.tasks.now(),
+            )
+            raise retry_validation_error.original from None
+        except BaseException:
+            await asyncio.to_thread(self.ledger.discard, retry_completion.call_id)
+            raise
 
     def _task_role_request(self, run: TaskRun, request: PromptRequest) -> PromptRequest:
-        """Use the self page as the task role, with the captured persona as fallback."""
+        """Apply the self page to the task role while preserving the host persona guard."""
         if run.task.spec.kind not in TASK_ROLE_REFERENCE_KINDS:
             return request
-        reference = self.role_reference.instruction(run.task.spec.context, self.tasks.now())
-        if not reference:
+        reference = self.role_reference.instruction(
+            run.task.spec.context, self.tasks.now(), captured_persona=request.role_instruction,
+        )
+        if not reference or reference == request.role_instruction:
             return request
-        # The model role layer becomes the self page, but the native role guard
-        # must keep checking the captured AstrBot persona behind the window.
+        # Check the captured AstrBot persona even when the model sees the self page.
         guard = request.role_guard_instruction if request.role_guard_instruction is not None else request.role_instruction
-        return replace(request, role_instruction=reference, role_guard_instruction=guard)
+        updated_shared_prefix = request.shared_system_prefix
+        if updated_shared_prefix is not None and request.output_format not in ("proactive_contact", "proactive_plan"):
+            from companion_v2.role_work.background_prefix import build_background_zone_a
+            bundle, _suffix = build_background_zone_a(request.role_binding, reference)
+            if bundle is not None and bundle.rendered_system_text:
+                updated_shared_prefix = bundle.rendered_system_text
+        return replace(
+            request,
+            role_instruction=reference,
+            role_guard_instruction=guard,
+            shared_system_prefix=updated_shared_prefix,
+        )
 
     def estimate(self, run: TaskRun, request: PromptRequest):
         """Read-only: would this request fit the route it would be dispatched on?
@@ -387,6 +651,9 @@ class LocalModelGateway:
             request = self._task_role_request(run, request)
             plans = (tuple(self.router.resolve(run, request, provider_id=value or None)
                            for value in independent_providers) if independent_providers is not None else ())
+            if plans:
+                stride = max(item.provider_slot_stride for item in plans)
+                plans = tuple(replace(item, audit={**item.audit, "provider_slot_stride": stride}) for item in plans)
             plan = plans[0] if plans else self.router.resolve(run, request)
             if tools and any("tools" not in provider.capabilities for provider in plan.providers):
                 # 与宿主同语义（tool_loop_agent_runner：``modalities`` 不含
@@ -414,7 +681,7 @@ class LocalModelGateway:
         return ModelSession(self, run, plan, tools, independent_plans=plans)
 
     async def _generate(self, run, plan, envelope, round_no, on_reply_prefix=None, reply_prefix_ready=None,
-                        allow_ceiling_retry=False):
+                        allow_ceiling_retry=False, allow_background_format_retry=False):
         """Dispatch the provider chain, and once more wider when thinking ate the budget.
 
         The first attempt is exactly the pre-existing chain. A ``length`` cut whose
@@ -431,18 +698,53 @@ class LocalModelGateway:
             return await self._generate_chain(
                 run, plan, envelope, round_no, tuple(enumerate(plan.providers)),
                 allow_fallback=True, allow_ceiling_retry=allow_ceiling_retry,
+                allow_background_format_retry=allow_background_format_retry,
                 on_reply_prefix=on_reply_prefix, reply_prefix_ready=reply_prefix_ready)
         except _PhoneFormatRejected as error:
             retry_round = round_no + 1
             request = envelope.original
-            repair = ("上一次回复无法解析，手机尚未执行指令。依据同一画面重新给出一个完整 JSON 动作。"
-                      "只输出以花括号包住的对象，使用双引号，保留动作协议要求的字段。"
-                      '当前确实无法继续时输出 {"action":"fail","reason":"具体原因"}。')
-            retry = replace(envelope, original=replace(request, instruction=request.instruction + "\n\n" + repair))
+            repair = ("上一次输出无法解析，手机尚未执行这一步。根据同一画面与目标重发一个完整 JSON 对象。"
+                      "从 { 开始、到 } 结束，字段名和字符串用英文双引号，坐标用整数。"
+                      "使用本轮允许的一个 kind，填写该动作所需字段。")
+            user_instruction = "\n\n".join(filter(None, (request.user_instruction, repair)))
+            retry = replace(envelope, original=replace(request, user_instruction=user_instruction))
             logger.warning("Retrying an invalid phone decision with a format correction task=%s", run.task.task_id)
             return await self._generate_chain(
                 run, plan, retry, retry_round, tuple(enumerate(plan.providers))[error.provider_position:],
                 allow_fallback=True, retry_round=True, record_deferral=False, timeout_seconds=error.timeout_seconds,
+                begin_round=lambda: self._begin_round(run, plan, retry, retry_round))
+        except _BackgroundFormatRejected as error:
+            retry_round = round_no + 1
+            request = envelope.original
+            feedback = format_validation_feedback("上次返回缺少有效的 JSON 对象。按本轮字段要求重新输出完整 JSON，正文只能写在对应字段里。")
+            retry_user_instruction = (
+                (request.user_instruction + "\n\n" + feedback)
+                if request.user_instruction else feedback
+            )
+            task_kind = plan.audit["profile"]["kind"]
+            fallback_mode = ""
+            if request.output_format == "poke_reply":
+                fallback_mode = "poke_reply"
+            elif task_kind == "proactive.compose" and request.output_format == "proactive_contact":
+                fallback_mode = (
+                    "proactive_write"
+                    if "发送决定由前一步负责" in (request.user_instruction or "")
+                    else "proactive_contact"
+                )
+            retry = replace(
+                envelope,
+                original=replace(request, user_instruction=retry_user_instruction),
+                plain_text_fallback_mode=fallback_mode,
+            )
+            logger.warning(
+                "[CompanionV2] 后台结构化输出无法解析 JSON，附校验反馈重试 1 次 task=%s output_format=%s",
+                run.task.task_id, request.output_format,
+            )
+            retry_providers = error.providers or tuple(enumerate(plan.providers))[error.provider_position:]
+            return await self._generate_chain(
+                run, plan, retry, retry_round, retry_providers,
+                allow_fallback=True, allow_ceiling_retry=False, allow_background_format_retry=False,
+                retry_round=True, record_deferral=False, timeout_seconds=error.timeout_seconds,
                 begin_round=lambda: self._begin_round(run, plan, retry, retry_round))
         except _CeilingCut as cut:
             retry = cut.retry
@@ -452,7 +754,8 @@ class LocalModelGateway:
                 "task=%s kind=%s output_format=%s provider=%s round=%d position=%d "
                 "from=%d to=%d visible_tokens=%d visible_ratio=%d%% reason=reasoning_headroom",
                 run.task.task_id, kind, retry.envelope.original.output_format,
-                retry.provider.binding.provider, round_no, round_no * 2 + retry.provider_position,
+                retry.provider.binding.provider, round_no,
+                round_no * plan.provider_slot_stride + retry.provider_position,
                 retry.floor, retry.raised, retry.visible_tokens,
                 retry.visible_tokens * 100 // retry.floor)
             try:
@@ -489,7 +792,8 @@ class LocalModelGateway:
             return completion
 
     async def _generate_chain(self, run, plan, envelope, round_no, providers, *, allow_fallback,
-                              allow_ceiling_retry=False, timeout_seconds=None, record_deferral=True,
+                              allow_ceiling_retry=False, allow_background_format_retry=False,
+                              timeout_seconds=None, record_deferral=True,
                               begin_round=None, retry_round=False,
                               on_reply_prefix=None, reply_prefix_ready=None):
         def before_dispatch():
@@ -508,341 +812,584 @@ class LocalModelGateway:
                 for reference in references:
                     require(sources.validate_reference(reference, observed_at=at))
 
-        contract_fallback_used = False
         not_started_attempts: list[dict] = []
-        for provider_position, provider in providers:
-            provider_envelope = replace(envelope,
-                model_override=envelope.model_override if provider_position == 0 else "",
-                provider_capabilities=provider.capabilities,
-                image_history_budget=self.image_history_budget)
-            position = round_no * 2 + provider_position
-            await asyncio.to_thread(before_dispatch)
-            logger.debug("[CompanionV2][开发者追踪] 模型网关回合开始 task=%s round=%d provider=%s position=%d output_format=%s",
-                         run.task.task_id, round_no, provider.binding, position, envelope.original.output_format)
-            try:
-                amount = provider.reserve(provider_envelope)
-            except TaskError as error:
-                # 越界是本地可测的确定性结论，不是未知的上游状态：保留 adapter 的稳定
-                # code，但不把 provider 报文与提示词正文带进日志或 reason。这两个 limit
-                # code 的 reason 由适配器按估算值与上限生成，可以原样记录。
-                detail = f" detail={error}" if error.code in PROVIDER_LIMIT_CODES else ""
-                logger.warning("[CompanionV2] 模型网关预留失败 task=%s round=%d provider=%s code=%s error_type=%s%s",
-                               run.task.task_id, round_no, provider.binding, error.code, type(error).__name__, detail)
-                if error.code in PROVIDER_LIMIT_CODES:
-                    raise
-                raise TaskError("model_estimation_failed",
-                                f"local reservation estimation failed ({error.code})") from error
-            except Exception as error:
-                # 真·内部错误：保留 error_type，同样不转发异常正文。
-                logger.warning("[CompanionV2] 模型网关预估异常 task=%s round=%d provider=%s error_type=%s",
-                               run.task.task_id, round_no, provider.binding, type(error).__name__, exc_info=True)
-                raise TaskError("model_estimation_failed",
-                                f"local reservation estimation failed ({type(error).__name__})") from error
-            if not isinstance(amount, Amount):
-                raise TaskError("model_estimation_failed", "adapter did not provide a reservation ceiling")
-            if amount.tokens < envelope.max_output_tokens:
-                raise TaskError("model_estimation_failed", "reservation must cover the declared output ceiling")
-            call_id = "model-call-" + uuid4().hex
+        is_background = plan.audit["profile"]["lane"] == Lane.BACKGROUND.value
+        routing_sig = await asyncio.to_thread(routing_change_signature, self.router) if is_background else ""
 
-            def _reserve_and_dispatch(round_starter=begin_round, binding=provider.binding,
-                                      call_identifier=call_id, pos=position, amt=amount):
-                try:
-                    with self.runtime.transaction():
-                        self.router.validate_plan(plan)
-                        if round_starter is not None:
-                            # 回合行先于任何预算 hold 落库，并且和 hold 在同一个事务里：
-                            # 之后 run.validate()/validate_plan/reserve/dispatch 任何一步
-                            # 失败，回滚后既没有 hold，也不会留下"已派发但没有 settle/
-                            # discard"的 model_calls 行。回合行本身也因此不会单独残留。
-                            round_starter()
-                        self.ledger.reserve(run, call_id=call_identifier, position=pos, provider=binding, amount=amt)
-                        self.ledger.dispatch(run, call_identifier)
-                except BudgetDeferral as error:
-                    if record_deferral:
-                        self.ledger.record_deferral(run, error)
-                    raise
-
-            await asyncio.to_thread(_reserve_and_dispatch)
-            begin_round = None
-
-            def record_cache_signature(signature):
-                self.ledger.record_cache_signature(run, call_id, provider.binding, signature)
-
-            prefix_committed = False
-
-            async def publish_prefix(draft):
-                nonlocal prefix_committed
+        def record_background_config_failure(diagnostics):
+            reason = (f"http_{diagnostics.status_code}"
+                      if type(diagnostics.status_code) is int else
+                      str(diagnostics.error_code or "permanent_config_error"))
+            self.background_circuit.record_failure(
+                provider_id, at=self.tasks.now(), immediate=True, reason=reason, signature=routing_sig,
+            )
+            remaining_probes.discard(provider_id)
+            logger.warning(
+                "[CompanionV2] 后台模型配置暂不可用，优先使用备选 provider=%s task=%s kind=%s reason=%s",
+                provider_id, run.task.task_id, plan.audit["profile"]["kind"], reason,
+            )
+        background_uncommitted = (
+            is_background and allow_fallback and not envelope.tools and on_reply_prefix is None
+        )
+        background_timeout_fallback = background_uncommitted and len(providers) > 1 and round_no == 0
+        ordered_providers = tuple(providers)
+        probed_providers: frozenset[str] = frozenset()
+        if background_timeout_fallback:
+            ordered_providers, probed_providers = self.background_circuit.prioritize(
+                ordered_providers, at=self.tasks.now(), signature=routing_sig,
+            )
+            if ordered_providers[0][0] != providers[0][0]:
+                logger.info(
+                    "[CompanionV2] 后台模型熔断生效，暂优先切换备用模型 task=%s kind=%s deprioritized=%s active=%s",
+                    run.task.task_id, plan.audit["profile"]["kind"],
+                    providers[0][1].binding.provider, ordered_providers[0][1].binding.provider,
+                )
+        if is_background and round_no == 0 and allow_fallback and ordered_providers:
+            now_check = self.tasks.now()
+            connect_retries = [
+                self.background_circuit.connect_retry_at(
+                    cand.binding.provider, at=now_check, signature=routing_sig,
+                )
+                for _, cand in ordered_providers
+            ]
+            if connect_retries and all(retry is not None for retry in connect_retries):
+                earliest_retry = min(connect_retries)
+                logger.info(
+                    "[CompanionV2] 后台模型全链路处于连接熔断退避中，跳过空转请求 task=%s kind=%s retry_at=%s",
+                    run.task.task_id, plan.audit["profile"]["kind"], stamp(earliest_retry),
+                )
+                raise TaskDeferred(
+                    "provider_circuit_open",
+                    "all background providers are in transport connect backoff",
+                    retry_at=earliest_retry,
+                )
+        configured_timeout = plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds
+        effective_reasoning_policy = plan.audit.get("reasoning_policy", envelope.reasoning_policy)
+        effective_streaming_policy = plan.audit.get("streaming_policy", "inherit")
+        remaining_probes = set(probed_providers)
+        try:
+            for attempt_idx, (provider_position, provider) in enumerate(ordered_providers):
+                has_next_fallback = allow_fallback and (attempt_idx + 1 < len(ordered_providers))
+                provider_id = provider.binding.provider
                 await asyncio.to_thread(before_dispatch)
-                committed = await on_reply_prefix(call_id, draft)
-                prefix_committed = prefix_committed or committed
-                return committed
-
-            def record_prompt_snapshot(messages):
-                if envelope.original.output_format != "proactive_contact":
-                    return
-                try:
-                    self._record_proactive_prompt_snapshot(
-                        run.task.task_id, call_id, provider.binding.provider,
-                        envelope.model_override or provider.model, messages)
-                except Exception as error:
-                    logger.debug("[CompanionV2] proactive prompt snapshot failed task=%s call=%s error_type=%s",
-                                 run.task.task_id, call_id, type(error).__name__, exc_info=True)
-
-            started = perf_counter()
-            try:
-                response = await asyncio.wait_for(
-                    provider.generate(replace(provider_envelope, before_dispatch=before_dispatch,
-                                              record_cache_signature=record_cache_signature,
-                                              record_prompt_snapshot=(record_prompt_snapshot
-                                                  if envelope.original.output_format == "proactive_contact" else None),
-                                              on_reply_prefix=publish_prefix if on_reply_prefix is not None else None,
-                                              reply_prefix_ready=reply_prefix_ready)),
-                    timeout=(plan.audit["timeout_seconds"] if timeout_seconds is None else timeout_seconds))
-                if not isinstance(response, ProviderResponse):
-                    raise TypeError("provider returned no trusted outcome")
-                logger.debug("[CompanionV2][开发者追踪] 模型网关回合结果 task=%s round=%d provider=%s status=%s failure=%s draft=%r claims=%r tool_calls=%r diagnostics=%r",
-                             run.task.task_id, round_no, provider.binding, response.status,
-                             response.failure.value if response.failure is not None else None,
-                             response.draft.text if response.draft is not None else None,
-                             response.draft.claims if response.draft is not None else None,
-                             response.tool_calls, response.diagnostics.to_record() if response.diagnostics is not None else None)
-            except TimeoutError as error:
-                logger.debug("[CompanionV2][开发者追踪] 模型网关超时 task=%s round=%d provider=%s",
-                             run.task.task_id, round_no, provider.binding, exc_info=True)
-                await asyncio.to_thread(
-                    self.ledger.settle, call_id, provider.binding,
-                    ProviderResponse("unknown", failure=ModelFailure.TIMEOUT),
-                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
-                )
-                raise TaskError("model_timeout", "provider wait timed out; original result is unknown") from error
-            except asyncio.CancelledError:
-                logger.debug("[CompanionV2][开发者追踪] 模型网关取消 task=%s round=%d provider=%s",
-                             run.task.task_id, round_no, provider.binding, exc_info=True)
-                await asyncio.to_thread(
-                    self.ledger.settle, call_id, provider.binding,
-                    ProviderResponse("unknown", failure=ModelFailure.INTERRUPTED),
-                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
-                )
-                raise
-            except TaskError:
-                # A trusted provider may return a structured product error (for
-                # example, a model budget refusal). Keep its safe code so the
-                # owning workflow can explain the actual cause instead of
-                # collapsing it into a generic transport failure. The request
-                # still has an unknown provider outcome, so record the call as
-                # an adapter failure and never expose the private reason text.
-                logger.debug("[CompanionV2][开发者追踪] 模型网关任务错误 task=%s round=%d provider=%s",
-                             run.task.task_id, round_no, provider.binding, exc_info=True)
-                await asyncio.to_thread(
-                    self.ledger.settle, call_id, provider.binding,
-                    ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
-                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
-                )
-                raise
-            except Exception as error:
-                logger.debug("[CompanionV2][开发者追踪] 模型网关传输异常 task=%s round=%d provider=%s error_type=%s",
-                             run.task.task_id, round_no, provider.binding, type(error).__name__, exc_info=True)
-                await asyncio.to_thread(
-                    self.ledger.settle, call_id, provider.binding,
-                    ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
-                    observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
-                )
-                raise TaskError("model_transport_failed", "local provider failed; private details omitted") from error
-
-            def _settle_and_recheck(call_identifier=call_id, binding=provider.binding, resp=response,
-                                    elapsed_ms=(perf_counter() - started) * 1000):
-                known = self.ledger.settle(call_identifier, binding, resp, observed_at=self.tasks.now(),
-                                           latency_ms=elapsed_ms)
-                try:
-                    with self.runtime.read_snapshot():
-                        before_dispatch()
-                except TaskError:
-                    self.ledger.discard(call_identifier, failure=ModelFailure.GATEWAY_RECHECK,
-                                        observed_at=self.tasks.now())
-                    raise
-                return known
-
-            usage_known = await asyncio.to_thread(_settle_and_recheck)
-            if response.status == "generated":
-                provider_refusal = (response.captured_output is not None
-                                    and response.captured_output.finish_reason == "refusal")
-                text_refusal = (plan.audit["fallback_on_refusal"] and response.draft is not None
-                                and matches_refusal_text(response.draft.text, envelope.refusal_terms))
-                if ((provider_refusal and (envelope.original.output_format != "memory_reflection"
-                                           or plan.audit["fallback_on_refusal"])) or text_refusal):
-                    await asyncio.to_thread(
-                        self.ledger.discard, call_id, failure=ModelFailure.REFUSAL, observed_at=self.tasks.now()
+                provider_timeout = configured_timeout
+                if background_timeout_fallback or len(plan.providers) > 2:
+                    remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                    if remaining <= 0 or (attempt_idx > 0 and remaining < BACKGROUND_FALLBACK_MIN_SECONDS):
+                        raise TaskError("model_timeout", "the task has no time remaining for another provider attempt")
+                    provider_timeout = min(configured_timeout, remaining)
+                    if background_timeout_fallback and has_next_fallback:
+                        if remaining > BACKGROUND_FALLBACK_RESERVE_SECONDS + BACKGROUND_FALLBACK_MIN_SECONDS:
+                            provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_RESERVE_SECONDS)
+                        elif remaining > 2 * BACKGROUND_FALLBACK_MIN_SECONDS:
+                            provider_timeout = min(provider_timeout, remaining - BACKGROUND_FALLBACK_MIN_SECONDS - 1)
+                if is_background and effective_streaming_policy == "off":
+                    resolved_keepalive = False
+                elif is_background and effective_streaming_policy == "on":
+                    resolved_keepalive = True
+                else:
+                    resolved_keepalive = (
+                        True if (is_background and envelope.keepalive_streaming is None
+                                 and envelope.original.streaming is None)
+                        else envelope.keepalive_streaming
                     )
-                    if not prefix_committed and allow_fallback and plan.audit["fallback_on_refusal"] and provider_position + 1 < len(plan.providers):
-                        continue
-                    raise TaskError("model_refused", "provider explicitly refused the request")
-                captured = response.captured_output
-                draft = response.draft
-                if captured is not None and envelope.original.output_format != "memory_reflection":
-                    if captured.finish_reason != "length":
-                        await asyncio.to_thread(self.ledger.discard, call_id)
-                        raise TaskError("model_capture_unavailable", "unvalidated output requires its private memory owner")
-                    if envelope.original.output_format not in CEILING_BODY_FORMATS:
-                        # The ceiling cut this body and the format needs a whole
-                        # result. Naming the ceiling keeps one glance enough to tell
-                        # it from a refused or malformed answer.
-                        logger.warning("[CompanionV2] 模型输出被上限截断，任务拒绝不完整结果 task=%s kind=%s "
-                                       "output_format=%s max_output_tokens=%d provider=%s raw_chars=%d",
-                                       run.task.task_id, plan.audit["profile"]["kind"],
-                                       envelope.original.output_format, envelope.max_output_tokens,
-                                       provider.binding.provider, len(captured.text))
+                provider_envelope = replace(envelope,
+                    model_override=envelope.model_override if provider_position == 0 else "",
+                    provider_capabilities=provider.capabilities,
+                    image_history_budget=self.image_history_budget,
+                    provider_timeout_seconds=float(provider_timeout),
+                    keepalive_streaming=resolved_keepalive,
+                    reasoning_policy=effective_reasoning_policy)
+                position = round_no * plan.provider_slot_stride + provider_position
+                logger.debug("[CompanionV2][开发者追踪] 模型网关回合开始 task=%s round=%d provider=%s position=%d output_format=%s",
+                             run.task.task_id, round_no, provider.binding, position, envelope.original.output_format)
+                try:
+                    amount = provider.reserve(provider_envelope)
+                except TaskError as error:
+                    # 越界是本地可测的确定性结论，不是未知的上游状态：保留 adapter 的稳定
+                    # code，但不把 provider 报文与提示词正文带进日志或 reason。这两个 limit
+                    # code 的 reason 由适配器按估算值与上限生成，可以原样记录。
+                    detail = f" detail={error}" if error.code in PROVIDER_LIMIT_CODES else ""
+                    logger.warning("[CompanionV2] 模型网关预留失败 task=%s round=%d provider=%s code=%s error_type=%s%s",
+                                   run.task.task_id, round_no, provider.binding, error.code, type(error).__name__, detail)
+                    if error.code in PROVIDER_LIMIT_CODES:
+                        raise
+                    raise TaskError("model_estimation_failed",
+                                    f"local reservation estimation failed ({error.code})") from error
+                except Exception as error:
+                    # 真·内部错误：保留 error_type，同样不转发异常正文。
+                    logger.warning("[CompanionV2] 模型网关预估异常 task=%s round=%d provider=%s error_type=%s",
+                                   run.task.task_id, round_no, provider.binding, type(error).__name__, exc_info=True)
+                    raise TaskError("model_estimation_failed",
+                                    f"local reservation estimation failed ({type(error).__name__})") from error
+                if not isinstance(amount, Amount):
+                    raise TaskError("model_estimation_failed", "adapter did not provide a reservation ceiling")
+                if amount.tokens < envelope.max_output_tokens:
+                    raise TaskError("model_estimation_failed", "reservation must cover the declared output ceiling")
+                call_id = "model-call-" + uuid4().hex
+
+                def _reserve_and_dispatch(round_starter=begin_round, binding=provider.binding,
+                                          call_identifier=call_id, pos=position, amt=amount):
+                    try:
+                        with self.runtime.transaction():
+                            self.router.validate_plan(plan)
+                            if round_starter is not None:
+                                # 回合行先于任何预算 hold 落库，并且和 hold 在同一个事务里：
+                                # 之后 run.validate()/validate_plan/reserve/dispatch 任何一步
+                                # 失败，回滚后既没有 hold，也不会留下"已派发但没有 settle/
+                                # discard"的 model_calls 行。回合行本身也因此不会单独残留。
+                                round_starter()
+                            self.ledger.reserve(run, call_id=call_identifier, position=pos, provider=binding, amount=amt)
+                            self.ledger.dispatch(run, call_identifier)
+                    except BudgetDeferral as error:
+                        if record_deferral:
+                            self.ledger.record_deferral(run, error)
+                        raise
+
+                await asyncio.to_thread(_reserve_and_dispatch)
+                begin_round = None
+
+                def record_cache_signature(signature):
+                    self.ledger.record_cache_signature(run, call_id, provider.binding, signature)
+
+                prefix_committed = False
+
+                async def publish_prefix(draft):
+                    nonlocal prefix_committed
+                    await asyncio.to_thread(before_dispatch)
+                    committed = await on_reply_prefix(call_id, draft)
+                    prefix_committed = prefix_committed or committed
+                    return committed
+
+                def record_prompt_snapshot(messages):
+                    if envelope.original.output_format != "proactive_contact":
+                        return
+                    try:
+                        self._record_proactive_prompt_snapshot(
+                            run.task.task_id, call_id, provider.binding.provider,
+                            provider_envelope.model_override or provider.model, messages)
+                    except Exception as error:
+                        logger.debug("[CompanionV2] proactive prompt snapshot failed task=%s call=%s error_type=%s",
+                                     run.task.task_id, call_id, type(error).__name__, exc_info=True)
+
+                started = perf_counter()
+                try:
+                    response = await asyncio.wait_for(
+                        provider.generate(replace(provider_envelope, before_dispatch=before_dispatch,
+                                                  record_cache_signature=record_cache_signature,
+                                                  record_prompt_snapshot=(record_prompt_snapshot
+                                                      if envelope.original.output_format == "proactive_contact" else None),
+                                                  on_reply_prefix=publish_prefix if on_reply_prefix is not None else None,
+                                                  reply_prefix_ready=reply_prefix_ready)),
+                        timeout=provider_timeout)
+                    if not isinstance(response, ProviderResponse):
+                        raise TypeError("provider returned no trusted outcome")
+                    logger.debug("[CompanionV2][开发者追踪] 模型网关回合结果 task=%s round=%d provider=%s status=%s failure=%s draft=%r claims=%r tool_calls=%r diagnostics=%r",
+                                 run.task.task_id, round_no, provider.binding, response.status,
+                                 response.failure.value if response.failure is not None else None,
+                                 response.draft.text if response.draft is not None else None,
+                                 response.draft.claims if response.draft is not None else None,
+                                 response.tool_calls, response.diagnostics.to_record() if response.diagnostics is not None else None)
+                except TimeoutError as error:
+                    logger.debug("[CompanionV2][开发者追踪] 模型网关超时 task=%s round=%d provider=%s",
+                                 run.task.task_id, round_no, provider.binding, exc_info=True)
+                    timeout_seconds_int = max(1, int(round(provider_timeout)))
+                    timeout_diag = ResponseDiagnostics(
+                        completion_present=False,
+                        finish_reason="missing",
+                        parse_state="not_received",
+                        failure=ModelFailure.TIMEOUT,
+                        error_type="TimeoutError",
+                        error_code=f"timeout_{timeout_seconds_int}s",
+                    )
+                    await asyncio.to_thread(
+                        self.ledger.settle, call_id, provider.binding,
+                        ProviderResponse("unknown", failure=ModelFailure.TIMEOUT, diagnostics=timeout_diag),
+                        observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                    )
+                    if is_background:
+                        tripped = self.background_circuit.record_failure(provider_id, at=self.tasks.now())
+                        remaining_probes.discard(provider_id)
+                        if tripped:
+                            logger.warning(
+                                "[CompanionV2] 后台模型连续超时/故障，进入短暂熔断降权 provider=%s task=%s kind=%s",
+                                provider_id, run.task.task_id, plan.audit["profile"]["kind"],
+                            )
+                    if background_timeout_fallback and has_next_fallback:
+                        remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                        if remaining >= BACKGROUND_FALLBACK_MIN_SECONDS:
+                            await asyncio.to_thread(
+                                self.ledger.release, call_id,
+                                reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now(),
+                            )
+                            logger.warning(
+                                "[CompanionV2] 后台模型等待超时，释放未确认预留并切换备用模型重试 "
+                                "task=%s kind=%s provider=%s timeout_s=%d",
+                                run.task.task_id, plan.audit["profile"]["kind"],
+                                provider_id, timeout_seconds_int,
+                            )
+                            continue
+                    raise TaskError(
+                        "model_timeout",
+                        "provider wait timed out; original result is unknown",
+                        details={"provider": provider_id, "timeout_seconds": timeout_seconds_int},
+                    ) from error
+                except asyncio.CancelledError:
+                    logger.debug("[CompanionV2][开发者追踪] 模型网关取消 task=%s round=%d provider=%s",
+                                 run.task.task_id, round_no, provider.binding, exc_info=True)
+                    def _settle_and_release_interrupted(
+                        call_identifier=call_id,
+                        binding=provider.binding,
+                        elapsed_ms=(perf_counter() - started) * 1000,
+                        release_on_interrupt=is_background,
+                    ):
+                        now_at = self.tasks.now()
+                        known = self.ledger.settle(
+                            call_identifier, binding,
+                            ProviderResponse("unknown", failure=ModelFailure.INTERRUPTED),
+                            observed_at=now_at, latency_ms=elapsed_ms,
+                        )
+                        if release_on_interrupt and not known:
+                            self.ledger.release(
+                                call_identifier,
+                                reason=RELEASE_WITHOUT_USAGE,
+                                observed_at=now_at,
+                            )
+                    try:
+                        await asyncio.shield(asyncio.to_thread(_settle_and_release_interrupted))
+                    except asyncio.CancelledError:
+                        _settle_and_release_interrupted()
+                    raise
+                except TaskError:
+                    # A trusted provider may return a structured product error (for
+                    # example, a model budget refusal). Keep its safe code so the
+                    # owning workflow can explain the actual cause instead of
+                    # collapsing it into a generic transport failure. The request
+                    # still has an unknown provider outcome, so record the call as
+                    # an adapter failure and never expose the private reason text.
+                    logger.debug("[CompanionV2][开发者追踪] 模型网关任务错误 task=%s round=%d provider=%s",
+                                 run.task.task_id, round_no, provider.binding, exc_info=True)
+                    await asyncio.to_thread(
+                        self.ledger.settle, call_id, provider.binding,
+                        ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
+                        observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                    )
+                    raise
+                except Exception as error:
+                    logger.debug("[CompanionV2][开发者追踪] 模型网关传输异常 task=%s round=%d provider=%s error_type=%s",
+                                 run.task.task_id, round_no, provider.binding, type(error).__name__, exc_info=True)
+                    await asyncio.to_thread(
+                        self.ledger.settle, call_id, provider.binding,
+                        ProviderResponse("unknown", failure=ModelFailure.ADAPTER),
+                        observed_at=self.tasks.now(), latency_ms=(perf_counter() - started) * 1000,
+                    )
+                    raise TaskError("model_transport_failed", "local provider failed; private details omitted") from error
+
+                def _settle_and_recheck(call_identifier=call_id, binding=provider.binding, resp=response,
+                                        elapsed_ms=(perf_counter() - started) * 1000):
+                    known = self.ledger.settle(call_identifier, binding, resp, observed_at=self.tasks.now(),
+                                               latency_ms=elapsed_ms)
+                    try:
+                        with self.runtime.read_snapshot():
+                            before_dispatch()
+                    except TaskError:
+                        now_at = self.tasks.now()
+                        self.ledger.discard(call_identifier, failure=ModelFailure.GATEWAY_RECHECK,
+                                            observed_at=now_at)
+                        if is_background and not known:
+                            self.ledger.release(call_identifier, reason=RELEASE_WITHOUT_USAGE, observed_at=now_at)
+                        raise
+                    return known
+
+                usage_known = await asyncio.to_thread(_settle_and_recheck)
+                if response.status == "generated":
+                    if is_background:
+                        self.background_circuit.record_success(provider_id, at=self.tasks.now())
+                        remaining_probes.discard(provider_id)
+                    provider_refusal = (response.captured_output is not None
+                                        and response.captured_output.finish_reason == "refusal")
+                    text_refusal = (plan.audit["fallback_on_refusal"] and response.draft is not None
+                                    and matches_refusal_text(response.draft.text, envelope.refusal_terms))
+                    if ((provider_refusal and (envelope.original.output_format != "memory_reflection"
+                                               or plan.audit["fallback_on_refusal"])) or text_refusal):
+                        await asyncio.to_thread(
+                            self.ledger.discard, call_id, failure=ModelFailure.REFUSAL, observed_at=self.tasks.now()
+                        )
+                        if not prefix_committed and plan.audit["fallback_on_refusal"] and has_next_fallback:
+                            continue
+                        raise TaskError("model_refused", "provider explicitly refused the request")
+                    captured = response.captured_output
+                    draft = response.draft
+                    if captured is not None and envelope.original.output_format != "memory_reflection":
+                        if captured.finish_reason != "length":
+                            await asyncio.to_thread(self.ledger.discard, call_id)
+                            raise TaskError("model_capture_unavailable", "unvalidated output requires its private memory owner")
+                        if envelope.original.output_format not in CEILING_BODY_FORMATS:
+                            # The ceiling cut this body and the format needs a whole
+                            # result. Naming the ceiling keeps one glance enough to tell
+                            # it from a refused or malformed answer.
+                            logger.warning("[CompanionV2] 模型输出被上限截断，任务拒绝不完整结果 task=%s kind=%s "
+                                           "output_format=%s max_output_tokens=%d provider=%s raw_chars=%d",
+                                           run.task.task_id, plan.audit["profile"]["kind"],
+                                           envelope.original.output_format, envelope.max_output_tokens,
+                                           provider.binding.provider, len(captured.text))
+                            await asyncio.to_thread(
+                                self.ledger.discard, call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now()
+                            )
+                            retry = (self._ceiling_retry_plan(
+                                run, plan, envelope, round_no, provider, provider_position, captured,
+                                usage_known=usage_known, prefix_committed=prefix_committed,
+                                tool_calls=response.tool_calls)
+                                if allow_ceiling_retry else None)
+                            if retry is not None:
+                                raise _CeilingCut(retry)
+                            raise TaskError("model_output_truncated",
+                                            "the output ceiling cut this result before its contract was complete")
+                        # The owner validates the parts that arrived whole, so the body
+                        # becomes its draft unchanged: the gateway does not judge it.
+                        logger.warning("[CompanionV2] 模型正文被输出上限截断，交由任务取舍 task=%s kind=%s "
+                                       "output_format=%s raw_chars=%d", run.task.task_id,
+                                       plan.audit["profile"]["kind"], envelope.original.output_format,
+                                       len(captured.text))
+                        draft = ModelDraft(captured.text, ())
+                    if retry_round and response.tool_calls:
+                        # 升限重试已经把下一回合号写进了 model_rounds；若它带回工具调用，
+                        # 会话会带着同一个回合号再 INSERT 一次而撞主键。这里不让它成为
+                        # 工具回合：按原截断结论安全失败（错误码不变），也不做下一轮。
+                        logger.warning("[CompanionV2] 升限重试带回工具调用，按原截断结论失败 "
+                                       "task=%s round=%d provider=%s tool_calls=%d",
+                                       run.task.task_id, round_no, provider.binding.provider, len(response.tool_calls))
                         await asyncio.to_thread(
                             self.ledger.discard, call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now()
                         )
-                        retry = (self._ceiling_retry_plan(
-                            run, plan, envelope, round_no, provider, provider_position, captured,
-                            usage_known=usage_known, prefix_committed=prefix_committed,
-                            tool_calls=response.tool_calls)
-                            if allow_ceiling_retry else None)
-                        if retry is not None:
-                            raise _CeilingCut(retry)
                         raise TaskError("model_output_truncated",
-                                        "the output ceiling cut this result before its contract was complete")
-                    # The owner validates the parts that arrived whole, so the body
-                    # becomes its draft unchanged: the gateway does not judge it.
-                    logger.warning("[CompanionV2] 模型正文被输出上限截断，交由任务取舍 task=%s kind=%s "
-                                   "output_format=%s raw_chars=%d", run.task.task_id,
-                                   plan.audit["profile"]["kind"], envelope.original.output_format,
-                                   len(captured.text))
-                    draft = ModelDraft(captured.text, ())
-                if retry_round and response.tool_calls:
-                    # 升限重试已经把下一回合号写进了 model_rounds；若它带回工具调用，
-                    # 会话会带着同一个回合号再 INSERT 一次而撞主键。这里不让它成为
-                    # 工具回合：按原截断结论安全失败（错误码不变），也不做下一轮。
-                    logger.warning("[CompanionV2] 升限重试带回工具调用，按原截断结论失败 "
-                                   "task=%s round=%d provider=%s tool_calls=%d",
-                                   run.task.task_id, round_no, provider.binding.provider, len(response.tool_calls))
-                    await asyncio.to_thread(
-                        self.ledger.discard, call_id, failure=ModelFailure.WIRE_DECODE, observed_at=self.tasks.now()
+                                        "the raised ceiling produced a tool round; the retry cannot continue")
+                    if response.tool_calls and not envelope.tools:
+                        await asyncio.to_thread(self.ledger.discard, call_id)
+                        raise TaskError("model_tools_unavailable", "no tool dispatch is allowed for this model round")
+                    if prefix_committed and response.tool_calls:
+                        await asyncio.to_thread(self.ledger.discard, call_id)
+                        raise TaskError("model_stream_changed", "a published reply cannot become a tool round")
+
+                    def _complete_round_sync(call_identifier=call_id, tool_calls=response.tool_calls):
+                        with self.runtime.transaction() as connection:
+                            connection.execute("""UPDATE model_rounds SET state = ?, call_id = ?, tool_calls_json = ?
+                                WHERE task_id = ? AND round_no = ?""", (
+                                "tools" if tool_calls else "final", call_identifier, encode(tool_calls),
+                                run.task.task_id, round_no))
+
+                    await asyncio.to_thread(_complete_round_sync)
+                    return ModelCompletion(
+                        call_id, draft, usage_known, response.tool_calls, captured,
+                        response_format_downgraded=response.response_format_downgraded,
                     )
-                    raise TaskError("model_output_truncated",
-                                    "the raised ceiling produced a tool round; the retry cannot continue")
-                if response.tool_calls and not envelope.tools:
-                    await asyncio.to_thread(self.ledger.discard, call_id)
-                    raise TaskError("model_tools_unavailable", "no tool dispatch is allowed for this model round")
-                if prefix_committed and response.tool_calls:
-                    await asyncio.to_thread(self.ledger.discard, call_id)
-                    raise TaskError("model_stream_changed", "a published reply cannot become a tool round")
-
-                def _complete_round_sync(call_identifier=call_id, tool_calls=response.tool_calls):
-                    with self.runtime.transaction() as connection:
-                        connection.execute("""UPDATE model_rounds SET state = ?, call_id = ?, tool_calls_json = ?
-                            WHERE task_id = ? AND round_no = ?""", (
-                            "tools" if tool_calls else "final", call_identifier, encode(tool_calls),
-                            run.task.task_id, round_no))
-
-                await asyncio.to_thread(_complete_round_sync)
-                return ModelCompletion(call_id, draft, usage_known, response.tool_calls, captured)
-            if not prefix_committed and response.status == "not_started":
-                diagnostics = response.diagnostics
-                failure = response.failure or (diagnostics.failure if diagnostics is not None else None)
-                phase = failure.document()["phase"] if failure is not None else "unclassified"
-                task_error_code = diagnostics.error_code if diagnostics is not None else None
-                not_started_attempts.append({
-                    "provider": provider.binding.provider,
-                    "model": provider_envelope.model_override or provider.model,
-                    "phase": phase,
-                    "failure": failure.value if failure is not None else "unclassified",
-                    "error_type": diagnostics.error_type if diagnostics is not None else None,
-                    "task_error_code": task_error_code,
-                    "status_code": diagnostics.status_code if diagnostics is not None else None,
-                })
-                if task_error_code in CONTEXT_BLOCKING_TASK_CODES:
-                    if task_error_code == "host_account_offline":
-                        registration = run.supervisor.registrations.get(run.task.spec.kind)
-                        if registration is not None and registration.definition.lane is Lane.BACKGROUND:
-                            raise TaskDeferred(
-                                "host_account_offline",
-                                "host account is offline; deferring background task",
-                                retry_at=self.tasks.now() + timedelta(seconds=ACCOUNT_OFFLINE_DEFER_SECONDS),
+                if not prefix_committed and response.status == "not_started":
+                    diagnostics = response.diagnostics
+                    failure = response.failure or (diagnostics.failure if diagnostics is not None else None)
+                    phase = failure.document()["phase"] if failure is not None else "unclassified"
+                    task_error_code = diagnostics.error_code if diagnostics is not None else None
+                    not_started_attempts.append({
+                        "provider": provider.binding.provider,
+                        "model": provider_envelope.model_override or provider.model,
+                        "phase": phase,
+                        "failure": failure.value if failure is not None else "unclassified",
+                        "error_type": diagnostics.error_type if diagnostics is not None else None,
+                        "task_error_code": task_error_code,
+                        "status_code": diagnostics.status_code if diagnostics is not None else None,
+                    })
+                    if is_background and is_permanent_model_config_error(diagnostics):
+                        record_background_config_failure(diagnostics)
+                    elif (is_background and diagnostics is not None
+                          and diagnostics.error_type in (_CONNECT_FAILED_TYPES | _CONNECT_TIMEOUT_TYPES)):
+                        tripped, backoff_s = self.background_circuit.record_connect_failure(
+                            provider_id,
+                            at=self.tasks.now(),
+                            reason=str(diagnostics.error_type),
+                            signature=routing_sig,
+                        )
+                        remaining_probes.discard(provider_id)
+                        if tripped:
+                            logger.warning(
+                                "[CompanionV2] 后台模型连续连接失败，进入指数退避熔断 provider=%s task=%s kind=%s error_type=%s backoff_s=%d",
+                                provider_id, run.task.task_id, plan.audit["profile"]["kind"],
+                                diagnostics.error_type, int(backoff_s),
                             )
-                    break
-                continue
-            if prefix_committed or response.status != "not_started":
-                diagnostics = response.diagnostics
-                failure = response.failure or (diagnostics.failure if diagnostics is not None else None)
-                phase = failure.document()["phase"] if failure is not None else "unclassified"
-                transient_upstream = (
-                    not prefix_committed
-                    and not response.tool_calls
-                    and failure is ModelFailure.TRANSPORT
-                    and diagnostics is not None
-                    and type(diagnostics.status_code) is int
-                    and diagnostics.status_code in TRANSIENT_UPSTREAM_FALLBACK_STATUSES
-                    and not diagnostics.completion_present
-                )
-                if transient_upstream:
-                    if allow_fallback and provider_position + 1 < len(plan.providers):
-                        # No reply prefix, completion, or tool call was produced by this
-                        # provider. Keep the call's ``unknown`` audit state, release the
-                        # unconfirmed reservation so fallback attempts never leak or starve
-                        # the daily budget ceiling, and try the configured fallback provider.
-                        self.ledger.release(call_id, reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now())
+                    if task_error_code in CONTEXT_BLOCKING_TASK_CODES:
+                        if task_error_code == "host_account_offline":
+                            registration = run.supervisor.registrations.get(run.task.spec.kind)
+                            if registration is not None and registration.definition.lane is Lane.BACKGROUND:
+                                raise TaskDeferred(
+                                    "host_account_offline",
+                                    "host account is offline; deferring background task",
+                                    retry_at=self.tasks.now() + timedelta(seconds=ACCOUNT_OFFLINE_DEFER_SECONDS),
+                                )
+                        break
+                    continue
+                if prefix_committed or response.status != "not_started":
+                    diagnostics = response.diagnostics
+                    failure = response.failure or (diagnostics.failure if diagnostics is not None else None)
+                    phase = failure.document()["phase"] if failure is not None else "unclassified"
+                    transient_upstream = (
+                        not prefix_committed
+                        and not response.tool_calls
+                        and failure is ModelFailure.TRANSPORT
+                        and diagnostics is not None
+                        and type(diagnostics.status_code) is int
+                        and diagnostics.status_code in TRANSIENT_UPSTREAM_FALLBACK_STATUSES
+                        and not diagnostics.completion_present
+                    )
+                    background_transport_drop = (
+                        is_background
+                        and not prefix_committed
+                        and not envelope.tools
+                        and not response.tool_calls
+                        and failure is ModelFailure.TRANSPORT
+                        and diagnostics is not None
+                        and not diagnostics.completion_present
+                        and diagnostics.error_type in BACKGROUND_TRANSIENT_TRANSPORT_ERRORS
+                    )
+                    visible_chars = (
+                        diagnostics.visible.chars if diagnostics is not None and diagnostics.visible is not None
+                        else diagnostics.parsed.chars if diagnostics is not None and diagnostics.parsed is not None
+                        else diagnostics.raw.chars if diagnostics is not None and diagnostics.raw is not None
+                        else 0
+                    )
+                    background_empty_parse = (
+                        is_background
+                        and not prefix_committed
+                        and not envelope.tools
+                        and not response.tool_calls
+                        and failure is ModelFailure.NATIVE_PARSE
+                        and diagnostics is not None
+                        and diagnostics.error_type in BACKGROUND_EMPTY_PARSE_ERRORS
+                        and visible_chars == 0
+                    )
+                    if (background_uncommitted and not prefix_committed and not response.tool_calls
+                            and failure is ModelFailure.TRANSPORT and diagnostics is not None
+                            and not diagnostics.completion_present
+                            and is_permanent_model_config_error(diagnostics)):
+                        record_background_config_failure(diagnostics)
+                        if has_next_fallback:
+                            await asyncio.to_thread(
+                                self.ledger.release, call_id,
+                                reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now(),
+                            )
+                            continue
+                    if is_background and (transient_upstream or background_transport_drop):
+                        tripped = self.background_circuit.record_failure(provider_id, at=self.tasks.now())
+                        remaining_probes.discard(provider_id)
+                        if tripped:
+                            logger.warning(
+                                "[CompanionV2] 后台模型连续瞬态故障，进入短暂熔断降权 provider=%s task=%s kind=%s",
+                                provider_id, run.task.task_id, plan.audit["profile"]["kind"],
+                            )
+                    if transient_upstream:
+                        if has_next_fallback:
+                            # No reply prefix, completion, or tool call was produced by this
+                            # provider. Keep the call's ``unknown`` audit state, release the
+                            # unconfirmed reservation so fallback attempts never leak or starve
+                            # the daily budget ceiling, and try the configured fallback provider.
+                            await asyncio.to_thread(
+                                self.ledger.release, call_id,
+                                reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now(),
+                            )
+                            logger.warning(
+                                "[CompanionV2] 上游模型瞬态不可用，释放未确认预留并切换备用模型重试 "
+                                "task=%s kind=%s provider=%s status_code=%s error_type=%s",
+                                run.task.task_id, plan.audit["profile"]["kind"],
+                                provider.binding.provider, diagnostics.status_code,
+                                diagnostics.error_type or "unavailable",
+                            )
+                            continue
+                        if envelope.original.output_format == "phone_action" and diagnostics.status_code == 429:
+                            raise TaskError("phone_model_rate_limited", "the phone decision provider returned HTTP 429")
+                    if background_transport_drop and has_next_fallback:
+                        await asyncio.to_thread(
+                            self.ledger.release, call_id,
+                            reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now(),
+                        )
                         logger.warning(
-                            "[CompanionV2] 上游模型瞬态不可用，释放未确认预留并切换备用模型重试 "
-                            "task=%s kind=%s provider=%s status_code=%s error_type=%s",
+                            "[CompanionV2] 后台模型传输超时或连接断开，释放未确认预留并切换备用模型重试 "
+                            "task=%s kind=%s provider=%s error_type=%s",
                             run.task.task_id, plan.audit["profile"]["kind"],
-                            provider.binding.provider, diagnostics.status_code,
-                            diagnostics.error_type or "unavailable",
+                            provider.binding.provider, diagnostics.error_type or "unavailable",
                         )
                         continue
-                    if envelope.original.output_format == "phone_action" and diagnostics.status_code == 429:
-                        raise TaskError("phone_model_rate_limited", "the phone decision provider returned HTTP 429")
-                logger.warning(
-                    "[CompanionV2] 模型结果无法确认 task=%s kind=%s round=%d provider=%s "
-                    "phase=%s failure=%s parse_state=%s finish_reason=%s completion_present=%s "
-                    "raw_chars=%s parsed_chars=%s visible_chars=%s prefix_committed=%s",
-                    run.task.task_id, plan.audit["profile"]["kind"], round_no + 1,
-                    provider.binding.provider, phase,
-                    failure.value if failure is not None else "unclassified",
-                    diagnostics.parse_state if diagnostics is not None else "unavailable",
-                    diagnostics.finish_reason if diagnostics is not None else "unavailable",
-                    diagnostics.completion_present if diagnostics is not None else "unavailable",
-                    diagnostics.raw.chars if diagnostics is not None and diagnostics.raw is not None else "unavailable",
-                    diagnostics.parsed.chars if diagnostics is not None and diagnostics.parsed is not None else "unavailable",
-                    diagnostics.visible.chars if diagnostics is not None and diagnostics.visible is not None else "unavailable",
-                    prefix_committed)
-                if (round_no == 0 and envelope.original.output_format == "phone_action"
-                        and failure is ModelFailure.WIRE_DECODE and usage_known and not prefix_committed
-                        and not envelope.tools and not response.tool_calls):
-                    remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
-                    seconds = min(plan.audit["timeout_seconds"], remaining - 5)
-                    if seconds >= 5:
-                        raise _PhoneFormatRejected(provider_position, seconds)
-                if (allow_fallback and not prefix_committed and not contract_fallback_used
-                        and failure is ModelFailure.WIRE_DECODE and usage_known
-                        and provider_position + 1 < len(plan.providers)):
-                    # 结构化任务拿不到合法 JSON，但这次调用的用量已由 Provider 确认：
-                    # 没有已发出的正文前缀，也没有执行过工具，换备用模型重试一次不会
-                    # 造成重复投递；这一次的用量照常入账，不计入"未知不可重试"。
-                    contract_fallback_used = True
+                    if background_empty_parse and has_next_fallback:
+                        if not usage_known:
+                            await asyncio.to_thread(
+                                self.ledger.release, call_id,
+                                reason=RELEASE_WITHOUT_USAGE, observed_at=self.tasks.now(),
+                            )
+                        logger.warning(
+                            "[CompanionV2] 后台模型返回空正文，切换备用模型重试 "
+                            "task=%s kind=%s provider=%s error_type=%s",
+                            run.task.task_id, plan.audit["profile"]["kind"],
+                            provider.binding.provider, diagnostics.error_type or "unavailable",
+                        )
+                        continue
                     logger.warning(
-                        "[CompanionV2] 结构化输出不符合契约，用量已确认，切换备用模型重试 "
-                        "task=%s provider=%s phase=%s parse_state=%s",
-                        run.task.task_id, provider.binding.provider, phase,
-                        diagnostics.parse_state if diagnostics is not None else "unavailable")
-                    continue
-                unknown_details: dict[str, object] = {
-                    "provider": provider.binding.provider,
-                    "model": provider_envelope.model_override or provider.model,
-                }
-                if diagnostics is not None:
-                    if type(diagnostics.status_code) is int:
-                        unknown_details["status_code"] = diagnostics.status_code
-                    if diagnostics.error_type:
-                        unknown_details["upstream_error_type"] = diagnostics.error_type
-                    if diagnostics.error_code:
-                        unknown_details["task_error_code"] = diagnostics.error_code
-                if transient_upstream:
-                    unknown_details["cause"] = "upstream_transient_error"
-                    unknown_details["hint"] = "上游模型返回瞬态错误且无可用备用模型，请检查主/备用模型可用性后重试"
-                raise TaskError("model_usage_unknown", "provider processing is unknown; no fallback was dispatched",
-                                details=unknown_details)
+                        "[CompanionV2] 模型结果无法确认 task=%s kind=%s round=%d provider=%s "
+                        "phase=%s failure=%s parse_state=%s wire_shape=%s finish_reason=%s completion_present=%s "
+                        "raw_chars=%s parsed_chars=%s visible_chars=%s prefix_committed=%s",
+                        run.task.task_id, plan.audit["profile"]["kind"], round_no + 1,
+                        provider.binding.provider, phase,
+                        failure.value if failure is not None else "unclassified",
+                        diagnostics.parse_state if diagnostics is not None else "unavailable",
+                        diagnostics.wire_shape if diagnostics is not None and diagnostics.wire_shape else "unavailable",
+                        diagnostics.finish_reason if diagnostics is not None else "unavailable",
+                        diagnostics.completion_present if diagnostics is not None else "unavailable",
+                        diagnostics.raw.chars if diagnostics is not None and diagnostics.raw is not None else "unavailable",
+                        diagnostics.parsed.chars if diagnostics is not None and diagnostics.parsed is not None else "unavailable",
+                        diagnostics.visible.chars if diagnostics is not None and diagnostics.visible is not None else "unavailable",
+                        prefix_committed)
+                    if (round_no == 0 and envelope.original.output_format == "phone_action"
+                            and failure is ModelFailure.WIRE_DECODE and usage_known and not prefix_committed
+                            and not envelope.tools and not response.tool_calls):
+                        remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                        seconds = min(plan.audit["timeout_seconds"], remaining - 5)
+                        if seconds >= 5:
+                            raise _PhoneFormatRejected(provider_position, seconds)
+                    if (round_no == 0 and allow_background_format_retry
+                            and is_background_structured_format(envelope.original.output_format)
+                            and failure is ModelFailure.WIRE_DECODE and usage_known and not prefix_committed
+                            and not envelope.tools and not response.tool_calls):
+                        remaining = (run.task.spec.deadline_at - self.tasks.now()).total_seconds()
+                        seconds = min(plan.audit["timeout_seconds"], remaining - VALIDATION_RETRY_MIN_SECONDS)
+                        if seconds >= VALIDATION_RETRY_MIN_SECONDS:
+                            raise _BackgroundFormatRejected(
+                                provider_position, seconds, ordered_providers[attempt_idx:],
+                            )
+                    if (has_next_fallback and not prefix_committed and not response.tool_calls
+                            and failure is ModelFailure.WIRE_DECODE and usage_known):
+                        # 结构化任务拿不到合法 JSON，但这次调用的用量已由 Provider 确认：
+                        # 没有已发出的正文前缀，也没有执行过工具，换备用模型重试不会
+                        # 造成重复投递；这一次的用量照常入账，不计入"未知不可重试"。
+                        logger.warning(
+                            "[CompanionV2] 结构化输出不符合契约，用量已确认，切换备用模型重试 "
+                            "task=%s provider=%s phase=%s parse_state=%s",
+                            run.task.task_id, provider.binding.provider, phase,
+                            diagnostics.parse_state if diagnostics is not None else "unavailable")
+                        continue
+                    unknown_details: dict[str, object] = {
+                        "provider": provider.binding.provider,
+                        "model": provider_envelope.model_override or provider.model,
+                    }
+                    if diagnostics is not None:
+                        if type(diagnostics.status_code) is int:
+                            unknown_details["status_code"] = diagnostics.status_code
+                        if diagnostics.error_type:
+                            unknown_details["upstream_error_type"] = diagnostics.error_type
+                        if diagnostics.error_code:
+                            unknown_details["task_error_code"] = diagnostics.error_code
+                    if transient_upstream:
+                        unknown_details["cause"] = "upstream_transient_error"
+                        unknown_details["hint"] = "上游模型返回瞬态错误且无可用备用模型，请检查主/备用模型可用性后重试"
+                    raise TaskError("model_usage_unknown", "provider processing is unknown; no fallback was dispatched",
+                                    details=unknown_details)
+        finally:
+            for pid in remaining_probes:
+                self.background_circuit.release_probe(pid)
         cause, _hint, details = _classify_not_started(not_started_attempts)
         logger.warning(
             "[CompanionV2] 模型请求未开始 task=%s kind=%s cause=%s attempts=%d "
@@ -859,16 +1406,22 @@ class LocalModelGateway:
                             *, usage_known, prefix_committed, tool_calls):
         """The one wider retry this cut may take, or ``None`` to keep the failure.
 
-        Every condition here is structural or measured, never guessed: the cut
-        must be a whole-result format on the task's first round, nothing may have
-        left the process, the visible body must be a small fraction of the
-        declared ceiling, a higher ceiling must actually exist, and the remaining
-        task budget must fit one minimum call plus finishing time.
+        Strictly gated on ``captured.finish_reason == "length"`` and bounded by
+        ``policy.max_dispatches_per_task`` (default <= 2 total dispatches per task).
         """
         policy = self.ceiling_retry
         if not policy.enabled or round_no != 0:
             return None
+        if getattr(captured, "finish_reason", None) != "length":
+            return None
         if prefix_committed or tool_calls or not usage_known:
+            return None
+        dispatched_row = self.runtime.read_one(
+            "SELECT COUNT(*) AS n FROM model_calls WHERE task_id = ? AND state != 'not_started'",
+            (run.task.task_id,),
+        )
+        dispatched_count = int(dispatched_row["n"]) if dispatched_row is not None else 0
+        if dispatched_count >= policy.max_dispatches_per_task:
             return None
         visible = _visible_tokens(captured.text)
         if visible * 100 > envelope.max_output_tokens * policy.visible_ratio:
@@ -959,14 +1512,15 @@ class LocalModelGateway:
             if plan is None:
                 return {"state": "not_observed", "transport": "local_test_adapter", "calls": []}
             audit = json.loads(plan["plan_json"])
+            stride = audit.get("provider_slot_stride", 2)
             rows = self.runtime.read_all("""SELECT c.*, f.code AS failure_code, f.observed_at AS failure_observed_at,
                     d.summary_json AS response_summary_json
                 FROM model_calls c LEFT JOIN model_call_failures f USING(call_id)
                 LEFT JOIN model_call_diagnostics d USING(call_id)
                 WHERE c.task_id = ? ORDER BY c.position""", (task_id,))
             return {"state": "observed", "transport": audit["transport"], "plan": audit,
-                    "calls": [{"call_id": row["call_id"], "position": row["position"], "round": row["position"] // 2,
-                               "provider_position": row["position"] % 2, "state": row["state"],
+                    "calls": [{"call_id": row["call_id"], "position": row["position"], "round": row["position"] // stride,
+                               "provider_position": row["position"] % stride, "state": row["state"],
                                "provider": json.loads(row["provider_json"]),
                                "reserved_tokens": row["reserved_tokens"], "reserved_cost_microusd": row["reserved_cost"],
                                "actual_tokens": row["actual_tokens"], "actual_cost_microusd": row["actual_cost"],
@@ -1005,7 +1559,7 @@ class ModelSession:
         raise TaskError("model_context_mismatch", "continuation must preserve its original authorized context")
 
     async def generate(self, request, *, history=(), owner_refresh=None, media_refresh=None, on_reply_prefix=None,
-                       allow_ceiling_retry=None,
+                       allow_ceiling_retry=None, allow_background_format_retry=False,
                        reply_prefix_ready=None):
         if self.closed or self.busy or self.round_no > 8:
             raise TaskError("model_session_closed", "original model session cannot generate again")
@@ -1042,17 +1596,15 @@ class ModelSession:
                 self._context_mismatch("images")
             if request.images and any("image" not in provider.capabilities for provider in self.plan.providers):
                 raise TaskError("model_capability_mismatch", "generated images require image-capable continuation providers")
-            from companion_v2.conversation.media.generated import INSTRUCTION as GENERATED_INSTRUCTION, OWNER as GENERATED_OWNER
+            from companion_v2.conversation.media.generated import INSTRUCTION as GENERATED_INSTRUCTION
             from companion_v2.conversation.media.screen import INSTRUCTION as SCREEN_INSTRUCTION, ScreenPromptImage
-            # The media owner verified the new originals above. Permit exactly
-            # their attribution in the order used when rebuilding the request.
-            added = request.images[len(original.images):]
-            expected = [original.instruction]
-            if any(isinstance(image, ScreenPromptImage) for image in added):
-                expected.append(SCREEN_INSTRUCTION)
-            if any(image.parent.owner == GENERATED_OWNER for image in added):
-                expected.append(GENERATED_INSTRUCTION)
-            image_instruction_refresh = request.instruction == "\n".join(expected)
+            # The media owner verified the original images and their material above.
+            media_instruction = original.instruction
+            if any(isinstance(image, ScreenPromptImage) for image in request.images):
+                media_instruction += "\n" + SCREEN_INSTRUCTION
+            image_instruction_refresh = request.instruction in (
+                media_instruction, media_instruction + "\n" + GENERATED_INSTRUCTION,
+            )
         if not isinstance(history, tuple) or len(history) < len(self.history) or tuple(item.call for item in history[len(self.history):]) != self.pending:
             raise TaskError("model_tool_results_missing", "every requested tool needs its ordered original result")
         changed = []
@@ -1077,7 +1629,8 @@ class ModelSession:
             completion = await self.gateway._generate(self.run, self.plan, envelope, self.round_no,
                                                       on_reply_prefix, reply_prefix_ready,
                                                       allow_ceiling_retry=(not self.independent_plans)
-                                                      if allow_ceiling_retry is None else allow_ceiling_retry)
+                                                      if allow_ceiling_retry is None else allow_ceiling_retry,
+                                                      allow_background_format_retry=allow_background_format_retry)
             self.history = history
             self.pending = completion.tool_calls
             self.round_no += 1

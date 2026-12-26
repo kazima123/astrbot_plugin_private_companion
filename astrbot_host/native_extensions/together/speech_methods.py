@@ -1,8 +1,49 @@
 """V2 together speech services."""
 from __future__ import annotations
 from .common import *
+from companion_v2.runtime.windows_job_object import attach_process_to_host_job
 
 _VOICE_POLICY_UNSET = object()
+_HANGUL_RE = re.compile(r'[\uac00-\ud7af\u1100-\u11ff\u3130-\u318f]')
+_KANA_RE = re.compile(r'[\u3040-\u30ff]')
+_HAN_RE = re.compile(r'[\u4e00-\u9fff]')
+_LATIN_RE = re.compile(r'[A-Za-z]')
+
+_CALL_TTS_LANGUAGE_ALIASES = {
+    '': CALL_TTS_LANGUAGE_FOLLOW,
+    'follow': CALL_TTS_LANGUAGE_FOLLOW,
+    'follow_plugin': CALL_TTS_LANGUAGE_FOLLOW,
+    'follow_plugin_tts': CALL_TTS_LANGUAGE_FOLLOW,
+    'plugin': CALL_TTS_LANGUAGE_FOLLOW,
+    'default': CALL_TTS_LANGUAGE_FOLLOW,
+    'zh': 'zh',
+    'cn': 'zh',
+    'chinese': 'zh',
+    'zh-cn': 'zh',
+    'zh-hans': 'zh',
+    'zh-tw': 'zh',
+    'ja': 'ja',
+    'jp': 'ja',
+    'japanese': 'ja',
+    'ja-jp': 'ja',
+    'en': 'en',
+    'eng': 'en',
+    'english': 'en',
+    'en-us': 'en',
+    'en-gb': 'en',
+    'ko': 'ko',
+    'kr': 'ko',
+    'korean': 'ko',
+    'ko-kr': 'ko',
+    'auto': 'auto',
+}
+
+_TTS_LANGUAGE_META = {
+    'zh': ('zh-CN', '中文'),
+    'ja': ('ja-JP', '日语'),
+    'en': ('en-US', '英语'),
+    'ko': ('ko-KR', '韩语'),
+}
 
 
 class TogetherSpeechMethods:
@@ -12,19 +53,222 @@ class TogetherSpeechMethods:
         mode = str(value or 'auto').strip().lower()
         return mode if mode in {'auto', 'browser', 'astrbot'} else 'auto'
 
+    @staticmethod
+    def _normalize_call_tts_language(value: Any) -> str:
+        raw = str(value or '').strip().lower().replace('_', '-')
+        if raw in _CALL_TTS_LANGUAGE_ALIASES:
+            return _CALL_TTS_LANGUAGE_ALIASES[raw]
+        underscored = raw.replace('-', '_')
+        if underscored in _CALL_TTS_LANGUAGE_ALIASES:
+            return _CALL_TTS_LANGUAGE_ALIASES[underscored]
+        if raw.startswith('zh-'):
+            return 'zh'
+        if raw.startswith('ja-'):
+            return 'ja'
+        if raw.startswith('en-'):
+            return 'en'
+        if raw.startswith('ko-'):
+            return 'ko'
+        return CALL_TTS_LANGUAGE_FOLLOW
+
+    @staticmethod
+    def _detect_tts_script_language(text: str) -> str:
+        raw = str(text or '').strip()
+        if not raw:
+            return ''
+        # Strip bracketed FishAudio / stage cues like [落ち着いた声で] or <whisper> before script detection
+        cleaned = re.sub(r'\[[^\]\r\n]{1,40}\]', ' ', raw)
+        cleaned = re.sub(r'</?[a-zA-Z0-9_-]+[^>]*>', ' ', cleaned).strip()
+        sample = cleaned or raw
+        if _HANGUL_RE.search(sample):
+            return 'ko'
+        if _KANA_RE.search(sample):
+            return 'ja'
+        if _HAN_RE.search(sample):
+            return 'zh'
+        if len(_LATIN_RE.findall(sample)) >= 2:
+            return 'en'
+        return ''
+
+    @staticmethod
+    def _provider_stt_id(provider: Any) -> str:
+        try:
+            meta = provider.meta() if callable(getattr(provider, 'meta', None)) else None
+        except Exception:
+            meta = None
+        config = getattr(provider, 'provider_config', None) or getattr(provider, 'config', None) or {}
+        for value in (
+            meta.get('id') if isinstance(meta, dict) else getattr(meta, 'id', ''),
+            config.get('id') if isinstance(config, dict) else getattr(config, 'id', ''),
+            config.get('provider_id') if isinstance(config, dict) else getattr(config, 'provider_id', ''),
+            getattr(provider, 'provider_id', ''),
+            getattr(provider, 'id', ''),
+        ):
+            cleaned = _single_line(value, 160)
+            if cleaned:
+                return cleaned
+        return ''
+
+    def _get_deepseek_asr_provider(self) -> Any | None:
+        from .deepseek_asr import DeepSeekASRProvider, resolve_deepseek_asr_credentials
+        creds = resolve_deepseek_asr_credentials(
+            getattr(self, 'context', None),
+            explicit_api_key=str(getattr(self, 'deepseek_asr_api_key', '') or '').strip(),
+            explicit_api_base=str(getattr(self, 'deepseek_asr_api_base', '') or '').strip(),
+        )
+        if creds is None:
+            return None
+        api_key, api_base, proxy = creds
+        probe = DeepSeekASRProvider(api_key=api_key, api_base=api_base, proxy=proxy)
+        fingerprint = probe.credential_fingerprint()
+        cached = getattr(self, '_deepseek_asr_provider_cache', None)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == fingerprint:
+            return cached[1]
+        self._deepseek_asr_provider_cache = (fingerprint, probe)
+        return probe
+
+    def _get_stt_provider_by_id(self, provider_id: str) -> Any | None:
+        target = str(provider_id or '').strip()
+        if not target:
+            return None
+        if target.lower() in {'deepseek_asr', 'builtin:deepseek_asr'}:
+            provider = self._get_deepseek_asr_provider()
+            if provider is None:
+                warned = getattr(self, '_provider_warn_ids', None)
+                if isinstance(warned, set) and target not in warned:
+                    warned.add(target)
+                    logger.warning('[TogetherCompanion] DeepSeek ASR 未找到可用 API Key，请检查 AstrBot 的 DeepSeek 提供方或填写专属密钥')
+            return provider
+
+        # 1. Inspect AstrBot's live STT provider inventory first without touching text providers
+        #    or emitting AstrBot Core "[WARN] Provider not found" spam.
+        pm = getattr(getattr(self, 'context', None), 'provider_manager', None)
+        has_pm_stt_inventory = False
+        if pm is not None:
+            stt_insts = getattr(pm, 'stt_provider_insts', None)
+            if isinstance(stt_insts, (list, tuple, set)):
+                has_pm_stt_inventory = True
+                for candidate in stt_insts:
+                    if callable(getattr(candidate, 'get_text', None)) and self._provider_stt_id(candidate) == target:
+                        return candidate
+            inst_map = getattr(pm, 'inst_map', None)
+            if isinstance(inst_map, dict):
+                has_pm_stt_inventory = True
+                mapped = inst_map.get(target)
+                if mapped is not None and callable(getattr(mapped, 'get_text', None)):
+                    return mapped
+
+        # 2. When provider_manager is absent (or does not expose STT inventory), query context.get_provider_by_id
+        #    directly rather than routing through kind='text' (which silently drops all STT providers).
+        getter = getattr(getattr(self, 'context', None), 'get_provider_by_id', None)
+        if not has_pm_stt_inventory and callable(getter):
+            try:
+                candidate = getter(target)
+            except Exception as exc:
+                logger.debug('[TogetherCompanion] 按 ID 查询 STT Provider 失败: id=%s error=%s', target[:80], exc)
+                candidate = None
+            if candidate is not None and callable(getattr(candidate, 'get_text', None)):
+                return candidate
+        elif not has_pm_stt_inventory:
+            lister = getattr(getattr(self, 'context', None), 'get_all_stt_providers', None)
+            if callable(lister):
+                try:
+                    for candidate in list(lister() or ()):
+                        if callable(getattr(candidate, 'get_text', None)) and self._provider_stt_id(candidate) == target:
+                            return candidate
+                except Exception as exc:
+                    logger.debug('[TogetherCompanion] 读取 STT Provider 列表失败: id=%s error=%s', target[:80], exc)
+
+        warned = getattr(self, '_provider_warn_ids', None)
+        if isinstance(warned, set) and target not in warned:
+            warned.add(target)
+            logger.warning('[TogetherCompanion] 配置的 STT Provider 不存在或已下线: id=%s', _single_line(target, 80))
+        return None
+
+    def _get_cep_stt_provider(self) -> Any | None:
+        """Fallback STT adapter backed by enabled CEP v2 ``audio.transcribe`` service providers."""
+        from pathlib import Path
+        from astrbot_host.extension_bus import extension_bus_for
+
+        ctx = getattr(self, 'context', None)
+        controller = getattr(self, 'controller', None)
+        bus = extension_bus_for(ctx) or (extension_bus_for(controller) if controller is not None else None)
+        if bus is None or not hasattr(bus, 'service_providers') or not bus.service_providers.has_providers('audio.transcribe'):
+            return None
+
+        api = None
+        if controller is not None and not getattr(controller, '_terminated', False):
+            try:
+                from astrbot_host.integration_registry import UnifiedCompanionExtensionAPI
+                api = UnifiedCompanionExtensionAPI(controller, claim=False)
+            except Exception:
+                api = None
+
+        if api is not None:
+            services = api.list_service_providers('audio.transcribe')
+            active_enabled = [item for item in services if item.get('active') and item.get('enabled')]
+            if not active_enabled:
+                return None
+            primary = active_enabled[0]
+            provider_id = str(primary.get('provider_id') or 'cep.audio.transcribe')
+            display_name = str(primary.get('display_name') or provider_id)
+        else:
+            entries = bus.service_providers.active_entries('audio.transcribe')
+            if not entries:
+                return None
+            provider_id = entries[0].provider_id
+            display_name = entries[0].display_name
+
+        class _CepAudioTranscribeProvider:
+            def __init__(self, pid: str, label: str, host_api: Any, host_bus: Any):
+                self._pid = pid
+                self._label = label
+                self._api = host_api
+                self._bus = host_bus
+
+            def meta(self) -> dict[str, str]:
+                return {'id': self._pid, 'model': self._label, 'type': 'cep_audio_transcribe'}
+
+            async def get_text(self, file_path: str) -> str:
+                raw_bytes = b''
+                try:
+                    path = Path(str(file_path))
+                    if path.is_file() and path.stat().st_size <= 15 * 1024 * 1024:
+                        raw_bytes = await asyncio.to_thread(path.read_bytes)
+                except OSError:
+                    raw_bytes = b''
+                req = {
+                    'audio_bytes': raw_bytes,
+                    'mime_type': 'audio/wav',
+                    'file_path': str(file_path),
+                    'mode': 'simple',
+                    'purpose': 'together_call',
+                    'timeout_seconds': 25.0,
+                }
+                if self._api is not None:
+                    result = await self._api.invoke_service_provider('audio.transcribe', req, timeout_seconds=25.0)
+                else:
+                    result = await self._bus.invoke_service_provider('audio.transcribe', req, timeout_seconds=25.0)
+                if isinstance(result, dict) and result.get('ok') is True:
+                    return str(result.get('transcript') or result.get('rich_text') or '').strip()
+                return ''
+
+        return _CepAudioTranscribeProvider(provider_id, display_name, api, bus)
+
     def _room_stt_provider(self, room: RoomSession | None) -> Any | None:
         provider_id = str(getattr(self, 'stt_provider_id', '') or '').strip()
         if provider_id:
-            provider = self._get_provider_by_id(provider_id)
-            return provider if callable(getattr(provider, 'get_text', None)) else None
+            return self._get_stt_provider_by_id(provider_id)
         if room is None or room.native_v2 is None:
             return self._get_stt_provider()
         getter = getattr(self.context, 'get_using_stt_provider', None)
         try:
             provider = getter(self._room_umo(room)) if callable(getter) else None
         except Exception:
-            return None
-        return provider if callable(getattr(provider, 'get_text', None)) else None
+            provider = None
+        if callable(getattr(provider, 'get_text', None)):
+            return provider
+        return self._get_cep_stt_provider()
 
     @staticmethod
     def _provider_tts_id(provider: Any) -> str:
@@ -46,21 +290,40 @@ class TogetherSpeechMethods:
         return ''
 
     def _get_tts_provider_by_id(self, provider_id: str) -> Any | None:
-        target = str(provider_id or '').strip()
-        if not target:
+        from companion_v2.conversation.voice_reply import parse_tts_provider_chain
+
+        candidates = parse_tts_provider_chain(provider_id)
+        if not candidates:
             return None
         lister = getattr(self.context, 'get_all_tts_providers', None)
+        lister_succeeded = False
+        has_anonymous = False
         if callable(lister):
             try:
-                for provider in list(lister() or ()):
-                    if not callable(getattr(provider, 'get_audio', None)):
-                        continue
-                    if self._provider_tts_id(provider) == target:
-                        return provider
+                providers = [
+                    provider for provider in list(lister() or ())
+                    if callable(getattr(provider, 'get_audio', None))
+                ]
+                lister_succeeded = True
             except Exception as exc:
-                logger.debug('[TogetherCompanion] 读取 TTS Provider 列表失败: id=%s error=%s', target[:80], exc)
-        provider = self._get_provider_by_id(target)
-        return provider if provider is not None and callable(getattr(provider, 'get_audio', None)) else None
+                logger.debug('[TogetherCompanion] 读取 TTS Provider 列表失败: id=%s error=%s', str(provider_id)[:80], type(exc).__name__)
+                providers = []
+            by_id: dict[str, Any] = {}
+            for provider in providers:
+                pid = self._provider_tts_id(provider)
+                if pid:
+                    if pid not in by_id:
+                        by_id[pid] = provider
+                else:
+                    has_anonymous = True
+            for target in candidates:
+                matched = by_id.get(target)
+                if matched is not None:
+                    return matched
+        if len(candidates) == 1 and (not lister_succeeded or has_anonymous):
+            provider = self._get_provider_by_id(candidates[0])
+            return provider if provider is not None and callable(getattr(provider, 'get_audio', None)) else None
+        return None
 
     def _companion_voice_policy(self, room: RoomSession | None) -> Any | None:
         controller = getattr(self, 'controller', None)
@@ -94,12 +357,47 @@ class TogetherSpeechMethods:
             logger.debug('[TogetherCompanion] 读取陪伴语音配置失败，回退默认 TTS 链路: %s', _single_line(exc, 160))
             return None
 
-    def _room_voice_config(self, room: RoomSession | None, *, spoken_text: str='', policy: Any=_VOICE_POLICY_UNSET) -> dict[str, Any]:
+    def _room_call_tts_language_setting(self, room: RoomSession | None) -> str:
+        if room is not None:
+            raw = getattr(room, 'call_tts_language', '')
+            if raw:
+                return self._normalize_call_tts_language(raw)
+        return self._normalize_call_tts_language(getattr(self, 'call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
+
+    def _plugin_tts_language(self, room: RoomSession | None, *, policy: Any=_VOICE_POLICY_UNSET) -> str:
+        resolved_policy = self._companion_voice_policy(room) if policy is _VOICE_POLICY_UNSET else policy
+        if resolved_policy is not None:
+            lang = self._normalize_call_tts_language(getattr(resolved_policy, 'language', ''))
+            if lang in {'zh', 'ja', 'en', 'ko'}:
+                return lang
+        if room is not None and room.native_v2 is not None:
+            lang = self._normalize_call_tts_language(getattr(room.native_v2, 'tts_language', ''))
+            if lang in {'zh', 'ja', 'en', 'ko'}:
+                return lang
+        browser_lang = self._normalize_call_tts_language(getattr(self, 'browser_language', 'zh-CN'))
+        return browser_lang if browser_lang in {'zh', 'ja', 'en', 'ko'} else 'zh'
+
+    def _effective_room_tts_language(self, room: RoomSession | None, *, policy: Any=_VOICE_POLICY_UNSET) -> str:
+        """Return effective target TTS language ('zh'|'ja'|'en'|'ko') or '' for 'auto'."""
+        setting = self._room_call_tts_language_setting(room)
+        if setting == 'auto':
+            return ''
+        if setting in {'zh', 'ja', 'en', 'ko'}:
+            return setting
+        return self._plugin_tts_language(room, policy=policy)
+
+    def _room_voice_config(self, room: RoomSession | None, *, spoken_text: str='', policy: Any=_VOICE_POLICY_UNSET, target_language: str='') -> dict[str, Any]:
+        if target_language in {'zh', 'ja', 'en', 'ko'}:
+            return {'voice_language': target_language}
         if spoken_text:
-            from companion_v2.conversation.voice_reply import detected_speech_language
-            detected = detected_speech_language(spoken_text)
+            detected = self._detect_tts_script_language(spoken_text)
             if detected:
                 return {'voice_language': detected}
+        setting = self._room_call_tts_language_setting(room)
+        if setting in {'zh', 'ja', 'en', 'ko'}:
+            return {'voice_language': setting}
+        if setting == 'auto':
+            return self._companion_realtime_voice_config()
         resolved_policy = self._companion_voice_policy(room) if policy is _VOICE_POLICY_UNSET else policy
         if resolved_policy is not None:
             return {'voice_language': resolved_policy.language}
@@ -107,7 +405,7 @@ class TogetherSpeechMethods:
             return {'voice_language': room.native_v2.tts_language}
         return self._companion_realtime_voice_config()
 
-    def _room_tts_provider(self, room: RoomSession | None, *, spoken_text: str='', policy: Any=_VOICE_POLICY_UNSET) -> Any | None:
+    def _room_tts_provider(self, room: RoomSession | None, *, spoken_text: str='', policy: Any=_VOICE_POLICY_UNSET, target_language: str='') -> Any | None:
         explicit_id = str(getattr(self, 'tts_provider_id', '') or '').strip()
         if explicit_id:
             explicit = self._get_tts_provider_by_id(explicit_id)
@@ -115,22 +413,31 @@ class TogetherSpeechMethods:
                 return explicit
         resolved_policy = self._companion_voice_policy(room) if policy is _VOICE_POLICY_UNSET else policy
         if resolved_policy is not None:
-            from companion_v2.conversation.voice_reply import detected_speech_language
-            detected = detected_speech_language(spoken_text) if spoken_text else ''
+            detected = self._detect_tts_script_language(spoken_text) if spoken_text else ''
             channel = (
                 'group'
                 if (room is not None and room.native_v2 is not None and room.native_v2.scope_kind == 'group')
                 else 'private'
             )
+            from companion_v2.conversation.voice_reply import parse_tts_provider_chain
+
             seen_ids: set[str] = set()
-            for language in (detected, resolved_policy.language):
+            ordered_chain: list[str] = []
+            for language in (detected, target_language, resolved_policy.language):
                 if not language:
                     continue
-                candidate_id = str(resolved_policy.provider_for_language(channel, language) or '').strip()
-                if not candidate_id or candidate_id in seen_ids:
-                    continue
-                seen_ids.add(candidate_id)
-                provider = self._get_tts_provider_by_id(candidate_id)
+                chain_fn = getattr(resolved_policy, 'provider_chain_for_language', None)
+                if callable(chain_fn):
+                    chain = parse_tts_provider_chain(chain_fn(channel, language))
+                else:
+                    chain = parse_tts_provider_chain(resolved_policy.provider_for_language(channel, language))
+                for candidate_id in chain:
+                    if not candidate_id or candidate_id in seen_ids:
+                        continue
+                    seen_ids.add(candidate_id)
+                    ordered_chain.append(candidate_id)
+            if ordered_chain:
+                provider = self._get_tts_provider_by_id(",".join(ordered_chain))
                 if provider is not None:
                     return provider
         if room is None or room.native_v2 is None:
@@ -149,19 +456,20 @@ class TogetherSpeechMethods:
     def _get_stt_provider(self) -> Any | None:
         provider_id = str(getattr(self, 'stt_provider_id', '') or '').strip()
         if provider_id:
-            provider = self._get_provider_by_id(provider_id)
-            return provider if callable(getattr(provider, 'get_text', None)) else None
+            return self._get_stt_provider_by_id(provider_id)
         getter = getattr(self.context, 'get_using_stt_provider', None)
         try:
             provider = getter() if callable(getter) else None
         except Exception:
             provider = None
-        return provider if callable(getattr(provider, 'get_text', None)) else None
+        if callable(getattr(provider, 'get_text', None)):
+            return provider
+        return self._get_cep_stt_provider()
 
     def _stt_unavailable_message(self) -> str:
         if str(getattr(self, 'stt_provider_id', '') or '').strip():
             return '选中的语音识别提供商当前不可用，请在陪伴小屋的「一起房间 → 语音链路」检查 STT 选择及提供商是否启用、加载成功。也可以先输入文字。'
-        return '当前房间未接通语音识别。请在陪伴小屋的「一起房间 → 语音链路」选择 STT 提供商，或启用 AstrBot 当前会话的默认 STT。也可以先输入文字。'
+        return '当前房间未接通语音识别。请在陪伴小屋的「一起房间 → 语音链路」选择 STT 提供商（支持 stepaudio_asr / deepseek_asr 等），或启用 AstrBot 当前会话的默认 STT。也可以先输入文字。'
 
     def _get_tts_provider(self) -> Any | None:
         provider = self._get_tts_provider_by_id(self.tts_provider_id)
@@ -184,6 +492,8 @@ class TogetherSpeechMethods:
         voice_language = str(config.get('voice_language') or '').strip().lower().replace('_', '-')
         if voice_language in {'ja', 'jp', 'japanese'} or voice_language.startswith('ja-'):
             return 'ja-JP'
+        if voice_language in {'ko', 'kr', 'korean'} or voice_language.startswith('ko-'):
+            return 'ko-KR'
         if voice_language in {'zh', 'cn', 'chinese'} or voice_language.startswith('zh-'):
             return 'zh-CN'
         if voice_language == 'en-gb':
@@ -196,26 +506,119 @@ class TogetherSpeechMethods:
     def _direct_voice_language(config: Any) -> tuple[str, str]:
         if not isinstance(config, dict) or config.get('available') is False:
             return ('', '')
-        voice_language = str(config.get('voice_language') or '').strip().lower()
-        browser_language = str(config.get('browser_language') or '').strip().lower()
-        aliases = {'ja': ('ja-JP', '日语'), 'jp': ('ja-JP', '日语'), 'japanese': ('ja-JP', '日语'), 'ja-jp': ('ja-JP', '日语'), 'en': ('en-US', '英语'), 'eng': ('en-US', '英语'), 'english': ('en-US', '英语'), 'en-us': ('en-US', '英语'), 'en-gb': ('en-GB', '英语')}
+        voice_language = str(config.get('voice_language') or '').strip().lower().replace('_', '-')
+        browser_language = str(config.get('browser_language') or '').strip().lower().replace('_', '-')
+        aliases = {
+            'ja': ('ja-JP', '日语'), 'jp': ('ja-JP', '日语'), 'japanese': ('ja-JP', '日语'), 'ja-jp': ('ja-JP', '日语'),
+            'en': ('en-US', '英语'), 'eng': ('en-US', '英语'), 'english': ('en-US', '英语'), 'en-us': ('en-US', '英语'), 'en-gb': ('en-GB', '英语'),
+            'ko': ('ko-KR', '韩语'), 'kr': ('ko-KR', '韩语'), 'korean': ('ko-KR', '韩语'), 'ko-kr': ('ko-KR', '韩语'),
+        }
         direct = aliases.get(voice_language)
         if direct:
             return direct
         if browser_language.startswith('ja'):
             return ('ja-JP', '日语')
+        if browser_language.startswith('ko'):
+            return ('ko-KR', '韩语')
         if browser_language.startswith('en'):
             return ('en-GB', '英语') if browser_language.startswith('en-gb') else ('en-US', '英语')
         return ('', '')
 
-    def _call_direct_speech_prompt(self, room: RoomSession) -> str:
+    def _voice_extra_prompt_for_target(self, policy: Any, target_lang: str) -> str:
+        if policy is None or not target_lang:
+            return ''
+        policy_lang = self._normalize_call_tts_language(getattr(policy, 'language', ''))
+        if policy_lang != target_lang:
+            return ''
+        extra = str(getattr(policy, 'extra_prompt', '') or '').strip()
+        return extra[:1200] if extra else ''
+
+    def _call_direct_speech_prompt(self, room: RoomSession, *, voice_policy: Any=_VOICE_POLICY_UNSET) -> str:
         if room.mode != 'call' or not room.call_active or not getattr(self, 'direct_multilingual_tts', True):
             return ''
-        voice_config = self._room_voice_config(room)
-        language_code, language_label = self._direct_voice_language(voice_config)
+        resolved_policy = self._companion_voice_policy(room) if voice_policy is _VOICE_POLICY_UNSET else voice_policy
+        target_lang = self._effective_room_tts_language(room, policy=resolved_policy)
+        if not target_lang:
+            return ''
+        if target_lang == 'zh':
+            return '当前语音通话 TTS 目标语种为中文（zh-CN），请直接输出自然中文口语正文，不要输出 <pc_tts> 或外语语音标签。'
+        language_code, language_label = self._direct_voice_language({'voice_language': target_lang})
         if not language_code:
             return ''
-        return CALL_DIRECT_SPEECH_PROMPT.format(language_code=language_code, language_label=language_label, fallback='系统会保留正文并按当前语音能力处理' if room.native_v2 is not None else '系统会自动回退到原有语种转换链路')
+        prompt = CALL_DIRECT_SPEECH_PROMPT.format(
+            language_code=language_code,
+            language_label=language_label,
+            fallback='系统会保留正文并按当前语音能力转换朗读' if room.native_v2 is not None else '系统会自动回退到原有语种转换链路',
+        )
+        extra = self._voice_extra_prompt_for_target(resolved_policy, target_lang)
+        if extra:
+            prompt += f'\n\n语音发音与语气补充规范（适用于 <pc_tts> 内的{language_label}台词）：\n{extra}'
+        return prompt
+
+    def _call_proactive_language_prompt(self, room: RoomSession, *, voice_policy: Any=_VOICE_POLICY_UNSET) -> str:
+        if room.mode != 'call' or not room.call_active:
+            return ''
+        resolved_policy = self._companion_voice_policy(room) if voice_policy is _VOICE_POLICY_UNSET else voice_policy
+        target_lang = self._effective_room_tts_language(room, policy=resolved_policy)
+        if target_lang not in {'ja', 'en', 'ko'}:
+            return ''
+        language_code, language_label = _TTS_LANGUAGE_META[target_lang]
+        prompt = CALL_PROACTIVE_FOREIGN_ADDENDUM.format(language_label=language_label, language_code=language_code)
+        extra = self._voice_extra_prompt_for_target(resolved_policy, target_lang)
+        if extra:
+            prompt += f'\nspoken_utterance 请同时遵循以下发音与语气规范：\n{extra}'
+        return prompt
+
+    async def _prepare_call_spoken_text(
+        self, room: RoomSession, text: str, *, target_lang: str, policy: Any,
+    ) -> str:
+        if (room.mode == 'call' and target_lang
+                and self._detect_tts_script_language(text) != target_lang):
+            return await self._translate_spoken_for_tts(room, text, target_lang=target_lang, policy=policy) or text
+        return text
+
+    async def _translate_spoken_for_tts(self, room: RoomSession, text: str, *, target_lang: str, policy: Any=None) -> str:
+        """Convert plain spoken text into the target TTS language when the model did not emit it directly."""
+        source = str(text or '').strip()
+        if not source or target_lang not in _TTS_LANGUAGE_META:
+            return source
+        chat_getter = getattr(self, '_room_chat_provider', None)
+        tracker = getattr(self, '_tracked_text_chat', None)
+        if not callable(chat_getter) or not callable(tracker):
+            return source
+        provider = chat_getter(room)
+        if provider is None or not callable(getattr(provider, 'text_chat', None)):
+            return source
+        language_code, language_label = _TTS_LANGUAGE_META[target_lang]
+        sys_prompt = TTS_TRANSLATE_SPEECH_PROMPT.format(language_label=language_label, language_code=language_code)
+        extra = self._voice_extra_prompt_for_target(policy, target_lang)
+        if extra:
+            sys_prompt += f'\n\n请遵循以下发音与表演标签规范：\n{extra}'
+        try:
+            response = await tracker(
+                provider,
+                task='together_tts_translate',
+                prompt=source,
+                contexts=[],
+                system_prompt=sys_prompt,
+                timeout=20,
+            )
+            raw = str(getattr(response, 'completion_text', '') or '').strip()
+            cleaner = getattr(self, '_clean_model_text', None)
+            if callable(cleaner):
+                raw = cleaner(raw)
+            spoken_part, _visible_part = self._split_tts_payload(raw)
+            converted = re.sub(r'\s+', ' ', spoken_part or raw).strip()[:1200]
+            if converted:
+                logger.info('[TogetherCompanion] TTS 目标语种兜底转换完成: room=%s target=%s src_chars=%s dst_chars=%s',
+                            room.room_id[:10], target_lang, len(source), len(converted))
+                return converted
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning('[TogetherCompanion] TTS 目标语种兜底转换失败，回退原文: room=%s target=%s error=%s',
+                           room.room_id[:10], target_lang, _single_line(exc, 160))
+        return source
 
     async def _correct_stt_and_reply(self, room: RoomSession, text: str, *, source: str, alternatives: list[str] | None=None, image_data_url: str='', utterance_id: str='', speaker_label: str='') -> None:
         await self.send_room_payload(room, {'type': 'status', 'state': 'transcribing', 'text': '正在校对'})
@@ -469,18 +872,33 @@ class TogetherSpeechMethods:
                 self._ffmpeg_missing_warned = True
                 logger.warning('[TogetherCompanion] 未找到 FFmpeg，将把原始音频直接交给 STT Provider，识别可能失败')
             return source_path
-        process = await asyncio.create_subprocess_exec(str(ffmpeg), '-hide_banner', '-loglevel', 'error', '-y', '-i', str(source_path), '-ac', '1', '-ar', '16000', '-c:a', 'pcm_s16le', str(wav_path), stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        from ...subprocess_kit import run_managed_subprocess_async
+
         try:
-            _, stderr = await asyncio.wait_for(process.communicate(), timeout=60)
+            outcome = await run_managed_subprocess_async(
+                str(ffmpeg),
+                '-nostdin',
+                '-hide_banner',
+                '-loglevel',
+                'error',
+                '-y',
+                '-i',
+                str(source_path),
+                '-ac',
+                '1',
+                '-ar',
+                '16000',
+                '-c:a',
+                'pcm_s16le',
+                str(wav_path),
+                timeout=60.0,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+                host_job_attacher=attach_process_to_host_job,
+            )
         except (asyncio.TimeoutError, asyncio.CancelledError):
-            if process.returncode is None:
-                process.kill()
-                try:
-                    await asyncio.wait_for(process.wait(), timeout=5)
-                except asyncio.TimeoutError:
-                    pass
             raise
-        if process.returncode != 0 or not wav_path.is_file():
-            detail = stderr.decode('utf-8', errors='replace')[-300:]
+        if outcome.returncode != 0 or not wav_path.is_file():
+            detail = outcome.stderr.decode('utf-8', errors='replace')[-300:]
             raise RuntimeError(f'音频格式转换失败: {_single_line(detail, 300)}')
         return wav_path

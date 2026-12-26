@@ -228,6 +228,148 @@ class FakeHttpCase(unittest.IsolatedAsyncioTestCase):
 # --------------------------------------------------------------------------- #
 
 class EndpointClassificationTests(FakeHttpCase):
+    async def test_gateway_submission_can_share_the_download_proxy(self):
+        image_url = "https://cdn.example.test/image.png"
+        payload = json.dumps({"data": [{"url": image_url}]}).encode("utf-8")
+        self.http.reply(generate_url(), FakeResponse(payload))
+        self.http.reply(image_url, FakeResponse(PNG_BYTES))
+        proxy = "http://localhost:7890"
+
+        for submit_via_proxy in (False, True):
+            self.http.calls.clear()
+            network = {"download_proxy": proxy}
+            if submit_via_proxy:
+                network["proxy_api_requests"] = True
+            backend = output_routing.OnlineImageBackend(endpoint(), network)
+            result = await backend.execute(invocation(), (), lambda: None)
+
+            self.assertEqual(result.images, (PNG_BYTES,))
+            submit, download = self.http.calls
+            self.assertEqual(submit["kwargs"].get("proxy"), proxy if submit_via_proxy else None)
+            self.assertEqual(download["kwargs"].get("proxy"), proxy)
+            self.assertNotIn("headers", download["kwargs"])
+
+    async def test_compatible_gateway_accepts_image_result_aliases(self):
+        image_url = "https://cdn.example.test/image.png"
+        image_b64 = base64.b64encode(PNG_BYTES).decode("ascii").rstrip("=")
+        image_data_url = "data:image/png;base64," + image_b64
+        self.http.reply(image_url, FakeResponse(PNG_BYTES))
+        for payload in (
+            {"data": [{"b64": image_b64}]},
+            {"data": [{"image_base64": image_b64}]},
+            {"data": [{"base64": image_b64}]},
+            {"data": [{"url": image_data_url}]},
+            {"data": [{"image_url": {"url": image_url}}]},
+            {"data": {"image_urls": [image_url]}},
+            {"results": {"images": [image_data_url]}},
+            {"output": [{"type": "image_generation_call", "result": image_b64}]},
+        ):
+            with self.subTest(shape=tuple(payload)):
+                self.http.reply(generate_url(), FakeResponse(json.dumps(payload).encode("utf-8")))
+                result = await self.run_online(endpoint())
+                self.assertEqual(result.images, (PNG_BYTES,))
+
+    async def test_compatible_gateway_sse_preserves_complete_image_before_metadata(self):
+        image_b64 = base64.b64encode(PNG_BYTES).decode("ascii").rstrip("=")
+        stream = (
+            'event: image_generation.partial_image\r\ndata: {"b64_json":"YWJj"}\r\n\r\n'
+            'event: image_generation.completed\r\ndata: {"data":[\r\n'
+            f'data: {{"b64_json":"{image_b64}"}}]}}\r\n\r\n'
+            'data: {"usage":{"output_tokens":10}}\r\n\r\n'
+            'data: [DONE]\r\n'
+        )
+        self.http.reply(generate_url(), FakeResponse(
+            stream.encode("utf-8"), headers={"Content-Type": "text/event-stream"},
+        ))
+
+        result = await self.run_online(endpoint())
+        self.assertEqual(result.images, (PNG_BYTES,))
+        self.assertEqual(len(self.http.posts()), 1)
+
+    async def test_preview_error_and_non_image_metadata_do_not_trigger_download(self):
+        link = "https://cdn.example.test/metadata.json"
+        stream = (
+            'event: image_generation.completed\ndata: {"b64_json":"YWJj"}\n\n'
+            'event: error\ndata: {"message":"upstream returned an error"}\n'
+        )
+        for body in (
+            {"status": "processing", "data": [{"url": link}]},
+            {"error": {"message": "upstream returned an error"}, "data": [{"url": link}]},
+            {"url": link},
+            {"results": [{"url": link}]},
+            {"output": [{"type": "input_image", "image_url": link}]},
+            {"data": [{"type": "input_image", "url": link}]},
+            {"data": [{"type": "image_generation.partial_image", "b64_json": "YWJj"}]},
+            'event: image_generation.partial_image\ndata: {"b64_json":"YWJj"}\n',
+            stream,
+        ):
+            with self.subTest(shape=tuple(body) if isinstance(body, dict) else "sse"):
+                self.http.calls.clear()
+                raw = (json.dumps(body) if isinstance(body, dict) else body).encode("utf-8")
+                self.http.reply(generate_url(), FakeResponse(raw))
+                with self.assertRaises(NativeImageError) as caught:
+                    await self.run_online(endpoint())
+                self.assertEqual(caught.exception.diagnostics[0]["reason"], "image_entries_missing")
+                self.assertEqual([call["method"] for call in self.http.calls], ["POST"])
+
+    async def test_successful_http_unparsable_body_keeps_only_redacted_shape_diagnostics(self):
+        config = endpoint()
+        response_body = b"data: [private prompt and base64 must not be recorded]"
+        self.http.reply(generate_url(), FakeResponse(
+            response_body,
+            status=200,
+            headers={"Content-Type": "text/event-stream; charset=utf-8"},
+        ))
+
+        with self.assertRaises(NativeImageError) as caught:
+            await self.run_online(config)
+
+        failure = caught.exception
+        diagnostic = failure.diagnostics[0]
+        self.assertEqual(failure.code, "backend_result_unconfirmed")
+        self.assertTrue(failure.unconfirmed)
+        self.assertEqual(diagnostic["status"], 200)
+        self.assertEqual(diagnostic["reason"], "unparsable_body")
+        self.assertIn("ct=text/event-stream", diagnostic["detail"])
+        self.assertIn("len=", diagnostic["detail"])
+        self.assertIn("path=/v1/images/generations", diagnostic["detail"])
+        self.assertNotIn(response_body.decode("utf-8"), diagnostic["detail"])
+        self.assertNotIn(API_KEY, diagnostic["detail"])
+        self.assertNotIn(CUSTOM_HEADER_PROMPT, diagnostic["detail"])
+
+    async def test_successful_http_missing_image_shape_reports_keys_without_values(self):
+        config = endpoint()
+        secret = "provider response must stay private"
+        raw = json.dumps({"images": [], "debug": secret}).encode("utf-8")
+        self.http.reply(generate_url(), FakeResponse(
+            raw,
+            headers={"Content-Type": "application/json"},
+        ))
+
+        with self.assertRaises(NativeImageError) as caught:
+            await self.run_online(config)
+
+        diagnostic = caught.exception.diagnostics[0]
+        self.assertEqual(diagnostic["reason"], "image_entries_missing")
+        self.assertIn('"images"', diagnostic["detail"])
+        self.assertIn("entries_type=list", diagnostic["detail"])
+        self.assertIn("entries_count=0", diagnostic["detail"])
+        self.assertNotIn(secret, diagnostic["detail"])
+
+    async def test_successful_http_non_object_image_entry_is_diagnostic(self):
+        self.http.reply(generate_url(), FakeResponse(
+            json.dumps({"data": ["private-provider-entry"]}).encode("utf-8"),
+        ))
+
+        with self.assertRaises(NativeImageError) as caught:
+            await self.run_online(endpoint())
+
+        diagnostic = caught.exception.diagnostics[0]
+        self.assertEqual(diagnostic["reason"], "image_entry_invalid")
+        self.assertIn("entries_type=list", diagnostic["detail"])
+        self.assertIn("entries_count=1", diagnostic["detail"])
+        self.assertNotIn("private-provider-entry", diagnostic["detail"])
+
     async def test_account_statuses_are_definitive_and_never_switchable(self):
         # Round 3 moved endpoint-scoped 4xx (400 request shape, 403 entitlement,
         # 413 payload, 422 schema) to the switchable set; 401/402 stay global.
@@ -854,6 +996,49 @@ class DashboardReceiptTests(FakeHttpCase):
         self.assertEqual(second["status"], "failed")
         self.assertEqual(second["operation_id"], first["operation_id"])
         self.assertEqual(len(self.http.posts()), 1)
+
+    async def test_dashboard_redacts_secrets_across_4xx_and_5xx_diagnostics(self):
+        cases = [
+            (402, "payment_required", "account", f"balance empty for {API_KEY}"),
+            (403, "forbidden", "endpoint", f"group denied header {WORKSPACE_SECRET}"),
+            (404, "endpoint_not_found", "endpoint", "not found /v1/images/generations"),
+            (429, "rate_limited", "rate", "rate limit hit"),
+        ]
+        for idx, (code, reason, scope, msg) in enumerate(cases, start=1):
+            with self.subTest(status=code):
+                headers = {"Retry-After": "15"} if code == 429 else {}
+                self.http.reply(generate_url(), FakeResponse(openai_error(message=msg), status=code, headers=headers))
+                res = await self.api.test_output_endpoint("primary", f"op-diag-{idx}",
+                                                          before_dispatch=lambda: None)
+                self.assertEqual(res["status"], "failed")
+                diag = res["diagnostics"][0]
+                self.assertEqual(diag["status"], code)
+                self.assertEqual(diag["reason"], reason)
+                self.assertEqual(diag["scope"], scope)
+                if code == 429:
+                    self.assertEqual(res["error"], "backend_rate_limited")
+                    self.assertEqual(diag["retry_after"], "15")
+                else:
+                    self.assertEqual(res["error"], "native_endpoint_rejected")
+                serialized = json.dumps(res)
+                self.assertNotIn(API_KEY, serialized)
+                self.assertNotIn(WORKSPACE_SECRET, serialized)
+
+    async def test_owner_logs_redacted_warning_for_rejected_operation_diagnostics(self):
+        body = json.dumps({"error": {"message": f"bad key {API_KEY}", "code": "invalid_api_key"}}).encode()
+        self.http.reply(generate_url(), FakeResponse(body, status=401))
+
+        with self.assertLogs("astrbot_host.native_extensions.image_native.owner", level="WARNING") as captured:
+            result = await self.api.test_output_endpoint("primary", "op-log-1",
+                                                         before_dispatch=lambda: None)
+
+        self.assertEqual(result["status"], "failed")
+        joined = "\n".join(captured.output)
+        self.assertIn("native_endpoint_rejected", joined)
+        self.assertIn("401", joined)
+        self.assertIn("invalid_api_key", joined)
+        self.assertNotIn(API_KEY, joined)
+        self.assertNotIn(WORKSPACE_SECRET, joined)
 
 
 if __name__ == "__main__":

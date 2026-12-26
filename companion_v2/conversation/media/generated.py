@@ -12,7 +12,7 @@ from companion_v2.identity_policy.models import AuthenticatedHostPrincipal
 from companion_v2.sharing.models import ShareMaterial, ShareMaterialKind
 from companion_v2.sources.dependencies import key, link
 from companion_v2.sources.models import AssetRecord, GovernanceState, SourceRecord
-from companion_v2.storage.image_payloads import store_image
+from companion_v2.storage.image_payloads import PURGED_MARKER_PREFIX, is_purged_marker, store_image
 
 from .models import (
     CapturedImage, ImageDescriptor, PromptImage, check_manifest, fits_budget,
@@ -56,6 +56,9 @@ class GeneratedAlbumImage:
     parent: SourceRef | None = field(default=None, repr=False)
     origin_kind: str = "private"
     origin_scope_id: str = ""
+    # Exact provenance for maintenance. A hash only protects shared files.
+    native_artifact: dict | None = field(default=None, repr=False, compare=False)
+    external_key: str = field(default="", repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -219,6 +222,7 @@ class GeneratedImages:
         )
         want_channel_sources = normalized_kind in (None, "private", "group")
         want_qzone = normalized_kind in (None, "qzone") and normalized_scope is None
+        want_proactive = normalized_kind in (None, "proactive")
         sql_limit = max(128, limit * 2 + 8)
         rows = ()
         if want_legacy:
@@ -260,7 +264,7 @@ class GeneratedImages:
                 item = GeneratedAlbumImage(
                     "generated-image:" + row["invocation_id"] + ":" + str(image.descriptor.position),
                     row["created_at"], row["action"], image.descriptor,
-                    base64.b64decode(image.data_base64, validate=True),
+                    base64.b64decode(image.data_base64, validate=True), parent=image.parent,
                     origin_kind=context_kind, origin_scope_id=context_scope_id)
                 if before is not None and (item.created_at, row["invocation_id"], image.descriptor.position) >= (
                         before["created_at"], before["invocation_id"], before["position"]):
@@ -273,6 +277,10 @@ class GeneratedImages:
         if want_qzone:
             from . import qzone_generated_album
             items.extend(qzone_generated_album.page(self, context, before=before, limit=limit))
+        if want_proactive:
+            from . import proactive_generated_album
+            items.extend(proactive_generated_album.page(
+                self, context, before=before, limit=limit, origin_scope_id=normalized_scope))
         items.sort(key=lambda item: (item.created_at, self._album_tiebreaker(item), item.descriptor.position),
                     reverse=True)
         more = len(items) > limit or len(rows) == sql_limit or native_more or external_more
@@ -308,7 +316,7 @@ class GeneratedImages:
                     continue
                 reference = self.reference(row, context)
                 payload_rows = self.runtime.read_all(
-                    """SELECT p.position FROM conversation_image_payloads p
+                    """SELECT p.position, substr(p.content, 1, ?) AS content FROM conversation_image_payloads p
                        JOIN sources ps
                          ON ps.source_id = p.parent_id
                         AND ps.lineage_id = p.parent_lineage
@@ -325,9 +333,11 @@ class GeneratedImages:
                         AND a.asset_revision = p.asset_revision
                         AND a.state = 'active'
                        WHERE p.parent_id = ? AND p.parent_lineage = ? AND p.parent_revision = ?""",
-                    key(reference),
+                    (len(PURGED_MARKER_PREFIX), *key(reference)),
                 )
                 for payload_row in payload_rows:
+                    if is_purged_marker(payload_row["content"]):
+                        continue
                     image_id = f"generated-image:{row['invocation_id']}:{payload_row['position']}"
                     if image_id not in hidden:
                         seen_ids.add(image_id)
@@ -350,7 +360,12 @@ class GeneratedImages:
         if normalized_kind in (None, "qzone") and normalized_scope is None:
             from . import qzone_generated_album
             qzone_total = qzone_generated_album.count(self, context, hidden_ids=hidden)
-        return len(seen_ids) + qzone_total
+        proactive_total = 0
+        if normalized_kind in (None, "proactive"):
+            from . import proactive_generated_album
+            proactive_total = proactive_generated_album.count(
+                self, context, hidden_ids=hidden, origin_scope_id=normalized_scope)
+        return len(seen_ids) + qzone_total + proactive_total
 
     def observability_page(self, context, at, *, limit=20):
         """Read safe image invocation outcomes for the exact selected private route."""
@@ -415,6 +430,12 @@ class GeneratedImages:
             from .qzone_generated_album import INVOCATION_PREFIX, image as qzone_image
             if invocation_id.startswith(INVOCATION_PREFIX):
                 return qzone_image(self, context, invocation_id, position)
+        from .proactive_generated_album import (
+            INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
+            image as proactive_image,
+        )
+        if invocation_id.startswith(PROACTIVE_INVOCATION_PREFIX):
+            return proactive_image(self, context, invocation_id, position)
         row = self.runtime.read_one(
             """SELECT i.invocation_id, i.batch_id, i.action, i.created_at
                FROM extension_tool_invocations i JOIN conversation_batches b ON b.batch_id=i.batch_id
@@ -428,7 +449,7 @@ class GeneratedImages:
             if image.parent.source_id == reference.source_id and image.descriptor.position == position:
                 return GeneratedAlbumImage(
                     image_id, row["created_at"], row["action"], image.descriptor,
-                    base64.b64decode(image.data_base64, validate=True),
+                    base64.b64decode(image.data_base64, validate=True), parent=image.parent,
                     origin_kind=context.scope.kind.value, origin_scope_id=context.scope.native_scope_id)
         raise TaskError("generated_image_missing", "the selected album image is no longer available")
 
@@ -458,6 +479,12 @@ class GeneratedImages:
         from .qzone_generated_album import INVOCATION_PREFIX, prompt_excerpt as qzone_prompt_excerpt
         if invocation_id.startswith(INVOCATION_PREFIX):
             return qzone_prompt_excerpt(self, context, invocation_id, max_chars=max_chars)
+        from .proactive_generated_album import (
+            INVOCATION_PREFIX as PROACTIVE_INVOCATION_PREFIX,
+            prompt_excerpt as proactive_prompt_excerpt,
+        )
+        if invocation_id.startswith(PROACTIVE_INVOCATION_PREFIX):
+            return proactive_prompt_excerpt(self, context, invocation_id, max_chars=max_chars)
         raw_args = ""
         row = self.runtime.read_one(
             """SELECT i.arguments_json FROM extension_tool_invocations i

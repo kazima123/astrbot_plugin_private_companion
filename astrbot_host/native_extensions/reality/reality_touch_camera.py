@@ -15,26 +15,24 @@ from pathlib import Path
 from typing import Any
 
 from astrbot.api import logger
+from astrbot_host.live_provider_catalog import (
+    get_live_provider,
+    list_live_text_providers,
+    provider_id_of,
+    provider_supports_modality,
+)
 from companion_v2.execution.models import TaskError
 
 from .helpers import _now_ts, _safe_float, _safe_int, _single_line
 
 
 _CV2_IMPORT_LOCK = threading.RLock()
-# The selected vision endpoint can be closed or retired independently of this
-# plugin (InvalidEndpoint.ClosedEndpoint). Keep the configured provider first,
-# then try other explicitly-image-capable providers before returning "看不清".
-_CAMERA_VISION_FALLBACK_IDS = (
-    "deepseek/deepseek-v4-flash-vision-exp",
-    "qhaigc/gemini-3-flash-preview",
-    "google_gemini/gemini-3.7-flash",
-)
 
 
 class RealityTouchCameraMixin:
     """Provide a privacy-bounded, single-frame camera capability."""
 
-    reality_touch_camera_vision_fallback_ids = _CAMERA_VISION_FALLBACK_IDS
+    reality_touch_camera_vision_fallback_ids: tuple[str, ...] = ()
 
     _REALITY_TOUCH_CAMERA_CONSENT_VERSION = 1
     _REALITY_TOUCH_CAMERA_CAPABILITY = "camera_single_frame"
@@ -96,11 +94,13 @@ class RealityTouchCameraMixin:
         return consent if isinstance(consent, dict) else {}
 
     def _reality_touch_camera_consented(self, user: dict[str, Any]) -> bool:
-        # 管理员默认可用：摄像头不再要求该用户单独确认。
-        user_id = _single_line(user.get("user_id"), 120)
-        if user_id and self._is_configured_admin_user_id(user_id):
-            return True
         consent = self._reality_touch_camera_consent(user)
+        if consent.get("confirmed") is False:
+            return False
+        # 额外授权名单只允许发起确认。宿主管理员沿用默认授权，显式撤销优先。
+        user_id = _single_line(user.get("user_id"), 120)
+        if user_id and self._host_identity(user_id).get("is_admin"):
+            return True
         capabilities = consent.get("granted_capabilities")
         return (
             consent.get("confirmed") is True
@@ -142,45 +142,12 @@ class RealityTouchCameraMixin:
         text: Any,
         *,
         allow_implicit_self_observation: bool = False,
+        turn_intent_bundle: Any = None,
     ) -> bool:
-        compact = re.sub(r"\s+", "", str(text or "")).casefold()
-        if not compact:
-            return False
-        camera_named = bool(re.search(r"(?:摄像头|相机|camera|webcam)", compact, flags=re.I))
-        observation_request = bool(
-            re.search(
-                r"(?:看(?:看|一下|下)?|瞧(?:瞧|一下)?|检查|确认|判断|拍(?:一张|一下)?)",
-                compact,
-                flags=re.I,
-            )
-        )
-        if camera_named and observation_request:
-            return True
-        if not allow_implicit_self_observation:
-            return False
-        return bool(
-            re.search(
-                r"(?:看(?:看|一下|下)?|瞧(?:瞧|一下)?)(?:我|下我|一下我)"
-                r"(?:现在|有没有|是否|在不在|在干|在做|在吃|吃|喝|睡|忙)",
-                compact,
-                flags=re.I,
-            )
-        )
+        del allow_implicit_self_observation
+        from ..reality_camera import explicit_camera_request
 
-    @staticmethod
-    def _reality_touch_camera_followup_request_matches(text: Any) -> bool:
-        compact = re.sub(r"[\s，,。.!！?？;；:：、]+", "", str(text or "")).casefold()
-        if not compact or len(compact) > 16:
-            return False
-        return bool(
-            re.fullmatch(
-                r"(?:那|好|行|可以)?(?:这次)?(?:再|重新)"
-                r"(?:试(?:试|一下|一次)?|看(?:看|一下|一次)?|瞧(?:瞧|一下)?|拍(?:一下|一张|一次)?)"
-                r"(?:吧|呢|可以吗|行吗)?",
-                compact,
-                flags=re.I,
-            )
-        )
+        return explicit_camera_request(text, turn_intent_bundle=turn_intent_bundle)
 
     @staticmethod
     def _reality_touch_camera_continuation_key(session_key: Any, user_id: Any) -> str:
@@ -293,11 +260,10 @@ class RealityTouchCameraMixin:
             self._save_data_sync()
             return "现实触及摄像头独立授权已记录。当前仅允许按明确任务读取单帧，默认不保存原图。", False
         if compact in {"撤销摄像头授权", "撤销摄像头确认", "取消摄像头授权", "关闭摄像头授权"}:
-            user.pop("reality_touch_camera_consent", None)
+            self._revoke_camera_consent(user)
             pending = user.get("reality_touch_pending_consent")
             if isinstance(pending, dict) and pending.get("capability") == self._REALITY_TOUCH_CAMERA_CAPABILITY:
                 user.pop("reality_touch_pending_consent", None)
-            self._reality_touch_camera_policy(user)["enabled"] = False
             self._save_data_sync()
             return "已撤销现实触及摄像头授权；本机音频授权不受影响。", False
         if compact in {"摄像头状态", "查看摄像头", "查看摄像头状态"}:
@@ -320,6 +286,10 @@ class RealityTouchCameraMixin:
                     "purpose": purpose,
                 }
         return None
+
+    def _revoke_camera_consent(self, user: dict[str, Any]) -> None:
+        user["reality_touch_camera_consent"] = {"confirmed": False}
+        self._reality_touch_camera_policy(user)["enabled"] = False
 
     @staticmethod
     def _reality_touch_camera_policy(user: dict[str, Any]) -> dict[str, Any]:
@@ -802,21 +772,51 @@ class RealityTouchCameraMixin:
         jpeg_bytes = frame.get("jpeg_bytes")
         if not isinstance(jpeg_bytes, (bytes, bytearray)) or not jpeg_bytes:
             return fallback
-        getter = getattr(getattr(self, "context", None), "get_provider_by_id", None)
-        if not callable(getter):
+        context = getattr(self, "context", None)
+        if context is None:
             return fallback
         configured = _single_line(getattr(self, "plugin_vision_provider_id", ""), 160)
-        route = {}
+        route_ids: list[str] = []
         integration = getattr(getattr(self, "controller", None), "integration", None)
         resolver = getattr(integration, "reality_model_route", None)
-        if user_id and callable(resolver):
-            route = resolver(user_id, "screen.interpretation") or {}
+        task_resolver = getattr(integration, "task_model_route", None)
+        def _extend_route_ids(route_obj: Any) -> None:
+            if not isinstance(route_obj, dict):
+                return
+            primary_pid = _single_line(route_obj.get("provider"), 160)
+            if primary_pid:
+                route_ids.append(primary_pid)
+            fb_seq = route_obj.get("fallbacks")
+            if isinstance(fb_seq, (list, tuple)):
+                for item in fb_seq:
+                    pid = _single_line(item, 160)
+                    if pid:
+                        route_ids.append(pid)
+            fb_raw = str(route_obj.get("fallback") or "").strip()
+            if fb_raw:
+                for part in fb_raw.replace("，", ",").replace(";", ",").replace("；", ",").replace("\n", ",").split(","):
+                    pid = _single_line(part, 160)
+                    if pid:
+                        route_ids.append(pid)
+
+        if user_id:
+            if callable(resolver):
+                for kind in ("screen.interpretation", "conversation.image_narration", "conversation.context_image_caption"):
+                    _extend_route_ids(resolver(user_id, kind) or {})
+            elif callable(task_resolver):
+                for kind in ("screen.interpretation", "conversation.image_narration", "conversation.context_image_caption"):
+                    _extend_route_ids(task_resolver(user_id, kind) or {})
         fallbacks = getattr(self, "reality_touch_camera_vision_fallback_ids", ()) or ()
+        live_image_ids = [
+            provider_id_of(item)
+            for item in list_live_text_providers(context)
+            if callable(getattr(item, "text_chat", None)) and provider_supports_modality(item, "image")
+        ]
         preferred = (
-            _single_line(route.get("provider"), 160),
-            _single_line(route.get("fallback"), 160),
+            *route_ids,
             configured,
             *fallbacks,
+            *live_image_ids,
         )
         candidates = tuple(dict.fromkeys(item for item in preferred if _single_line(item, 160)))
         if not candidates:
@@ -849,12 +849,19 @@ class RealityTouchCameraMixin:
         data_url = "data:image/jpeg;base64," + base64.b64encode(bytes(jpeg_bytes)).decode("ascii")
         supports_image = getattr(self, "_provider_supports_image", None)
         for provider_id in candidates:
-            provider = getter(provider_id)
-            if provider is None or (callable(supports_image) and not supports_image(provider)):
+            provider = get_live_provider(context, provider_id, kind="text")
+            if provider is None or not callable(getattr(provider, "text_chat", None)):
+                continue
+            if callable(supports_image):
+                if not supports_image(provider):
+                    continue
+            elif not provider_supports_modality(provider, "image"):
                 continue
             started = time.time()
             try:
-                call = provider.text_chat(prompt=prompt, image_urls=[data_url], max_tokens=420)
+                from astrbot_host.aux_llm import safe_aux_text_chat
+
+                call = safe_aux_text_chat(provider, prompt=prompt, image_urls=[data_url], max_tokens=420)
                 timeout = _safe_int(getattr(self, "reality_touch_camera_analysis_timeout_seconds", 25), 25, 5, 90)
                 result = await asyncio.wait_for(call, timeout=timeout)
                 completion = str(getattr(result, "completion_text", result) or "").strip()

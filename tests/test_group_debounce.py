@@ -139,7 +139,7 @@ class GroupCandidateDebounceTests(unittest.TestCase):
             admission=NS(native_participation_history=Mock(return_value=(
                 (earlier, fragment, latest), ()))),
             messages=NS(timezone_name="Asia/Shanghai"),
-            behavior=NS(instruction=Mock(return_value="")),
+            behavior=NS(prompt_data=Mock(return_value={})),
             _interjection_policy=Mock(return_value=NS(address_words=())))
         context = NS(actor=NS(principal=NS(native_account_id="200")))
         native_input = NS(at=at, instruction="", text="小星\n帮我看看",
@@ -162,8 +162,9 @@ class GroupCandidateDebounceTests(unittest.TestCase):
             observed = entered[3]
             self.assertEqual([item["event_id"] for item in observed.call_args.kwargs["items"]],
                              ["other", "latest"])
-            self.assertIn("[speaker_id=201] 之前的话", turn["instruction"])
-            self.assertNotIn("[speaker_id=200] 小星", turn["instruction"])
+            self.assertIn("(*201)] 之前的话", turn["instruction"])
+            self.assertNotIn("(*200)] 小星", turn["instruction"])
+            self.assertNotIn("[speaker_id=", turn["instruction"])
             self.assertIn("这些片段是一次表达", turn["instruction"])
         finally:
             for item in reversed(patches):

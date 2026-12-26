@@ -40,9 +40,9 @@ THEME_SELECTORS = {
     'contrast': "高对比",
 }
 
+# 颜色与圆角几何已正交解耦：主题皮肤只管标题字体与画布纹理，圆角由单一 --r-* / data-radius 统一控制。
 SKIN_PROFILE = {
     "--skin-heading-font", "--skin-canvas-pattern", "--skin-canvas-size",
-    "--skin-r-2xs", "--skin-r-xs", "--skin-r-sm", "--skin-r-md", "--skin-r-lg", "--skin-r-xl",
 }
 
 # 样式表里不属于任何具体主题块的辅助声明（尺寸、组件令牌等）。
@@ -54,7 +54,7 @@ DECLARATION = re.compile(r"--([a-z0-9-]+)\s*:")
 # 已清零的文件刻意不出现在这里：一旦有人加回硬编码色值，基数 0 立刻报警。
 # 每迁移一个文件就把它删掉。人数看得见，债才还得动。
 HARDCODED_BASELINE = {
-    "styles.css": 271,          # 外壳 + 未迁移旧页面的共用样式，最大一块，留到最后
+    "styles.css": 264,          # 外壳 + 未迁移旧页面的共用样式，最大一块，留到最后
     "shell.css": 2,
     "contact-page.css": 1,
     # 缓存分析图的数据序列色（绿/青/紫/金四色）。它们是图表数据编码，
@@ -69,7 +69,7 @@ HARDCODED_BASELINE = {
 # 生成物：bundle.css 是 css-sources.json 按序拼接的产物，里面的色值是从源
 # 文件复制的副本。要抓的问题在源文件上（上面那张表），对拼接产物再数一遍
 # 只会让同一个数字翻倍，且永远无法归零。
-GENERATED_STYLESHEETS = {"bundle.css"}
+GENERATED_STYLESHEETS = {"bundle.css", "home-bundle.css", "subpages-bundle.css"}
 
 # tokens.css 本身是色值的唯一来源，不参与第 4 条。
 # tokens-bridge.css 只做旧变量名桥接，它的色值引用都指向令牌，同样豁免。

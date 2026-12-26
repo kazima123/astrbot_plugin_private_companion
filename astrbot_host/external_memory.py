@@ -7,6 +7,13 @@ import logging
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
 )
+from companion_v2.capabilities.memory_push import (
+    build_daily_outfit_push_record,
+    build_generated_photo_push_record,
+    build_qzone_life_post_push_record,
+    push_memory,
+)
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
@@ -15,15 +22,19 @@ logger = logging.getLogger(__name__)
 SOURCE_PLUGIN = "astrbot_plugin_private_companion"
 
 
-def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400):
+def memory_read_request(context, *, purpose, query="", limit=8, max_chars=2400, turn_intent_bundle=None):
     if (context.scope.kind is not ScopeKind.PRIVATE
             or context.audience.recipients != (context.actor.subject,)):
         raise TaskError("memory_private_context_required", "external recall requires the original private audience")
     # Use the same serialized identities as the core; native user, bot, account,
     # persona and window identifiers must never be inferred from a query string.
-    return {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
-            "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
-            "context": memory_context_document(context)}
+    payload = {"schema": PROVIDER_API_VERSION, "source_plugin": SOURCE_PLUGIN,
+               "purpose": purpose, "query": query, "limit": limit, "max_chars": max_chars,
+               "context": memory_context_document(context)}
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle:
+        payload["laya_turn_bundle"] = bundle.memory_bridge_payload()
+    return payload
 
 
 def authorize_memory_request(application, context, registry, entry, request):
@@ -45,7 +56,8 @@ def validate_memory_request(registry, request):
 
 
 async def _read_external_memory(native_context, application, context, *, query="", purpose="recall",
-                                respect_model_memory_owner=True, limit=None, max_chars=None):
+                                respect_model_memory_owner=True, limit=None, max_chars=None,
+                                turn_intent_bundle=None):
     registry = memory_provider_registry(native_context)
     if registry is None or context.scope.kind is not ScopeKind.PRIVATE:
         return None
@@ -72,9 +84,16 @@ async def _read_external_memory(native_context, application, context, *, query="
         effective_chars = policy.context_chars if max_chars is None else int(max_chars)
         if effective_limit <= 0 or effective_chars <= 0:
             return None
+        raw_query = str(query or "")
+        if policy.query_chars <= 0:
+            bounded_query = ""
+        elif respect_model_memory_owner:
+            bounded_query = raw_query[-policy.query_chars:]
+        else:
+            bounded_query = raw_query[:policy.query_chars]
         request = memory_read_request(context, purpose=purpose,
-            query=str(query or "")[-policy.query_chars:],
-            limit=effective_limit, max_chars=effective_chars)
+            query=bounded_query,
+            limit=effective_limit, max_chars=effective_chars, turn_intent_bundle=turn_intent_bundle)
         request = authorize_memory_request(application, context, registry, entry, request)
         result = await registry.invoke(entry, "read", request)
         validate_memory_request(registry, request)
@@ -107,20 +126,83 @@ async def _read_external_memory(native_context, application, context, *, query="
         return None
 
 
-async def prepare_external_memory(native_context, application, context, native_input):
+async def prepare_external_memory(native_context, application, context, native_input, *, turn_intent_bundle=None):
     """Foreground core-reply external memory recall (defers to handles_model_memory=True)."""
     return await _read_external_memory(
         native_context, application, context,
         query=str(getattr(native_input, "text", "") or ""),
         purpose="recall",
         respect_model_memory_owner=True,
+        turn_intent_bundle=turn_intent_bundle,
     )
+
+
+async def _read_memory_owner_fallback(native_context, application, context, *, query="", purpose="recall",
+                                      limit=8, max_chars=2400):
+    """Fallback to active ``read_memory_owner`` bridge when no registry ``read`` provider is registered."""
+    if native_context is None or context.scope.kind is not ScopeKind.PRIVATE:
+        return None
+    try:
+        from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
+        owner_handle = read_memory_owner(native_context)
+    except Exception:
+        return None
+    if not owner_handle.ownership.delegated or owner_handle.handle is None:
+        return None
+    handle = owner_handle.handle
+    reader = None
+    for method_name in ("recall_for_private_companion", "read_memories", "recall_memories", "query_memories"):
+        candidate = getattr(handle, method_name, None)
+        if callable(candidate):
+            reader = candidate
+            break
+    if reader is None:
+        return None
+    try:
+        access = application.memory.writer.access
+        access.check(context)
+        policy = access.policy_for(context)
+        effective_limit = policy.context_items if limit is None else int(limit)
+        effective_chars = policy.context_chars if max_chars is None else int(max_chars)
+        if effective_limit <= 0 or effective_chars <= 0:
+            return None
+        bounded_query = str(query or "")[:policy.query_chars] if policy.query_chars > 0 else ""
+        request = memory_read_request(
+            context, purpose=purpose, query=bounded_query,
+            limit=effective_limit, max_chars=effective_chars,
+        )
+        raw = reader(request)
+        if hasattr(raw, "__await__"):
+            raw = await raw
+        if not isinstance(raw, Mapping) or not isinstance(raw.get("items"), (list, tuple)):
+            return None
+        items, remaining = [], effective_chars
+        for value in raw["items"][:effective_limit]:
+            if not isinstance(value, Mapping) or not isinstance(value.get("content"), str):
+                continue
+            item = {key: value[key] for key in ("id", "content", "occurred_at", "source",
+                    "source_session_id", "source_user_id", "source_bot_id", "source_original_bot_id")
+                    if isinstance(value.get(key), str)}
+            if not item["content"].strip():
+                continue
+            size = len(json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+            if size > remaining:
+                continue
+            items.append(item)
+            remaining -= size
+        if not items:
+            return None
+        provider_id = str(owner_handle.ownership.plugin_id or "memory_companion")
+        return {"provider_id": provider_id, "items": items}
+    except Exception as error:
+        logger.warning("[CompanionV2] 外部记忆桥回退召回未注入 error_type=%s", type(error).__name__)
+        return None
 
 
 async def prepare_background_external_memory(native_context, application, context, *,
                                              query="", purpose="recall", limit=8, max_chars=2400):
     """Background task (proactive/diary/reflect) read bridge, kept intact even when handles_model_memory=True."""
-    return await _read_external_memory(
+    material = await _read_external_memory(
         native_context, application, context,
         query=query,
         purpose=purpose,
@@ -128,6 +210,37 @@ async def prepare_background_external_memory(native_context, application, contex
         limit=limit,
         max_chars=max_chars,
     )
+    if material is not None:
+        return material
+    return await _read_memory_owner_fallback(
+        native_context, application, context,
+        query=query, purpose=purpose, limit=limit, max_chars=max_chars,
+    )
+
+
+def background_external_memory_reader(native_context, application):
+    """Narrow async read port for background tasks (e.g. proactive compose/judge).
+
+    Keeps ``companion_v2`` decoupled from ``astrbot_host`` while delegating
+    authorization, lease checks, active-provider checks, and fail-open bounds
+    to :func:`prepare_background_external_memory`.
+    """
+
+    async def _read(context, *, query="", purpose="recall", limit=8, max_chars=2400):
+        material = await prepare_background_external_memory(
+            native_context,
+            application,
+            context,
+            query=query,
+            purpose=purpose,
+            limit=limit,
+            max_chars=max_chars,
+        )
+        if not material or not material.get("items"):
+            return None
+        return {"provider_id": material["provider_id"], "items": material["items"]}
+
+    return _read
 
 
 def external_memory_section(material, application, context):
@@ -149,3 +262,559 @@ def external_memory_section(material, application, context):
     payload = json.dumps({"provider_id": material["provider_id"], "items": material["items"]},
                          ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return "\n\n【外部记忆参考】\n" + MEMORY_INSTRUCTION + "\n" + payload
+
+
+# --- Expanded living-stream push helpers (fail-open no-op when absent) ------
+
+def resolve_memory_push_port(application_or_port):
+    """Extract a ``MemoryPushPort`` from either an application object or direct port."""
+    if application_or_port is None:
+        return None
+    if callable(getattr(application_or_port, "push", None)):
+        return application_or_port
+    for attr in ("memory_push",):
+        candidate = getattr(application_or_port, attr, None)
+        if callable(getattr(candidate, "push", None)):
+            return candidate
+    for child in ("journal_writer", "proactive"):
+        nested = getattr(application_or_port, child, None)
+        candidate = getattr(nested, "memory_push", None) if nested is not None else None
+        if callable(getattr(candidate, "push", None)):
+            return candidate
+    return None
+
+
+async def push_daily_outfit_memory(
+    port_or_app,
+    context,
+    *,
+    local_date: str,
+    outfit_summary: str,
+    image_id: str = "",
+    weather: str = "",
+    occurred_at: str = "",
+) -> str | None:
+    """Push a confirmed daily outfit summary into the external memory stream."""
+    port = resolve_memory_push_port(port_or_app)
+    if port is None:
+        return None
+    record = build_daily_outfit_push_record(
+        context,
+        local_date=local_date,
+        outfit_summary=outfit_summary,
+        image_id=image_id,
+        weather=weather,
+        occurred_at=occurred_at,
+    )
+    if record is None:
+        return None
+    return await push_memory(port, record)
+
+
+async def push_generated_photo_memory(
+    port_or_app,
+    context,
+    *,
+    artifact_id: str,
+    caption: str,
+    prompt: str = "",
+    occurred_at: str = "",
+) -> str | None:
+    """Push a delivered generated photo caption into the external memory stream."""
+    port = resolve_memory_push_port(port_or_app)
+    if port is None:
+        return None
+    record = build_generated_photo_push_record(
+        context,
+        artifact_id=artifact_id,
+        caption=caption,
+        prompt=prompt,
+        occurred_at=occurred_at,
+    )
+    if record is None:
+        return None
+    return await push_memory(port, record)
+
+
+async def push_qzone_life_post_memory(
+    port_or_app,
+    context,
+    *,
+    operation_id: str,
+    text: str,
+    image_count: int = 0,
+    occurred_at: str = "",
+) -> str | None:
+    """Push a published QZone life post into the external memory stream."""
+    port = resolve_memory_push_port(port_or_app)
+    if port is None:
+        return None
+    record = build_qzone_life_post_push_record(
+        context,
+        operation_id=operation_id,
+        text=text,
+        image_count=image_count,
+        occurred_at=occurred_at,
+    )
+    if record is None:
+        return None
+    return await push_memory(port, record)
+
+
+# --- Linked-account default-persona & pull-based memory scope helpers -------
+
+def _effective_config_default_persona(cfg: Mapping) -> tuple[bool, str | None]:
+    """Read the conversation's effective default persona from AstrBot's ``get_config(umo=...)``.
+
+    Follows AstrBot's exact precedence (``agent`` -> ``agent_runner`` ->
+    ``provider_settings.default_personality``), matching
+    :func:`companion_v2.adapters.astrbot.native.configured_default_persona_id`
+    while keeping ``"[%None]"`` distinct from ``"default"`` / omitted keys.
+    """
+    agent = cfg.get("agent")
+    if isinstance(agent, Mapping) and agent:
+        agent_cfg = agent.get("config")
+        if isinstance(agent_cfg, Mapping):
+            if agent.get("runtime") == "astrbot":
+                persona = agent_cfg.get("persona")
+                has_key = isinstance(persona, Mapping) and "persona_id" in persona
+                selected = persona.get("persona_id") if has_key else None
+            else:
+                has_key = "persona_id" in agent_cfg
+                selected = agent_cfg.get("persona_id") if has_key else None
+            if has_key:
+                if isinstance(selected, str) and selected.strip():
+                    return True, selected.strip()
+                return True, "default"
+    runner = cfg.get("agent_runner")
+    if isinstance(runner, Mapping) and runner:
+        runner_cfg = runner.get("config")
+        if isinstance(runner_cfg, Mapping):
+            if runner.get("runner_type") == "local":
+                persona = runner_cfg.get("persona")
+                has_key = isinstance(persona, Mapping) and "persona_id" in persona
+                selected = persona.get("persona_id") if has_key else None
+            else:
+                has_key = "persona_id" in runner_cfg
+                selected = runner_cfg.get("persona_id") if has_key else None
+            if has_key:
+                if isinstance(selected, str) and selected.strip():
+                    return True, selected.strip()
+                return True, "default"
+    provider_settings = cfg.get("provider_settings")
+    if isinstance(provider_settings, Mapping) and "default_personality" in provider_settings:
+        selected = provider_settings.get("default_personality")
+        if isinstance(selected, str) and selected.strip():
+            return True, selected.strip()
+        return True, "default"
+    return False, None
+
+
+def _persona_manager_default_id(native_context) -> str | None:
+    """Resolve AstrBot's concrete ``default`` persona from ``persona_manager``."""
+    manager = getattr(native_context, "persona_manager", None)
+    if manager is None:
+        return None
+    record = getattr(manager, "selected_default_persona_v3", None)
+    if isinstance(record, Mapping):
+        pid = str(record.get("name") or record.get("persona_id") or "").strip()
+        if pid and pid != "[%None]":
+            return pid
+    elif record is not None:
+        pid = str(getattr(record, "name", "") or getattr(record, "persona_id", "") or "").strip()
+        if pid and pid != "[%None]":
+            return pid
+    default_name = getattr(manager, "default_persona", None)
+    if isinstance(default_name, str):
+        default_name = default_name.strip()
+        if default_name and default_name != "[%None]":
+            return default_name
+    return None
+
+
+def resolve_default_persona_id(native_context, member, *, umo: str | None = None) -> str | None:
+    """Resolve the conversation's effective default persona ID for a ``[%None]`` binding.
+
+    Strictly checks the conversation's effective AstrBot configuration
+    (``native_context.get_config(umo=...)``) BEFORE global ``persona_manager`` defaults:
+    - An explicit persona in the conversation's effective config always wins over global defaults.
+    - An explicit ``"[%None]"`` in the conversation's effective config fails closed (``None``).
+    - ``"default"`` (or omitted persona config) delegates to ``persona_manager``'s concrete default.
+    - Missing/failing ``get_config`` or missing UMO fails closed (``None``).
+    """
+    if native_context is None or not isinstance(member, Mapping):
+        return None
+    effective_umo = ""
+    if isinstance(umo, str) and umo.strip():
+        effective_umo = umo.strip()
+    else:
+        member_session = member.get("session_id")
+        if isinstance(member_session, str) and ":FriendMessage:" in member_session.strip():
+            effective_umo = member_session.strip()
+        else:
+            platform = str(member.get("platform") or "").strip()
+            native_account = str(member.get("native_account_id") or "").strip()
+            if platform and native_account:
+                effective_umo = f"{platform}:FriendMessage:{native_account}"
+    if not effective_umo:
+        return None
+    getter = getattr(native_context, "get_config", None)
+    if not callable(getter):
+        return None
+    try:
+        cfg = getter(umo=effective_umo)
+    except Exception:
+        return None
+    if not isinstance(cfg, Mapping):
+        return None
+    explicit, selected = _effective_config_default_persona(cfg)
+    if selected == "[%None]":
+        return None
+    if selected and selected != "default":
+        return selected
+    if explicit and selected == "default":
+        return _persona_manager_default_id(native_context)
+    return _persona_manager_default_id(native_context)
+
+
+def resolve_linked_memory_scope_checked(
+    application,
+    session_id: str,
+    *,
+    purpose: str = "recall",
+    account_id: str = "",
+    role_id: str = "",
+) -> tuple[dict | None, str]:
+    """Resolve the live revocable linked memory scope for one private AstrBot UMO with denial reason.
+
+    Fail-closed: requires a **host-verified** private session, live account instance,
+    and current role from ``application.private_account_link_active_binding(member)``.
+    Caller-supplied ``session_id`` / ``account_id`` / ``role_id`` can only narrow or be
+    rejected on mismatch — they NEVER bypass host confirmation or widen read permissions.
+    """
+    if application is None or not isinstance(session_id, str):
+        return None, "invalid_request"
+    if purpose not in ("recall", "summary"):
+        return None, "invalid_request"
+    if not isinstance(account_id, str) or not isinstance(role_id, str):
+        return None, "invalid_request"
+    requested_account_id = account_id.strip()
+    requested_role_id = role_id.strip()
+    if len(requested_account_id) > 160 or len(requested_role_id) > 160:
+        return None, "invalid_request"
+    sid = session_id.strip()
+    if ":FriendMessage:" not in sid:
+        return None, "non_private_session"
+    platform, raw_session_tail = sid.split(":FriendMessage:", 1)
+    platform = platform.strip()
+    raw_session_tail = raw_session_tail.strip()
+    if not platform or not raw_session_tail:
+        return None, "invalid_request"
+    runtime = getattr(application, "runtime", None)
+    resolve = getattr(application, "private_account_link_resolve", None)
+    active_binding_fn = getattr(application, "private_account_link_active_binding", None)
+    if runtime is None or not callable(resolve):
+        return None, "host_unavailable"
+    if not callable(active_binding_fn):
+        return None, "host_session_unverified"
+    try:
+        from companion_v2.relationships.account_links import PrivateAccountLinks
+        from companion_v2.relationships.account_link_context import DEFAULT_PERSONA_PREFIX
+        from companion_v2.relationships.account_link_memory import read_scope
+
+        state = PrivateAccountLinks(runtime).read()
+    except Exception:
+        return None, "host_unavailable"
+    groups = state.get("groups") if isinstance(state, Mapping) else None
+    if not isinstance(groups, list) or not groups:
+        return None, "link_revoked"
+
+    # Collect members on the target platform across linked groups with memory sharing enabled.
+    # Never assume raw_session_tail == native_account_id (e.g. wechat_native session keys);
+    # instead verify every candidate strictly against host-confirmed active session bindings.
+    candidates = []
+    for group in groups:
+        if not isinstance(group, Mapping):
+            continue
+        memory_cfg = group.get("memory")
+        if not isinstance(memory_cfg, Mapping) or memory_cfg.get("enabled") is not True:
+            continue
+        for member in group.get("members") or ():
+            if isinstance(member, Mapping) and member.get("platform") == platform:
+                candidates.append((group, dict(member)))
+    if not candidates:
+        return None, "link_revoked"
+
+    filtered = []
+    saw_persona_mismatch = False
+    saw_role_mismatch = False
+    saw_account_mismatch = False
+    saw_account_unavailable = False
+    saw_access_denied = False
+    saw_unconfirmed_for_peer = False
+    for group, member in candidates:
+        try:
+            active_binding = active_binding_fn(member)
+        except Exception:
+            active_binding = None
+        is_same_native_peer = str(member.get("native_account_id") or "") == raw_session_tail
+        if not isinstance(active_binding, Mapping):
+            if is_same_native_peer:
+                saw_unconfirmed_for_peer = True
+            continue
+        if active_binding.get("ok") is False:
+            reason = str(active_binding.get("reason") or "").strip()
+            bound_sid = str(active_binding.get("session_id") or "").strip()
+            if bound_sid == sid or (not bound_sid and is_same_native_peer):
+                if reason == "persona_switched":
+                    saw_persona_mismatch = True
+                elif reason == "account_instance_unavailable":
+                    saw_account_unavailable = True
+                elif reason == "access_denied":
+                    saw_access_denied = True
+                else:
+                    saw_unconfirmed_for_peer = True
+            continue
+
+        confirmed_sid = str(active_binding.get("session_id") or "").strip()
+        if not confirmed_sid:
+            if is_same_native_peer:
+                saw_unconfirmed_for_peer = True
+            continue
+        if confirmed_sid != sid:
+            continue
+
+        confirmed_account_id = str(active_binding.get("account_id") or "").strip()
+        confirmed_bot_id = str(active_binding.get("bot_id") or "").strip()
+        confirmed_owner_bot_id = str(active_binding.get("owner_bot_id") or confirmed_account_id).strip()
+        confirmed_role_id = str(active_binding.get("role_id") or "").strip()
+        if (
+            not confirmed_account_id
+            or not confirmed_bot_id
+            or not confirmed_owner_bot_id
+            or confirmed_owner_bot_id == "self"
+            or not confirmed_role_id
+        ):
+            saw_unconfirmed_for_peer = True
+            continue
+        if (
+            confirmed_account_id != str(member.get("account_id") or "")
+            or confirmed_bot_id != str(member.get("bot_id") or "")
+        ):
+            saw_account_mismatch = True
+            continue
+        if requested_account_id and requested_account_id not in (confirmed_account_id, confirmed_owner_bot_id):
+            saw_account_mismatch = True
+            continue
+        if confirmed_role_id != str(member.get("role_id") or ""):
+            saw_persona_mismatch = True
+            continue
+        if requested_role_id and requested_role_id != confirmed_role_id:
+            saw_role_mismatch = True
+            continue
+        filtered.append((group, member, dict(active_binding)))
+
+    if not filtered:
+        if saw_persona_mismatch:
+            return None, "persona_switched"
+        if saw_role_mismatch:
+            return None, "role_mismatch"
+        if saw_account_mismatch:
+            return None, "account_instance_mismatch"
+        if saw_account_unavailable:
+            return None, "account_instance_unavailable"
+        if saw_access_denied:
+            return None, "access_denied"
+        if saw_unconfirmed_for_peer:
+            return None, "session_unconfirmed"
+        return None, "link_revoked"
+    if len(filtered) > 1:
+        return None, "scope_ambiguous"
+
+    _matched_group, matched_member, active_binding = filtered[0]
+    confirmed_sid = str(active_binding["session_id"]).strip()
+    confirmed_account_id = str(active_binding["account_id"]).strip()
+    confirmed_bot_id = str(active_binding["bot_id"]).strip()
+    confirmed_owner_bot_id = str(active_binding.get("owner_bot_id") or confirmed_account_id).strip()
+    confirmed_role_id = str(active_binding["role_id"]).strip()
+    confirmed_scope_key = str(active_binding.get("scope_key") or "").strip()
+    confirmed_conv_id = str(active_binding.get("conversation_id") or "").strip()
+    raw_conn_gen = active_binding.get("connection_generation")
+    confirmed_conn_gen = raw_conn_gen if type(raw_conn_gen) is int else None
+
+    try:
+        context = resolve(matched_member)
+    except TaskError as error:
+        code = str(getattr(error, "code", "") or "")
+        if code in ("account_link_route_changed", "role_binding_changed"):
+            return None, "persona_switched"
+        return None, code or "scope_unavailable"
+    except Exception:
+        return None, "scope_unavailable"
+
+    if context is None or getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
+        return None, "non_private_session"
+
+    ctx_scope = context.scope
+    ctx_sid = f"{ctx_scope.platform}:FriendMessage:{ctx_scope.session_id}"
+    if ctx_sid != sid or ctx_sid != confirmed_sid:
+        return None, "session_unconfirmed"
+    if (
+        str(getattr(ctx_scope, "account_id", "") or "") != confirmed_account_id
+        or str(getattr(ctx_scope, "bot_id", "") or "") != confirmed_bot_id
+    ):
+        return None, "account_instance_mismatch"
+    ctx_scope_key = str(getattr(ctx_scope, "key", "") or "")
+    ctx_conv_id = str(getattr(ctx_scope, "conversation_id", "") or "")
+    if confirmed_scope_key and ctx_scope_key and ctx_scope_key != confirmed_scope_key:
+        return None, "session_unconfirmed"
+    if confirmed_conv_id and ctx_conv_id and ctx_conv_id != confirmed_conv_id:
+        return None, "session_unconfirmed"
+
+    role_binding = getattr(context, "role_binding", None)
+    role_obj = getattr(role_binding, "role", None)
+    resolved_role_id = str(getattr(role_obj, "subject_id", "") or matched_member.get("role_id") or "")
+    role_binding_revision = getattr(role_binding, "revision", None)
+    if resolved_role_id != confirmed_role_id:
+        return None, "persona_switched"
+    active_rev = active_binding.get("role_binding_revision")
+    if type(active_rev) is int and type(role_binding_revision) is int and role_binding_revision != active_rev:
+        return None, "persona_switched"
+
+    try:
+        scope = read_scope(application, context, purpose)
+    except TaskError as error:
+        code = str(getattr(error, "code", "") or "")
+        if code == "account_link_memory_scope_changed":
+            return None, "persona_switched"
+        if code == "account_link_memory_scope_unavailable":
+            return None, "account_instance_unavailable"
+        return None, code or "access_denied"
+    except Exception:
+        return None, "scope_unavailable"
+
+    if not isinstance(scope, dict) or not scope.get("group_id"):
+        return None, "link_revoked"
+
+    reader_member = next(
+        (
+            m for m in (scope.get("members") or ())
+            if isinstance(m, Mapping)
+            and m.get("session_id") == confirmed_sid
+            and m.get("account_id") == confirmed_account_id
+            and m.get("bot_id") == confirmed_bot_id
+            and m.get("role_id") == confirmed_role_id
+        ),
+        None,
+    )
+    if reader_member is None:
+        return None, "session_unconfirmed"
+    reader_mem_identity = reader_member.get("memory_identity")
+    reader_owner_bot_id = (
+        str(reader_mem_identity.get("owner_bot_id") or "").strip()
+        if isinstance(reader_mem_identity, Mapping)
+        else ""
+    )
+    if not reader_owner_bot_id or reader_owner_bot_id != confirmed_owner_bot_id:
+        return None, "account_instance_mismatch"
+
+    result = dict(scope)
+    result.setdefault("acl_revision", result.get("revision", 0))
+    result["session_id"] = confirmed_sid
+    result["account_id"] = confirmed_account_id
+    result["bot_id"] = confirmed_bot_id
+    result["owner_bot_id"] = confirmed_owner_bot_id
+    result["role_id"] = confirmed_role_id
+    if type(role_binding_revision) is int:
+        result["role_binding_revision"] = role_binding_revision
+    elif type(active_rev) is int:
+        result["role_binding_revision"] = active_rev
+    if confirmed_scope_key:
+        result["scope_key"] = confirmed_scope_key
+    if confirmed_conv_id:
+        result["conversation_id"] = confirmed_conv_id
+    if confirmed_conn_gen is not None:
+        result["connection_generation"] = confirmed_conn_gen
+    persona_id = str(result.get("persona_id") or "")
+    if persona_id.startswith(DEFAULT_PERSONA_PREFIX):
+        default_persona_fn = getattr(application, "private_account_link_default_persona", None)
+        if not callable(default_persona_fn):
+            return None, "persona_switched"
+        try:
+            resolved_default = default_persona_fn({**matched_member, "session_id": confirmed_sid})
+        except Exception:
+            resolved_default = None
+        if not isinstance(resolved_default, str) or not resolved_default.strip():
+            return None, "persona_switched"
+        clean_default = resolved_default.strip()
+        if persona_id != f"{DEFAULT_PERSONA_PREFIX}{clean_default}]":
+            return None, "persona_switched"
+        result["default_persona_id"] = clean_default
+    return result, ""
+
+
+def resolve_linked_memory_scope_for_application(
+    application,
+    session_id: str,
+    *,
+    purpose: str = "recall",
+    account_id: str = "",
+    role_id: str = "",
+):
+    """Resolve the live revocable linked memory scope for one private AstrBot UMO.
+
+    Returns a pure JSON-serializable dict ONLY when ``session_id`` maps to a
+    host-verified private session, live account instance, and current role inside
+    a linked group with ``memory.enabled == True``.
+    """
+    scope, _reason = resolve_linked_memory_scope_checked(
+        application,
+        session_id,
+        purpose=purpose,
+        account_id=account_id,
+        role_id=role_id,
+    )
+    return scope
+
+
+def resolve_linked_memory_scope_for_session_checked(
+    controller,
+    session_id: str,
+    *,
+    purpose: str = "recall",
+    account_id: str = "",
+    role_id: str = "",
+) -> tuple[dict | None, str]:
+    """Resolve a live revocable linked memory scope with denial reason from an active host controller."""
+    if controller is None or getattr(controller, "_terminated", False):
+        return None, "host_stopped"
+    session = getattr(controller, "session", None) or getattr(controller, "last_session", None)
+    application = getattr(session, "application", None) if session is not None else None
+    if application is None:
+        return None, "host_unavailable"
+    return resolve_linked_memory_scope_checked(
+        application,
+        session_id,
+        purpose=purpose,
+        account_id=account_id,
+        role_id=role_id,
+    )
+
+
+def resolve_linked_memory_scope_for_session(
+    controller,
+    session_id: str,
+    *,
+    purpose: str = "recall",
+    account_id: str = "",
+    role_id: str = "",
+):
+    """Resolve a live revocable linked memory scope from an active host controller."""
+    scope, _reason = resolve_linked_memory_scope_for_session_checked(
+        controller,
+        session_id,
+        purpose=purpose,
+        account_id=account_id,
+        role_id=role_id,
+    )
+    return scope

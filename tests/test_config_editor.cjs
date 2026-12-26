@@ -167,29 +167,30 @@ const NEW_KINDS = {
     layers: ['installation', 'role', 'window'],
     editable: Object.fromEntries(['enabled', 'diary_enabled', 'diary_time', 'timezone',
       'sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes',
+      'timezone_mode',
       'reading_enabled', 'derive_enabled', 'diary_style_prompt', 'dream_theme_candidates',
       'dream_mixed_themes_enabled', 'dream_intimate_theme_enabled', 'dream_afterglow_mode',
-      'enable_rest_reply_simulation', 'rest_reply_mode', 'rest_reply_probability',
+      'enable_rest_reply_simulation', 'rest_sleep_action', 'rest_reply_mode', 'rest_reply_probability',
       'rest_reply_llm_threshold', 'rest_reply_active_windows', 'rest_reply_awake_grace_minutes',
       'enable_rest_backlog_reply', 'rest_backlog_max_messages'].map(name => [name,
-      ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes'].includes(name)
+      ['sleep_enabled', 'sleep_time', 'sleep_timezone', 'sleep_variation_minutes', 'sleep_window_minutes', 'sleep_minutes', 'timezone_mode'].includes(name)
         ? ['role'] : ['window']])),
-    settings: {enabled: false, diary_enabled: true, diary_time: '23:50', timezone: 'Asia/Shanghai',
+    settings: {enabled: false, diary_enabled: true, diary_time: '23:50', timezone: 'Asia/Shanghai', timezone_mode: 'follow_user',
       sleep_enabled: false, sleep_time: '00:30', sleep_timezone: 'Asia/Shanghai', sleep_variation_minutes: 20, sleep_window_minutes: 120, sleep_minutes: 480,
       reading_enabled: false, derive_enabled: true,
       diary_style_prompt: '', dream_theme_candidates: '', dream_mixed_themes_enabled: false,
       dream_intimate_theme_enabled: false, dream_afterglow_mode: 'auto',
-      enable_rest_reply_simulation: false, rest_reply_mode: 'probability', rest_reply_probability: 18,
+      enable_rest_reply_simulation: false, rest_sleep_action: 'defer_15m', rest_reply_mode: 'probability', rest_reply_probability: 18,
       rest_reply_llm_threshold: 65, rest_reply_active_windows: '23:00-08:30,12:20-13:40',
       rest_reply_awake_grace_minutes: 30, enable_rest_backlog_reply: true,
       rest_backlog_max_messages: 4},
     fields: {enabled: ['boolean'], diary_enabled: ['boolean'], diary_time: ['text'],
-      timezone: ['text'], sleep_enabled: ['boolean'], sleep_time: ['text'],
+      timezone: ['text'], timezone_mode: ['text'], sleep_enabled: ['boolean'], sleep_time: ['text'],
       sleep_timezone: ['text'], sleep_variation_minutes: ['integer', 0, 120], sleep_window_minutes: ['integer', 0, 360], sleep_minutes: ['integer', 1, 1440], reading_enabled: ['boolean'],
       derive_enabled: ['boolean'],
       diary_style_prompt: ['text'], dream_theme_candidates: ['text'],
       dream_mixed_themes_enabled: ['boolean'], dream_intimate_theme_enabled: ['boolean'],
-      dream_afterglow_mode: ['text'], enable_rest_reply_simulation: ['boolean'],
+      dream_afterglow_mode: ['text'], enable_rest_reply_simulation: ['boolean'], rest_sleep_action: ['text'],
       rest_reply_mode: ['text'], rest_reply_probability: ['integer', 0, 100],
       rest_reply_llm_threshold: ['integer', 0, 100], rest_reply_active_windows: ['text'],
       rest_reply_awake_grace_minutes: ['integer', 0, 240],
@@ -376,7 +377,8 @@ function harness(kinds = ['quota', 'image_review'], views = {}, endpointOverride
       addEventListener(type, callback) { this.listeners[type] = callback; },
       removeEventListener(type) { delete this.listeners[type]; },
     }),
-    querySelector: () => null, querySelectorAll: () => [],
+    querySelector: selector => options.querySelector?.(selector) ?? null,
+    querySelectorAll: selector => options.querySelectorAll?.(selector) ?? [],
     hidden: false,
   };
   const sandbox = {window, sessionStorage, document, Event: class Event {constructor(type) {this.type = type;}}, crypto: {randomUUID: () => 'config-key'},
@@ -497,12 +499,28 @@ test('the settings search catalogue exposes field metadata without reading confi
   const {window} = harness(['proactive.contact', 'knowledge']);
   const entries = plain(window.CompanionConfigEditors.searchEntries());
   const contact = entries.filter(item => item.group === 'proactive.contact');
-  assert.equal(contact.length, 173);
-  assert.equal(new Set(contact.map(item => item.field)).size, 173);
+  assert.equal(contact.length, 216);
+  assert.equal(new Set(contact.map(item => item.field)).size, 216);
+  assert.ok(contact.some(item => item.field === 'date_event_window_minutes'));
+  assert.ok(contact.some(item => item.field === 'weather_event_window_minutes'));
+  assert.ok(contact.some(item => item.field === 'generation_mode'
+    && item.sectionTitle === '生成上下文'));
+  assert.ok(contact.some(item => item.field === 'planning_history_material_limit'
+    && item.sectionTitle === '生成上下文'));
+  assert.ok(contact.some(item => item.field === 'writing_history_material_limit'
+    && item.sectionTitle === '生成上下文'));
+  assert.ok(contact.some(item => item.field === 'cache_sharing_proactive'
+    && item.sectionTitle === '开口判定、人格复核与缓存共享'));
+  assert.ok(contact.some(item => item.field === 'cache_sharing_history_turns'
+    && item.sectionTitle === '开口判定、人格复核与缓存共享'));
   assert.ok(contact.some(item => item.field === 'morning_chain_enabled'
     && item.sectionTitle === '起床与晨间确认'));
   assert.ok(contact.some(item => item.field === 'balance_awareness_enabled'
     && item.label === '允许因余额变化联系' && item.sectionTitle === '余额感知'));
+  assert.ok(contact.some(item => item.field === 'proactive_expression_style'
+    && item.label === '主动消息表达风格' && item.sectionTitle === '生成上下文'));
+  assert.ok(contact.some(item => item.field === 'proactive_cadence_engine'
+    && item.label === '主动节奏语义辅助引擎' && item.sectionTitle === '生成上下文'));
   assert.ok(entries.some(item => item.group === 'knowledge' && item.section === 'members'
     && item.field === 'member_clue_chars'));
   assert.ok(entries.every(item => !Object.hasOwn(item, 'value') && !Object.hasOwn(item, 'settings')));
@@ -1347,7 +1365,8 @@ test('knowledge sources are selected from the official AstrBot catalogue', async
   assert.match(painted, /角色资料\.md/);
   assert.match(painted, /data-wb-source-base="kb-1"/);
   assert.match(painted, /data-wb-source-document="kb-1"/);
-  assert.doesNotMatch(painted, /import_paths/);
+  assert.match(painted, /import_enabled/);
+  assert.match(painted, /import_paths/);
   assert.equal(instance.state.container.fields.source_ids.kind, 'text');
   assert.equal(instance.state.container.fields.source_ids.input, 'source-checklist');
 });
@@ -1527,9 +1546,12 @@ test('the rest gate mode and dream afterglow are edited as selects, not free tex
   /* 注册表里这两项是 TEXT，取值合法性只有内核的 valid() 知道；
      漏传 choices 就会被当成任意文本放过，填错后静默回默认值。 */
   assert.match(painted, /<select[^>]*data-wb-field="rest_reply_mode"/);
+  assert.match(painted, /<select[^>]*data-wb-field="rest_sleep_action"/);
   assert.match(painted, /<select[^>]*data-wb-field="dream_afterglow_mode"/);
   assert.match(painted, /value="probability"[^>]*>概率判定/);
   assert.match(painted, /value="llm"[^>]*>模型判定/);
+  assert.match(painted, /value="defer_15m"[^>]*>约 15 分钟后重试/);
+  assert.match(painted, /value="hold_until_wake"[^>]*>醒后补看并自然回应/);
   assert.match(painted, /value="auto"[^>]*>自动/);
   assert.match(painted, /rest_reply_active_windows[\s\S]{0,400}23:00-08:30/);
 });
@@ -1660,8 +1682,11 @@ test('the life section separates routines, writing, the rest gate and the backlo
   /* 时区是单行文本，不是多行框——TEXT 且没声明 rows 时内核会画成 textarea。 */
   assert.match(painted, /<input type="text" data-wb-field="timezone"/);
   assert.match(painted, /<input type="text" data-wb-field="sleep_timezone"/);
-  /* 分组不能把没提到的字段弄丢：全部 24 项都要在界面上。 */
+  /* 分组不能把没提到的字段弄丢：全部已注册项都要在界面上。 */
   const container = harnessed.editors.state.instances[0].state.container;
+  assert.ok(container.groups.find(group => group.id === 'routine').fields.includes('timezone_mode'));
+  assert.equal(container.groups.find(group => group.id === 'sleep').fields.at(-1), 'sleep_timezone');
+  assert.match(painted, /<datalist id="wb-list-timezone">/);
   const rendered = plain(container.groups.flatMap(group => group.fields));
   assert.deepEqual(rendered.sort(), plain(Object.keys(NEW_KINDS.life.settings)).sort());
 });
@@ -1922,8 +1947,7 @@ test('world knowledge and member clues can live on separate page views of one co
 
   const exposed = [...worldFields, ...clueFields];
   assert.equal(exposed.length, new Set(exposed).size);
-  const visibleKnowledgeFields = Object.keys(NEW_KINDS.knowledge.settings)
-    .filter(name => !['import_enabled', 'import_paths'].includes(name));
+  const visibleKnowledgeFields = Object.keys(NEW_KINDS.knowledge.settings);
   assert.deepEqual([...exposed].sort(), plain(visibleKnowledgeFields).sort());
 });
 
@@ -1956,22 +1980,22 @@ test('a group participation refusal is translated instead of shown raw', async (
   await drains();
   const markup = harnessed.painted.group_participation;
   assert.doesNotMatch(markup, /group_participation_configuration_invalid/);
-  assert.match(markup, /打断语只能是一行/);
+  assert.match(markup, /打断语支持 1–20 句/);
 });
 
-/* ==== 主动联系偏好（proactive.contact）：173 个页面可编辑项、四层、24 段 ====
+/* ==== 主动联系偏好（proactive.contact）：175 个页面可编辑项、四层、24 段 ====
  *
- * 这一组此前四个触点全缺（编辑器 / SECTIONS / spec / 挂载点），173 个可编辑项里 92 项
+ * 这一组此前四个触点全缺（编辑器 / SECTIONS / spec / 挂载点），175 个可编辑项里 92 项
  * 在任何页面上都点不到。字段名与类型按注册表抄成独立的一份：页面与它逐项对齐
  * 才算「没有字段被丢掉」，而页面与**注册表**的对齐由
  * tools/audit_page_config_coverage.py 的 MODULES 表保证。
  *
- * 数量本身就是断言：47 boolean / 58 integer / 47 text / 17 weight / 4 probability。
+ * 数量本身就是断言：47 boolean / 58 integer / 49 text / 17 weight / 4 probability。
  */
 const CONTACT_KINDS = {
   boolean: [
     "affection.enabled", "allow_insomnia_night_message", "automatic_enabled",
-    "balance_awareness_enabled", "balance_include_amount_in_message", "care.enabled", "chat.enabled",
+    "balance_awareness_enabled", "balance_include_amount_in_message", "cache_sharing_proactive", "care.enabled", "chat.enabled",
     "creation.enabled", "date_checkin_enabled", "dedup_enabled", "dedup_last_message_enabled",
     "enable_daily_greetings", "enable_llm_proactive_persona_judge", "enable_proactive_burst", "enabled",
     "environment.enabled", "external_event_self_link_enabled", "followup.enabled", "greeting.enabled",
@@ -1979,7 +2003,8 @@ const CONTACT_KINDS = {
     "meal_checkin_enabled", "news.enabled", "news_daily_hot_read_enabled", "news_share_enabled",
     "morning_chain_enabled", "morning_nudge_enabled", "morning_role_greeting_enabled",
     "official_weather_alert_enabled", "play.enabled", "poke_action_enabled",
-    "proactive_hour_activity_enabled", "quiet_enabled", "reminder.enabled", "repair.enabled",
+    "proactive_hour_activity_enabled", "quiet_enabled", "reminder.enabled",
+    "reminder_followup_enabled", "reminder_persona_voice_enabled", "repair.enabled",
     "routine_learning_enabled",
     "screen.enabled", "screen_glance_enabled", "screen_glance_followup_enabled",
     "screen_glance_goodnight_enabled", "voice_action_enabled", "weather_change_enabled",
@@ -1989,6 +2014,7 @@ const CONTACT_KINDS = {
     "appointment_lag_minutes", "appointment_lead_minutes", "appointment_pre_silence_minutes",
     "balance_check_interval_minutes", "balance_critical_percent_threshold", "balance_critical_threshold",
     "balance_low_percent_threshold", "balance_low_threshold", "balance_message_cooldown_hours",
+    "cache_sharing_history_turns",
     "contact_followup_after_minutes", "contact_followup_cooldown_minutes",
     "dedup_last_message_window_minutes", "dedup_min_shared_tokens", "dedup_sent_window_minutes",
     "dedup_weather_window_minutes", "event_max_age_seconds", "external_event_self_link_cooldown_hours",
@@ -2001,7 +2027,9 @@ const CONTACT_KINDS = {
     "proactive_burst_max_messages", "proactive_closing_contacts_threshold",
     "proactive_closing_grace_minutes", "proactive_intensity_body_chars",
     "proactive_persona_judge_cache_minutes",
-    "proactive_persona_judge_threshold", "proactive_share_probability", "screen_glance_cooldown_minutes",
+    "proactive_persona_judge_threshold", "proactive_share_probability",
+    "reminder_followup_interval_minutes", "reminder_followup_max_count",
+    "screen_glance_cooldown_minutes",
     "screen_glance_daily_limit", "screen_glance_followup_after_minutes",
     "screen_glance_followup_cooldown_minutes", "screen_glance_goodnight_delay_minutes",
     "routine_window_days", "unanswered_pause_after", "unanswered_slowdown_start",
@@ -2018,11 +2046,15 @@ const CONTACT_KINDS = {
     "invitation.pause_until", "life.pause_until", "meal.pause_until", "meal_dinner_time",
     "meal_lunch_time", "news.pause_until", "news_hot_sources", "news_source_kind", "news_source_uid",
     "news_source_url", "note", "official_alert_min_severity", "pause_until", "play.pause_until",
+    "proactive_cadence_engine", "proactive_expression_style",
     "proactive_hour_activity_curve", "proactive_intensity_preset",
     "proactive_persona_judge_exempt_purposes", "quiet_end", "quiet_start", "quiet_timezone",
     "reminder.pause_until", "repair.pause_until", "screen.pause_until", "style_prompt",
     "wake_morning_end", "wake_morning_start", "weather_checkin_time", "web_exploration_interests",
     "expression_prompt", "news_sharing_prompt", "length_prompt", "news_length_prompt",
+    ...["affection", "care", "play", "repair", "chat", "greeting", "followup", "invitation",
+      "reminder", "meal", "life", "creation", "news", "environment", "screen"]
+      .flatMap(name => [`${name}.guidance_mode`, `${name}.guidance_prompt`]),
   ],
   weight: [
     "affection.weight", "care.weight", "chat.weight", "creation.weight", "environment.weight",
@@ -2044,14 +2076,23 @@ const CONTACT_DEFAULTS = {
   wake_morning_start: '05:00', wake_morning_end: '11:30', morning_wake_confidence_floor: 0.25,
   dedup_policies: 'semantic,content_fingerprint,life_event,event_revision',
   contact_followup_after_minutes: 45, contact_followup_cooldown_minutes: 180,
+  cache_sharing_history_turns: 8,
+  reminder_followup_interval_minutes: 10, reminder_followup_max_count: 2,
   news_source_kind: 'host', news_hot_sources: 'weibo,hackernews', official_alert_min_severity: '',
   proactive_intensity_preset: 'off', balance_currency_label: '元',
+  proactive_expression_style: 'casual_im', proactive_cadence_engine: 'auto_jev',
   proactive_hour_activity_curve: '0.22,0.16,0.12,0.10,0.10,0.14,0.28,0.50,0.66,0.72,0.78,0.92,'
     + '1.0,0.94,0.82,0.74,0.78,0.92,1.0,0.98,0.88,0.70,0.48,0.32',
+  ...Object.fromEntries(["affection", "care", "play", "repair", "chat", "greeting", "followup",
+    "invitation", "reminder", "meal", "life", "creation", "news", "environment", "screen"]
+    .map(name => [`${name}.guidance_mode`, 'default'])),
 };
 const CONTACT_BOUNDS = {
+  cache_sharing_history_turns: [0, 24],
   contact_followup_after_minutes: [10, 1440],
   contact_followup_cooldown_minutes: [30, 2880],
+  reminder_followup_interval_minutes: [3, 120],
+  reminder_followup_max_count: [1, 5],
   morning_nudge_delay_minutes: [10, 90], morning_nudge_max_attempts: [0, 2],
   routine_window_days: [14, 180], wake_contact_window_minutes: [15, 240],
   wake_contact_min_confidence: [40, 100], wake_contact_max_daily: [0, 3],
@@ -2192,15 +2233,15 @@ test('a legacy pending revision conflict restores its draft without replaying th
   await drains();
 });
 
-test('the contact section renders all 173 editable fields exactly once', async () => {
+test('the contact section renders all 211 editable fields exactly once', async () => {
   const harnessed = await contactLoaded();
   const painted = harnessed.painted['proactive.contact'];
   assert.ok(painted, '主动联系偏好必须画进自己的挂载点');
   const container = harnessed.editors.state.instances[0].state.container;
   const rendered = plain(container.groups.flatMap(group => group.fields));
   const expected = plain(Object.keys(CONTACT_FIELDS));
-  assert.equal(rendered.length, 173, '173 个可编辑字段一个都不能少');
-  assert.equal(new Set(rendered).size, 173, '同一个字段不能出现在两段里');
+  assert.equal(rendered.length, 211, '211 个可编辑字段一个都不能少');
+  assert.equal(new Set(rendered).size, 211, '同一个字段不能出现在两段里');
   assert.deepEqual(rendered.slice().sort(), expected.slice().sort());
   assert.deepEqual(plain(container.order).slice().sort(), expected.slice().sort());
   /* 24 段全部画出来，段落 id 是测试能定位依赖说明的锚点。 */
@@ -2302,7 +2343,7 @@ test('the role dossier maps profile fields onto the purpose-built controls', () 
   assert.deepEqual(plain(profile.chipOptions.species.options),
     ['人类', '精灵', '仿生人', 'AI', '兽人']);
   assert.deepEqual(plain(profile.segmentedChoices), [
-    'expression_private_source_mode', 'expression_private_application_mode']);
+    'worldview_adaptation', 'expression_private_source_mode', 'expression_private_application_mode']);
   assert.deepEqual(plain(profile.choices.expression_private_source_mode),
     {owner: '主要陪伴对象', selected: '指定对象', all: '所有获准私聊'});
   assert.equal(profile.sections.at(-1).id, 'expression_learning');
@@ -2692,4 +2733,30 @@ test('policy 政策卡片展示主标题、作用范围徽章、全部字段说�
   assert.doesNotMatch(html, /data-wb-reset="custom_skills"/, '未覆写的自定义技能域不渲染透明占位按钮');
   assert.match(html, /class="wb-policy-inherit-all" data-wb-action="inherit"/);
   assert.ok(instance.state.container.resettable);
+});
+
+test('async role_profile load syncs [data-profile-avatar-label] to 更换头像 / 上传头像', async () => {
+  const avatarLabel = {textContent: '上传头像'};
+  const removeBtn = {hidden: true};
+  const h = harness(['role_profile'], {}, '', {
+    querySelectorAll: sel => (
+      sel === '[data-profile-avatar-label]' ? [avatarLabel]
+        : sel === '[data-profile-avatar-remove]' ? [removeBtn]
+          : []
+    ),
+  });
+  await loaded(h, ['role_profile'], {
+    role_profile: {response: payload('role_profile', {avatar_data_url: 'data:image/jpeg;base64,AAAA'})},
+  });
+  assert.equal(avatarLabel.textContent, '更换头像');
+  assert.equal(removeBtn.hidden, false);
+
+  // Clearing avatar_data_url restores 上传头像
+  h.editors.read();
+  await drains();
+  const nextReq = h.requests[h.requests.length - 1];
+  nextReq.resolve(payload('role_profile', {avatar_data_url: ''}));
+  await drains();
+  assert.equal(avatarLabel.textContent, '上传头像');
+  assert.equal(removeBtn.hidden, true);
 });

@@ -91,6 +91,9 @@ class RoleLifeContextReader:
                    ("reading" if reading else "activity"), "state": activity.state.value,
                    "description": activity.description, "checkpoint": activity.checkpoint,
                    "started_at": activity.started_at.isoformat(), "updated_at": activity.updated_at.isoformat()}
+        if activity.is_video_watch:
+            payload["kind"] = "video_watch"
+            payload.pop("checkpoint")
         if work is not None and work.due_at is not None:
             payload["planned_wake_at"] = work.due_at.isoformat()
         if work is not None and work.kind == "reading" and reading is None:
@@ -349,3 +352,8 @@ class RoleLifeContextReader:
                             raise TaskError("life_context_changed", "original journal summary or fragments changed")
                     result.append(self._journal(entry, derived, excerpt=reference.get("excerpt", False)))
             return tuple(result)
+
+    def worldview_grounding(self, context, *, scene="life"):
+        """Return static role-level worldview grounding note for life/schedule/weather contexts."""
+        from companion_v2.role_work.worldview import read_worldview_instruction
+        return read_worldview_instruction(self.runtime, context, scene=scene)

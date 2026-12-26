@@ -21,6 +21,19 @@ _SCHEMA_KEY = "astrbot_core_reply_observations.v1"
 _OBSERVED_CATALOG_WATERMARK_KEY = "observed_model_catalog.watermark.v1"
 _CATALOG_BACKFILL_BATCH_SIZE = 500
 
+DECLARED_PREPARATION_STAGES: frozenset[str] = frozenset({
+    "context_build",
+    "request_authorization",
+    "prompt_injection",
+    "parallel_prefetch",
+    "tool_injection",
+    "passive_cadence",
+    "group_turn_notes",
+    "send_tool_injection",
+    "perception_injection",
+    "telemetry_capture",
+})
+
 
 def role_key(context):
     scope = context.scope
@@ -50,9 +63,13 @@ def _validate_record(record):
         "request_hook_signature", "signature_scope", "agent_started_at", "preparation_steps", "materials", "offered_tools"}:
         raise ValueError("core telemetry records contain only declared metadata")
     for step in record.get("preparation_steps", []):
-        if (type(step) is not dict or set(step) - {"name", "state", "started_at", "finished_at", "elapsed_ms"}
-                or step.get("name") not in {"context_build", "request_authorization", "prompt_injection", "tool_injection", "send_tool_injection", "perception_injection", "telemetry_capture"}
-                or step.get("state") not in {"returned", "failed"}
+        if type(step) is not dict or set(step) - {"name", "state", "started_at", "finished_at", "elapsed_ms"}:
+            raise ValueError("core preparation contains only declared stages and timings")
+        stage_name = step.get("name")
+        if not isinstance(stage_name, str) or stage_name not in DECLARED_PREPARATION_STAGES:
+            stage_label = stage_name[:64] if isinstance(stage_name, str) else type(stage_name).__name__
+            raise ValueError(f"core preparation contains undeclared stage: {stage_label!r}")
+        if (step.get("state") not in {"returned", "failed"}
                 or step.get("elapsed_ms") is not None and (type(step["elapsed_ms"]) is not int or step["elapsed_ms"] < 0)):
             raise ValueError("core preparation contains only declared stages and timings")
     for material in record.get("materials", []):
@@ -662,8 +679,62 @@ def query_observed_model_catalog(runtime, *, role_key_value=None):
     ]
 
 
+def _slim_signature_dict(sig):
+    """Strip bloated per-material ``context_hashes`` arrays while preserving digests & token counts."""
+    if type(sig) is not dict:
+        return sig
+    hashes = sig.get("context_hashes")
+    if isinstance(hashes, list) and hashes:
+        return {**sig, "context_hashes": []}
+    return sig
+
+
+def slim_observation_record(record, *, trim_aged_details: bool = False):
+    """Return a slimmed copy of one core-reply telemetry record with zero metric loss.
+
+    Never touches conversation history or token/cache/latency counters; always strips
+    redundant large hash arrays (``context_hashes``). When ``trim_aged_details=True``
+    (for oversized or aged live telemetry rows), also compacts verbose per-turn
+    ``offered_tools``, ``materials``, and ``preparation_steps`` lists while keeping
+    100% of token usage, cache diagnostics, latencies, and record schema validity.
+    """
+    if type(record) is not dict:
+        return record
+    changed = False
+    out = dict(record)
+    hook_sig = out.get("request_hook_signature")
+    slim_hook = _slim_signature_dict(hook_sig)
+    if slim_hook is not hook_sig:
+        out["request_hook_signature"] = slim_hook
+        changed = True
+    requests = out.get("requests")
+    if isinstance(requests, list) and requests:
+        new_requests = []
+        req_changed = False
+        for req in requests:
+            if type(req) is dict and "signature" in req:
+                orig_sig = req["signature"]
+                slim_sig = _slim_signature_dict(orig_sig)
+                if slim_sig is not orig_sig:
+                    new_requests.append({**req, "signature": slim_sig})
+                    req_changed = True
+                    continue
+            new_requests.append(req)
+        if req_changed:
+            out["requests"] = new_requests
+            changed = True
+    if trim_aged_details:
+        for list_field in ("offered_tools", "materials", "preparation_steps"):
+            val = out.get(list_field)
+            if isinstance(val, list) and val:
+                out[list_field] = []
+                changed = True
+    return out if changed else record
+
+
 def record_observation(runtime, context, record):
     """Revision fences let asynchronous snapshots finish in any order."""
+    record = slim_observation_record(record)
     _validate_record(record)
     _ensure_schema(runtime)
     raw_ctx = encode(context)

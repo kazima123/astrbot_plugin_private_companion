@@ -7,6 +7,7 @@ import json
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
+from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.models import Schedule
 from companion_v2.agenda.planning import KIND as PLANNING_KIND, planning_profile
@@ -446,7 +447,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
 
     async def test_combined_intervention_updates_both_state_and_calendar_in_single_llm_call(self):
         app, context, instruction, accepted, plan_start = await self._setup_both_domains()
-        moved_start = (plan_start + timedelta(hours=1)).isoformat()
+        moved_start = (plan_start + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
 
         seen_requests = []
 
@@ -474,7 +475,7 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         self.assertEqual(len(seen_requests), 1)
         req = seen_requests[0]
         self.assertEqual(req.output_format, "role_state")
-        self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.instruction)
+        self.assertIn(COMBINED_INTERVENTION_INSTRUCTION, req.user_instruction)
         purposes = {m.purpose for m in req.context.materials}
         self.assertIn("maintenance_basis", purposes)
         self.assertIn("planning_material", purposes)
@@ -494,16 +495,45 @@ class CombinedStateCalendarInterventionTests(HostFixture, unittest.IsolatedAsync
         self.assertTrue(cal_result.get("combined"))
         self.assertEqual(cal_result.get("saved"), 1)
 
+    async def test_followup_assistant_bubble_does_not_supersede_combined_intervention(self):
+        from companion_v2.conversation import native_history
+        from companion_v2.execution.models import stamp
+
+        app, context, instruction, _, _ = await self._setup_both_domains()
+        captured_at = app.now()
+        original = native_history.dialogue
+        rechecked = set()
+
+        def dialogue(messages, target, at, **kwargs):
+            items = original(messages, target, at, **kwargs)
+            if kwargs.get("limit") == 16 and kwargs.get("max_chars") == 8000 and at > captured_at:
+                rechecked.add(kwargs["start"])
+                if kwargs["end"] > stamp(captured_at):
+                    return (*items, {"observation_id": "second", "content_hash": "hash", "speaker": "assistant"})
+            return items
+
+        async def model(envelope):
+            self.clock.advance(timedelta(seconds=2))
+            return answered(json.dumps({"state": self._state_payload(), "calendar_changes": []}))
+
+        self.model_behavior = model
+        with patch.object(native_history, "dialogue", dialogue):
+            outcomes = await execute_both_interventions(
+                app, context, instruction, "split-reply", expected_input_epoch=0,
+            )
+        self.assertEqual([item["state"] for item in outcomes], ["succeeded"])
+        self.assertEqual(len(rechecked), 2)
+
     async def test_combined_degradation_falls_back_sequentially_state_then_calendar(self):
         app, context, instruction, accepted, plan_start = await self._setup_both_domains()
-        new_start = (plan_start + timedelta(hours=1)).isoformat()
+        new_start = (plan_start + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()
 
         call_order = []
         calendar_seen_energy = []
 
         async def model(envelope):
             fmt = envelope.original.output_format
-            if fmt == "role_state" and COMBINED_INTERVENTION_INSTRUCTION in envelope.original.instruction:
+            if fmt == "role_state" and COMBINED_INTERVENTION_INSTRUCTION in envelope.original.user_instruction:
                 call_order.append("combined")
                 # Degraded combined output: wrong top-level shape -> triggers sequential fallback!
                 return answered('{"unexpected_key": true}')

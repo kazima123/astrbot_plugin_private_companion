@@ -9,6 +9,7 @@ from .group_observation import parse_moment
 from .group_timing import clean_group_text, repeat_burst, repeat_signature
 from .group_questions import question_signal
 from .group_followup import FOLLOW_UP_REASONS, progress as followup_progress
+from .group_view_rhythm import GroupRhythmLedger, resolve_talk_value
 from .reply_settings import group_continuation_settings, group_wakeup_settings
 from .reset import batch_current, boundary
 
@@ -27,7 +28,9 @@ REASONS = {"mention": "明确 @ 机器人", "native_wakeup": "命中宿主唤醒
            "context_word": "命中配置的群聊相关词", "interest": "命中配置的兴趣词",
            "repeat": "本群复读达到配置阈值", "interjection": "命中已开启的自主插话线索",
            "cold_group": "命中配置的冷群接话策略", "role_choice": "原人格自主判断参与",
-           "behavior": "与本角色学到的群聊互动习惯相关"}
+           "behavior": "与本角色学到的群聊互动习惯相关",
+           "natural_view": "按群活跃度概率窥屏并交由前置判断",
+           "silent_view": "群聊静默间隔预测触发自然查看"}
 # Images may wake a group on their own only from the midpoint upward. Below it
 # the same setting means "images are extra context for a turn that already has a
 # textual reason", so 0.2 cannot behave exactly like 1.0.
@@ -54,6 +57,58 @@ class GroupReplyAdmission:
         self.messages, self.runtime = messages, messages.runtime
         self.observations = {}
         self._live_core_events = {}
+        self._pending_rhythm_wakes = {}
+        self.rhythm = GroupRhythmLedger()
+
+    def note_rhythm_wake(self, context, *, reason: str, at, ttl_seconds: float = 120.0) -> bool:
+        """Record a bounded silent_view / wait_recheck wake pulse for this group."""
+        key = self._rhythm_key(context)
+        if not key or reason not in ("silent_view", "wait_recheck"):
+            return False
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        expires_at = now_ts + max(10.0, float(ttl_seconds))
+        self._pending_rhythm_wakes[key] = {
+            "reason": reason,
+            "at": now_ts,
+            "expires_at": expires_at,
+        }
+        while len(self._pending_rhythm_wakes) > MAX_GROUPS:
+            self._pending_rhythm_wakes.pop(next(iter(self._pending_rhythm_wakes)))
+        return True
+
+    def peek_rhythm_wake(self, context, *, at) -> dict | None:
+        key = self._rhythm_key(context)
+        entry = self._pending_rhythm_wakes.get(key)
+        if not isinstance(entry, dict):
+            return None
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        if now_ts > float(entry.get("expires_at") or 0.0):
+            self._pending_rhythm_wakes.pop(key, None)
+            return None
+        return dict(entry)
+
+    def consume_rhythm_wake(self, context, *, at) -> str:
+        key = self._rhythm_key(context)
+        entry = self._pending_rhythm_wakes.pop(key, None)
+        if not isinstance(entry, dict):
+            return ""
+        now_ts = at.timestamp() if hasattr(at, "timestamp") else float(at)
+        if now_ts > float(entry.get("expires_at") or 0.0):
+            return ""
+        return str(entry.get("reason") or "")
+
+    def _rhythm_key(self, context) -> str:
+        scope = context.scope
+        return ":".join((
+            str(scope.installation_id),
+            str(scope.platform),
+            str(scope.bot_id),
+            str(scope.account_id),
+            str(scope.native_scope_id),
+            str(getattr(scope, "session_id", "")),
+            str(getattr(context.role_binding.role, "subject_id", context.role_binding.role)),
+            str(getattr(context.role_binding, "revision", 0)),
+        ))
 
     def _key(self, context):
         scope = context.scope
@@ -69,6 +124,19 @@ class GroupReplyAdmission:
         for key in tuple(self._live_core_events):
             if key[:6] == route:
                 del self._live_core_events[key]
+        prefix = ":".join((
+            str(window.installation_id),
+            str(window.platform),
+            str(window.bot_id),
+            str(window.account_id),
+            str(window.native_scope_id),
+        )) + ":"
+        for rkey in tuple(self.rhythm._groups):
+            if rkey.startswith(prefix):
+                self.rhythm.reset_group(rkey)
+        for rkey in tuple(self._pending_rhythm_wakes):
+            if rkey.startswith(prefix):
+                self._pending_rhythm_wakes.pop(rkey, None)
 
     def note_live_core_turn(self, context, event_id, *, active):
         if not isinstance(event_id, str) or not event_id:
@@ -147,20 +215,30 @@ class GroupReplyAdmission:
             item["event_id"] = event_id
         if item not in self.observations[key]:
             self.observations[key].append(item)
+            self.rhythm.observe_external_message(
+                self._rhythm_key(context),
+                timestamp=received_at.timestamp(),
+            )
 
     def candidate(self, context, *, text, instruction, at, settings, participation,
                   mentioned=False, native_wakeup=False, mentions_others=False, reply_ids=(),
-                  mentions_all=False, quoted_bot=False, has_image=False, persona_name="", event_id=None,
-                  continuation=None, merged_event_ids=()):
+                  mentions_all=False, quoted_bot=False, quoted_other=False, has_image=False, persona_name="", event_id=None,
+                  continuation=None, merged_event_ids=(), turn_intent_bundle=None, group_mood=None,
+                  conservative_without_laya=False, mentioned_other_ids=(), quoted_sender_ids=()):
         self.messages.group_context.authorize(context, self.messages.tasks.now())
         wakeup = group_wakeup_settings(settings)
         if mentioned:
             return "mention"
-        if self._quoted_reply(context, reply_ids, instruction, at):
-            return "quoted_reply"
-        if quoted_bot:
-            return "native_quote"
-        if native_wakeup:
+        quoted_own = self._quoted_reply(context, reply_ids, instruction, at)
+        # When the speaker explicitly @-mentions another member without @-mentioning
+        # the bot, quoting an earlier bot message (e.g. discussing an image the bot
+        # sent) must not force-wake and hijack the group queue.
+        if not mentions_others and not quoted_other:
+            if quoted_own:
+                return "quoted_reply"
+            if quoted_bot:
+                return "native_quote"
+        if native_wakeup and not quoted_other and not (mentions_others and not mentions_all and (quoted_own or quoted_bot)):
             return "mention_all" if mentions_all else "native_wakeup"
         compact = clean_group_text(text)
         direct = list(wakeup["group_wakeup_direct_words"])
@@ -172,8 +250,11 @@ class GroupReplyAdmission:
                           and any(word and word.casefold() in compact.casefold() for word in direct))
         if matches_direct and not mentions_others:
             return "direct_word"
+        if quoted_other or (reply_ids and not (quoted_bot or quoted_own)):
+            return ""
         continuation = continuation if continuation is not None else self.continuation_status(
-            context, instruction, at, settings=settings, event_id=event_id)
+            context, instruction, at, settings=settings, event_id=event_id,
+            conservative_without_laya=conservative_without_laya)
         if continuation["limit_reached"]:
             return ""
         if mentions_others:
@@ -208,34 +289,107 @@ class GroupReplyAdmission:
                 return "repeat"
         if self._behavior_candidate(context, compact, wakeup, participation):
             return "behavior"
+        # Without Laya pre-gate, unsolicited weak wakes share a cooldown so group
+        # chatter cannot trigger back-to-back bot chime-ins every few seconds.
+        weak_wake_cooldown = (
+            conservative_without_laya
+            and self._within_group_cooldown(
+                context,
+                instruction,
+                at,
+                cooldown_seconds=max(wakeup["group_wakeup_cooldown_seconds"], 120),
+            )
+        )
         # A repeated question or interest keyword is still a literal repeat.
         # Other candidates remain references for the ordinary role reply.
         question = (self.question_reference(context, text=compact, instruction=instruction, at=at,
                                             settings=settings, event_id=event_id,
-                                            merged_event_ids=merged_event_ids)
+                                            merged_event_ids=merged_event_ids,
+                                            turn_intent_bundle=turn_intent_bundle,
+                                            group_mood=group_mood)
                     if wakeup["group_wakeup_question_enabled"] else {"score": 0})
-        if (wakeup["group_wakeup_question_enabled"] and question["score"] > 0
-                and question["score"] >= wakeup["group_wakeup_question_threshold"]):
+        if (not weak_wake_cooldown and wakeup["group_wakeup_question_enabled"] and question["score"] > 0
+                and question.get("public_help") and question["score"] >= wakeup["group_wakeup_question_threshold"]):
             return "question"
-        if any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_context_words"]):
+        if not weak_wake_cooldown and any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_context_words"]):
             return "context_word"
-        if (any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_interest_keywords"])
+        if (not weak_wake_cooldown
+                and any(word.casefold() in compact.casefold() for word in wakeup["group_wakeup_interest_keywords"])
                 and self._sample(context, "interest", wakeup["group_wakeup_interest_probability"],
                                  event_id, at, compact)):
             return "interest"
         if participation["enable_group_interjection"]:
             from .group_interjection import openings
-            signals = openings(compact)
+            signals = openings(compact, turn_intent_bundle=turn_intent_bundle)
             # Broad open_question cues cannot reopen disabled/below-threshold
             # public questions through the independent interjection switch.
             if "refusal" not in signals and "joke_reaction" in signals:
+                if weak_wake_cooldown:
+                    return ""
                 return "interjection"
         if wakeup["group_wakeup_cold_group_enabled"]:
             previous = [parse_moment(item["received_at"]) for item in items if item != current]
             previous = [when for when in previous if when is not None and when < at]
             if previous and (at - max(previous)).total_seconds() >= wakeup["group_wakeup_cold_group_idle_minutes"] * 60:
                 return "cold_group"
+        # Natural probabilistic view channel (talk_value^2 + turn-debt pacing).
+        # Prefer routing through Laya pre-gate; without Laya, stay off by default
+        # unless explicitly opted in (and capped conservatively to avoid token burn).
+        raw_talk = settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0
+        talk_value = resolve_talk_value(raw_talk, default=0.0)
+        allow_without_laya = (
+            isinstance(settings, dict)
+            and settings.get("group_natural_view_without_laya_enabled") is True
+        )
+        if talk_value > 0.0 and (not conservative_without_laya or allow_without_laya):
+            pending_wake = self.consume_rhythm_wake(context, at=at)
+            if pending_wake == "silent_view":
+                return "silent_view"
+            if pending_wake == "wait_recheck":
+                return "natural_view"
+            effective_talk = min(talk_value, 0.15) if conservative_without_laya else talk_value
+            rhythm_event = str(event_id or digest([stamp(at), compact]))
+            view = self.rhythm.evaluate_natural_view(
+                self._rhythm_key(context),
+                talk_value=effective_talk,
+                event_id=rhythm_event,
+                forced=False,
+            )
+            if view.admit:
+                return "natural_view"
         return ""
+
+    def record_rhythm_bot_turn(self, context, *, settings=None, talk_value=None, forced=False, at=None):
+        """Record a completed bot turn in the per-group rhythm debt ledger."""
+        raw_talk = (
+            talk_value
+            if talk_value is not None
+            else (settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0)
+        )
+        ts = at.timestamp() if at is not None else None
+        return self.rhythm.record_bot_turn(
+            self._rhythm_key(context),
+            talk_value=resolve_talk_value(raw_talk, default=0.0),
+            forced=bool(forced),
+            timestamp=ts,
+        )
+
+    def check_silent_view(self, context, *, at, settings=None, talk_value=None, seed_id="",
+                          min_seconds=15.0, max_seconds=300.0):
+        """Evaluate one-shot silence-interval prediction check when group quiets down."""
+        raw_talk = (
+            talk_value
+            if talk_value is not None
+            else (settings.get("group_talk_value", 0.0) if isinstance(settings, dict) else 0.0)
+        )
+        return self.rhythm.check_silent_view(
+            self._rhythm_key(context),
+            now_ts=at.timestamp(),
+            talk_value=resolve_talk_value(raw_talk, default=0.0),
+            seed_id=seed_id,
+            min_seconds=min_seconds,
+            max_seconds=max_seconds,
+        )
 
     def _behavior_candidate(self, context, text, wakeup, participation):
         if not wakeup["group_wakeup_enabled"] or not participation.get("enable_group_behavior_imitation", False):
@@ -244,7 +398,7 @@ class GroupReplyAdmission:
         return GroupBehavior(self.messages).candidate(context, text=text)
 
     def question_reference(self, context, *, text, instruction, at, settings, event_id=None,
-                           merged_event_ids=()):
+                           merged_event_ids=(), turn_intent_bundle=None, group_mood=None):
         wakeup = group_wakeup_settings(settings)
         excluded = set(merged_event_ids)
         if event_id is not None:
@@ -254,7 +408,9 @@ class GroupReplyAdmission:
         return question_signal(text, recent=recent, at=at,
             speaker_id=context.actor.principal.native_account_id,
             bot_turns=self._current_core_turns(context, instruction, at),
-            cooldown_seconds=wakeup["group_wakeup_cooldown_seconds"])
+            cooldown_seconds=wakeup["group_wakeup_cooldown_seconds"],
+            turn_intent_bundle=turn_intent_bundle,
+            group_mood=group_mood)
 
     def record(self, context, batch_id, *, reason, mentioned):
         key = PREFIX + batch_id
@@ -307,7 +463,8 @@ class GroupReplyAdmission:
             (self._core_key(context), json.dumps({"version": 1, "turns": turns[-MAX_OBSERVATIONS:]},
                                                ensure_ascii=False, sort_keys=True)))
 
-    def record_core_reply(self, context, event_id, *, instruction, reason, mentioned, at, continuation=None):
+    def record_core_reply(self, context, event_id, *, instruction, reason, mentioned, at, continuation=None,
+                          talk_value=None):
         """Remember a core turn without opening a V2 batch or delivery task."""
         with self.runtime.transaction() as connection:
             turns = self._core_turns(context)
@@ -326,6 +483,8 @@ class GroupReplyAdmission:
             if continuation is not None:
                 saved["followup_seconds"] = continuation["seconds"]
                 saved["followup_base_turns"] = continuation["used_turns"]
+            if talk_value is not None:
+                saved["talk_value"] = resolve_talk_value(talk_value, default=0.0)
             turns.append(saved)
             self._save_core_turns(connection, context, turns)
             return saved
@@ -334,8 +493,10 @@ class GroupReplyAdmission:
         return next((turn for turn in self._core_turns(context)
                      if turn.get("event_id") == event_id and turn.get("context_key") == context.key), None)
 
-    def mark_core_reply(self, context, event_id, *, stage, at, platform_ids=()):
+    def mark_core_reply(self, context, event_id, *, stage, at, platform_ids=(), text=None,
+                        settings=None, talk_value=None):
         """Record observed host calls, never platform confirmation or retry eligibility."""
+        rhythm_record = None
         with self.runtime.transaction() as connection:
             turns = self._core_turns(context)
             saved = next((turn for turn in turns if turn.get("event_id") == event_id
@@ -350,7 +511,8 @@ class GroupReplyAdmission:
                 if saved["send_state"] not in ("unknown", "denied"):
                     saved["send_state"] = "started"
             elif stage == "send_returned":
-                if saved["send_returns"] == 0:
+                first_return = saved["send_returns"] == 0
+                if first_return:
                     saved["first_returned_at"] = stamp(at)
                     previous = followup_progress([turn for turn in self._current_core_turns(
                         context, None, at, instruction_digest=saved["instruction_digest"]) if turn["event_id"] != event_id], at=at,
@@ -362,6 +524,26 @@ class GroupReplyAdmission:
                 if saved["send_state"] not in ("unknown", "denied"):
                     saved["send_state"] = "returned"
                 saved["platform_ids"] = list(dict.fromkeys((*saved["platform_ids"], *platform_ids)))[-MAX_OBSERVATIONS:]
+                if isinstance(text, str):
+                    clean_sent = clean_group_text(text)
+                    if clean_sent:
+                        existing_text = str(saved.get("text") or "").strip()
+                        combined = f"{existing_text} {clean_sent}".strip() if existing_text else clean_sent
+                        saved["text"] = combined[:160]
+                if first_return:
+                    forced = bool(saved.get("mentioned")) or saved.get("reason") in (
+                        "mention", "quoted_reply", "native_quote",
+                    )
+                    effective_talk = (
+                        talk_value
+                        if talk_value is not None
+                        else (
+                            settings.get("group_talk_value")
+                            if isinstance(settings, dict) and "group_talk_value" in settings
+                            else saved.get("talk_value")
+                        )
+                    )
+                    rhythm_record = (effective_talk, forced)
             elif stage == "send_unknown":
                 saved["unknown_sends"] += 1
                 saved["send_state"] = "unknown"
@@ -374,7 +556,29 @@ class GroupReplyAdmission:
             elif stage == "completed" and saved["state"] != "completed":
                 saved.update(state="completed", completed_at=stamp(at))
             self._save_core_turns(connection, context, turns)
-            return saved
+        if rhythm_record is not None:
+            try:
+                from . import group_topic_gate
+                group_topic_gate.commit_reply(
+                    self.runtime,
+                    context,
+                    at=at,
+                    reason=str(saved.get("reason") or ""),
+                    sender=str(saved.get("speaker_id") or ""),
+                    event_id=event_id,
+                    only_if_initialized=True,
+                )
+            except Exception:
+                pass
+            effective_talk, forced = rhythm_record
+            self.record_rhythm_bot_turn(
+                context,
+                settings=settings,
+                talk_value=effective_talk,
+                forced=forced,
+                at=at,
+            )
+        return saved
 
     def mark_core_reply_logged(self, context, event_id, stage):
         with self.runtime.transaction() as connection:
@@ -389,9 +593,10 @@ class GroupReplyAdmission:
 
     def _current_core_turns(self, context, instruction, at, *, instruction_digest=None):
         reset = boundary(self.runtime, context.scope)
+        expected_digest = instruction_digest or digest(instruction)
         return [turn for turn in self._core_turns(context)
                 if turn.get("scope_key") == context.scope.key
-                and turn.get("instruction_digest") == (instruction_digest or digest(instruction))
+                and turn.get("instruction_digest") == expected_digest
                 and (when := parse_moment(turn.get("admitted_at"))) is not None and when <= at
                 and (reset is None or stamp(when) > reset["reset_at"])]
 
@@ -409,7 +614,70 @@ class GroupReplyAdmission:
                  and turn.get("send_state") == "returned" and turn.get("send_returns", 0) > 0]
         return tuple(items), tuple(turns)
 
-    def mark_core_participation(self, context, event_id, *, mode, reason, act="", signature="", source="", decision_action=""):
+    def recent_bot_messages(self, context, instruction, *, at, max_age_hours=12):
+        """Return returned core group replies with text for ``[我]`` transcript rendering."""
+        _, turns = self.native_participation_history(
+            context, instruction, at=at, max_age_hours=max_age_hours,
+        )
+        enriched = []
+        missing_event_ids = []
+        for turn in turns:
+            copy = dict(turn)
+            if not str(copy.get("text") or "").strip() and copy.get("event_id"):
+                missing_event_ids.append(str(copy["event_id"]))
+            enriched.append(copy)
+        if missing_event_ids:
+            from .native_history import group_body, group_rows, prefetch_references
+            from companion_v2.sources.dependencies import validation_batch
+            by_event = {}
+            missing = set(missing_event_ids)
+            candidates = group_rows(self.runtime, context, kind="assistant", end=stamp(at), limit=64)
+            with validation_batch(self.runtime, at):
+                matched_obs_ids = [
+                    row["observation_id"] for row in candidates
+                    if row["event_id"] in missing and row["observation_id"]
+                ]
+                if matched_obs_ids:
+                    prefetch_references(self.runtime, matched_obs_ids, context, at)
+                for row in reversed(candidates):
+                    eid = row["event_id"]
+                    if eid not in missing:
+                        continue
+                    try:
+                        payload = group_body(self.messages, row, context, at)
+                    except (TaskError, ValueError, TypeError, KeyError):
+                        continue
+                    text = clean_group_text(payload["text"])
+                    by_event[eid] = (by_event.get(eid, "") + " " + text).strip()[:160]
+            for item in enriched:
+                if not str(item.get("text") or "").strip():
+                    item["text"] = by_event.get(str(item.get("event_id") or ""), "")
+        return tuple(item for item in enriched if str(item.get("text") or "").strip())
+
+    def close_wait(self, context, event_id, *, wake_at, at):
+        """Close one original, unsent wait. A later event is a separate turn."""
+        if not event_id or wake_at is None or at.timestamp() < wake_at:
+            return False
+        with self.runtime.transaction() as connection:
+            turns = self._core_turns(context)
+            if not turns:
+                return False
+            turn = turns[-1]
+            choice = turn.get("participation") or {}
+            reset = boundary(self.runtime, context.scope)
+            if (turn.get("context_key") != context.key or turn.get("event_id") != event_id
+                    or turn.get("state") != "completed" or turn.get("send_state") != "not_started"
+                    or choice.get("decision_action") != "wait" or choice.get("wait_until") != wake_at
+                    or choice.get("wait_closed_at")
+                    or (reset and turn.get("admitted_at", "") <= reset["reset_at"])
+                    or self.messages.recalls.recalled(context.scope, event_id, turn["speaker_id"])):
+                return False
+            choice["wait_closed_at"] = stamp(at)
+            self._save_core_turns(connection, context, turns)
+            return True
+
+    def mark_core_participation(self, context, event_id, *, mode, reason, act="", signature="", source="",
+                                decision_action="", wait_until=None):
         """Record the role's actual native choice without a legacy reply batch."""
         with self.runtime.transaction() as connection:
             turns = self._core_turns(context)
@@ -421,6 +689,8 @@ class GroupReplyAdmission:
                     saved["participation"]["source"] = source
                 if decision_action:
                     saved["participation"]["decision_action"] = decision_action
+                if decision_action == "wait" and type(wait_until) in (int, float):
+                    saved["participation"]["wait_until"] = wait_until
                 self._save_core_turns(connection, context, turns)
 
     def _intervening_message(self, context, after, at, event_id):
@@ -438,7 +708,28 @@ class GroupReplyAdmission:
             return True
         return False
 
-    def _core_continuation(self, context, turn, at, *, event_id=None, seconds=FOLLOW_UP_SECONDS):
+    def _within_group_cooldown(self, context, instruction, at, *, cooldown_seconds):
+        if cooldown_seconds <= 0:
+            return False
+        for turn in reversed(self._current_core_turns(context, instruction, at)):
+            if turn.get("send_state") != "returned" or turn.get("send_returns", 0) <= 0:
+                continue
+            when = parse_moment(turn.get("returned_at") or turn.get("admitted_at"))
+            if when is not None and 0 <= (at - when).total_seconds() < cooldown_seconds:
+                return True
+            break
+        return False
+
+    def _core_continuation(
+        self,
+        context,
+        turn,
+        at,
+        *,
+        event_id=None,
+        seconds=FOLLOW_UP_SECONDS,
+        same_speaker_only=False,
+    ):
         returned = turn.get("state") == "completed" and turn.get("send_state") == "returned"
         if (turn.get("scope_key") != context.scope.key
                 or (not returned and turn.get("context_key") != context.key)
@@ -448,6 +739,9 @@ class GroupReplyAdmission:
         choice = turn.get("participation") or {}
         if (turn.get("state") == "completed" and turn.get("send_state") == "not_started"
                 and choice.get("source") == "laya" and choice.get("decision_action") == "wait"):
+            deadline = choice.get("wait_until")
+            if choice.get("wait_closed_at") or (deadline is not None and at.timestamp() >= deadline):
+                return ""
             when = parse_moment(turn.get("admitted_at"))
             if when is not None and any(item["speaker_id"] != turn["speaker_id"]
                     and when < (parse_moment(item["received_at"]) or when) <= at
@@ -464,6 +758,11 @@ class GroupReplyAdmission:
         when = parse_moment(turn.get("returned_at"))
         if (turn.get("state") != "completed" or turn.get("send_state") != "returned"
                 or when is None or not 0 <= (at - when).total_seconds() <= seconds):
+            return ""
+        # When Laya is disabled/unavailable, restrict automatic follow-ups strictly
+        # to the member who initiated the previous bot turn so bystander chatter
+        # cannot hijack the follow-up window.
+        if same_speaker_only and turn.get("speaker_id") != context.actor.principal.native_account_id:
             return ""
         # The first reply after a bot send can come from any group member.
         # Keep that member's short burst together, but stop when another
@@ -484,7 +783,24 @@ class GroupReplyAdmission:
             return False
         return not (choice.get("source") == "laya" and choice.get("decision_action") == "wait")
 
-    def continuation_status(self, context, instruction, at, *, settings, event_id=None):
+    _EXPLICIT_WAKE_REASONS = frozenset({
+        "mention",
+        "quoted_reply",
+        "native_quote",
+        "direct_word",
+        "wake_word_with_other_mention",
+    })
+
+    def continuation_status(
+        self,
+        context,
+        instruction,
+        at,
+        *,
+        settings,
+        event_id=None,
+        conservative_without_laya=False,
+    ):
         policy = group_continuation_settings(settings)
         seconds = policy["group_conversation_followup_seconds"]
         maximum = policy["group_conversation_followup_max_turns"]
@@ -492,14 +808,42 @@ class GroupReplyAdmission:
         turns = self._current_core_turns(context, instruction, at)
         legacy = self._legacy_followup_turns(context, instruction, at)
         turns = [turn for turn in (*legacy, *turns) if turn.get("event_id") != event_id]
+        # When Laya is disabled/unavailable, keep explicit-wake follow-up behavior
+        # intact (@mention / quote / direct word) while containing follow-ups that
+        # originated from unsolicited weak wakes (interjection / interest / question)
+        # so bystanders cannot snowball them into runaway group chatter.
+        weak_anchor = False
+        if conservative_without_laya and turns:
+            for turn in reversed(turns):
+                if turn.get("state") == "completed" and turn.get("send_state") == "returned":
+                    turn_reason = str(turn.get("reason") or "")
+                    if turn_reason and turn_reason not in FOLLOW_UP_REASONS:
+                        weak_anchor = turn_reason not in self._EXPLICIT_WAKE_REASONS
+                        break
+        if weak_anchor:
+            seconds = min(seconds, max(20, seconds // 2))
+            maximum = min(maximum, 1)
         current = followup_progress(turns, at=at, seconds=seconds)
         limited = enabled and current["used_turns"] + current["pending_turns"] >= maximum
-        reason = self._continuation(context, instruction, at, event_id=event_id, seconds=seconds) if enabled else ""
+        reason = (
+            self._continuation(
+                context,
+                instruction,
+                at,
+                event_id=event_id,
+                seconds=seconds,
+                same_speaker_only=weak_anchor,
+            )
+            if enabled
+            else ""
+        )
         if (reason and current["anchor_at"] is not None and not current["active"]
                 and turns and turns[-1].get("reason") in FOLLOW_UP_REASONS):
             reason = ""
         return {**current, "enabled": enabled, "seconds": seconds, "max_turns": maximum,
-                "limit_reached": limited, "candidate_reason": "" if limited else reason}
+                "limit_reached": limited, "candidate_reason": "" if limited else reason,
+                "conservative_without_laya": bool(conservative_without_laya),
+                "weak_anchor_contained": bool(weak_anchor)}
 
     def _legacy_followup_turns(self, context, instruction, at):
         rows = self.runtime.read_all("""SELECT b.batch_id, b.created_at, a.value AS admission,
@@ -535,7 +879,16 @@ class GroupReplyAdmission:
                           "reason": reason})
         return turns
 
-    def _continuation(self, context, instruction, at, *, event_id=None, seconds=FOLLOW_UP_SECONDS):
+    def _continuation(
+        self,
+        context,
+        instruction,
+        at,
+        *,
+        event_id=None,
+        seconds=FOLLOW_UP_SECONDS,
+        same_speaker_only=False,
+    ):
         core = self._current_core_turns(context, instruction, at)
         row = self.runtime.read_one("""SELECT b.*, f.state AS flow_state, f.deadline_at
             FROM conversation_flows f JOIN conversation_batches b ON b.batch_id = f.batch_id
@@ -547,7 +900,14 @@ class GroupReplyAdmission:
                     break
                 if turn.get("event_id") == event_id:
                     continue
-                result = self._core_continuation(context, turn, at, event_id=event_id, seconds=seconds)
+                result = self._core_continuation(
+                    context,
+                    turn,
+                    at,
+                    event_id=event_id,
+                    seconds=seconds,
+                    same_speaker_only=same_speaker_only,
+                )
                 if result:
                     return result
                 if not self._is_silent_skip_turn(turn, speaker):

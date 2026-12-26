@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
 from companion_v2.execution.service import outcome
+from companion_v2.foundation.worker_reaping import reap_done_workers
 
 from .models import owner_key, text, timestamp
 from .configuration import validate_schedule
@@ -130,6 +131,24 @@ class MemorySchedule:
                 logger.warning("Memory schedule configuration row failed error_type=%s", type(error).__name__)
                 self.results["configuration"] = {"state": "failed", "code": "memory_schedule_configuration"}
 
+    def _paused_for_delegation(self, context, values=None) -> bool:
+        memory = getattr(self.reflection, "memory", None)
+        mem_ctx = getattr(memory, "context", None)
+        if values is not None:
+            if not bool(values.get("memory.pause_background_reflection_when_delegated", True)):
+                return False
+            delegated_fn = getattr(mem_ctx, "delegated", None)
+            if callable(delegated_fn):
+                return bool(delegated_fn(context))
+            return bool(getattr(memory, "delegated", lambda: False)())
+        pause_fn = getattr(mem_ctx, "pause_background_reflection", None)
+        if callable(pause_fn):
+            return bool(pause_fn(context))
+        delegated_fn = getattr(mem_ctx, "delegated", None)
+        if callable(delegated_fn):
+            return bool(delegated_fn(context))
+        return bool(getattr(memory, "delegated", lambda: False)())
+
     def _sync_configuration(self, context, role_instruction):
         settings = self.reflection.memory.settings
         if settings is None:
@@ -138,7 +157,11 @@ class MemorySchedule:
         validate_schedule(values)
         key = "memory-daily-" + owner_key(context)
         row = self.runtime.read_one("SELECT * FROM memory_schedules WHERE schedule_id = ?", (key,))
-        enabled = values["memory.enabled"] and values["memory.reflection_enabled"]
+        enabled = (
+            values["memory.enabled"]
+            and values["memory.reflection_enabled"]
+            and not self._paused_for_delegation(context, values)
+        )
         if row is None and not enabled:
             return
         if row and not enabled:
@@ -205,12 +228,15 @@ class MemorySchedule:
         if self.recovery.state == "running":
             return
         self._schedule_configuration_refresh()
-        for key, worker in tuple(self.workers.items()):
-            if worker.done():
-                del self.workers[key]
-                if not worker.cancelled():
-                    error = worker.exception()
-                    self.results[key] = {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
+        reap_done_workers(
+            self.workers,
+            on_result=lambda key, _worker, result: self.results.__setitem__(key, result),
+            on_error=lambda key, _worker, _exc: self.results.__setitem__(
+                key, {"state": "failed", "code": "memory_schedule_failed"}
+            ),
+            log=logger,
+            label="memory_schedule",
+        )
         capacity = self.reflection.tasks.limits.background_slots - len(self.workers)
         self.continuations.advance(capacity)
         capacity -= len(self.continuations.workers)
@@ -234,6 +260,8 @@ class MemorySchedule:
         context = TaskContext.restore(json.loads(row["context_json"]))
         try:
             self.reflection.memory.writer.access.check(context, "memory.reflect")
+            if self._paused_for_delegation(context):
+                return {"state": "skipped", "code": "memory_reflection_paused_when_delegated"}
             settings = json.loads(row["settings_json"])
             batch_id = row["pending_batch"]
             if batch_id is None:

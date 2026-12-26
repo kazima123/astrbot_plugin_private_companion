@@ -1,10 +1,21 @@
 # 开发文档
 
-按读者与任务选择入口：
+> [!IMPORTANT]
+> **使用前请先阅读 [陪伴插件 Wiki](https://vue.syuan.org)**　[首次配置](https://vue.syuan.org/guide/quick-start/) · [查找设置](https://vue.syuan.org/guide/config-location/) · [故障排查](https://vue.syuan.org/guide/troubleshooting/)
+
+向主仓库提交贡献并请求合入，默认表示认可提交时的插件许可框架，并按该许可授权贡献。若希望独立选择许可，可以将功能做成单独的 AstrBot 插件，通过 CEP v2 与陪伴插件联动。[项目许可](../LICENSE) · [贡献指南](CONTRIBUTING.md) · [联动接口](extension-development.md)
 
 ## 插件贡献者
 
-- [贡献指南](../CONTRIBUTING.md)：环境、目录边界、测试、提交和 PR 要求。
+以下记录保留贡献者、贡献内容和后续集成依据，并区分原 PR 与后续实现的归属。
+
+| 贡献者 | 贡献内容 | 后续记录 |
+| --- | --- | --- |
+| [QingFeng-CN](https://github.com/QingFeng-CN) | 表达规则可选自动采纳与负反馈冷却期 | [PR #1433](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1433) 未经 GitHub 合并；维护者据此在提交 `50b6b3c9` 调整并纳入 v7.6.4 |
+| [mofei-114](https://github.com/mofei-114) | 活动时间、熟睡期间主动状态与约定回访延迟修复 | [PR #1435](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1435) 未经 GitHub 合并；相关改进在 v7.6.5 发布，并由后续 [PR #1456](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1456) 跟进 |
+| [JosephTian876](https://github.com/JosephTian876) | 活动真实时序、熟睡状态与结构化约定回访的后续实现 | [PR #1456](https://github.com/menglimi/astrbot_plugin_private_companion/pull/1456)，主分支合并提交 `130199de`，关联 #1435 |
+
+- [贡献指南](CONTRIBUTING.md)介绍开发环境、目录边界、测试和提交要求。
 - [仓库布局与依赖](REPOSITORY_LAYOUT.md)：模块职责、依赖方向、源文件和生成文件边界。
 - [陪伴小屋前端说明](../pages/陪伴小屋/README.md)：Dashboard 页面源文件与界面开发约定。
 - [开发者日志规范](DEVELOPER_LOGGING.md)：日志字段和调试信息边界。

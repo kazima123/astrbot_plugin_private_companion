@@ -18,7 +18,7 @@ from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.qzone.capability import (
-    CAPABILITIES, EXTENSION, PUBLISH_ACTION, PUBLISH_CONVERSATION_CHANGED,
+    CAPABILITIES, EXTENSION, PUBLISH_ACTION, PUBLISH_CONVERSATION_CHANGED, READ_ACTION,
     has_publish_consent_in_other_conversation, package_descriptor,
 )
 from companion_v2.qzone.topics import SCENES, TOPIC_SPECS, allowed_scenes
@@ -153,6 +153,11 @@ class QzoneAccess:
                       "qzone_grant_missing" if not (granted and publish_granted) else "")
             runtime = self.service.status(self.context, at) if self.service is not None else {}
             runtime = dict(runtime or {})
+            settings = runtime.get("settings") or {}
+            if (active and role_enabled and granted and consented.get(READ_ACTION)
+                    and settings.get("enabled") and settings.get("auto_feed_enabled")
+                    and not runtime.get("blocked_reason")):
+                runtime["auto_feed"] = self.service.recent_auto_feed(self.context, at)
             # ``QzoneService.status`` states the credential conclusion in the same
             # read; it is presented at the top level because that is the row the
             # page renders, and it must not lag behind an acquisition that already
@@ -210,8 +215,9 @@ class QzoneAccess:
                     require(self.repository.set_role_enabled(extension_id=EXTENSION,
                         role=context.role_binding.role, bot_id=context.scope.bot_id, enabled=True,
                         expected_revision=selection.revision if selection else 0, observed_at=at))
-                binding = next(item for item in self.identities.snapshot().bindings
-                               if item.binding_id == context.actor.binding_id)
+                binding = self.identities.binding_by_id(context.actor.binding_id)
+                if binding is None:
+                    raise TaskError("identity_binding_missing", "the participant binding is unavailable")
                 for capability in (INVOKE_CAPABILITY, *CAPABILITIES):
                     if self.identities.authorize(context.actor, scope=context.scope,
                             capability=capability, observed_at=at).is_success:
@@ -232,7 +238,7 @@ class QzoneAccess:
                         expected_revision=row["revision"] if row else 0, observed_at=at))
             if not enabled:
                 owned_capabilities = {*CAPABILITIES, INVOKE_CAPABILITY}
-                for grant in self.identities.snapshot().grants:
+                for grant in self.identities.grants_for_subject(context.actor.subject):
                     if (grant.grant_id.startswith(("qzone-invoke:", "qzone-access:"))
                             and grant.subject == context.actor.subject and grant.scope == context.scope
                             and grant.capability in owned_capabilities and grant.state is GrantState.ACTIVE):

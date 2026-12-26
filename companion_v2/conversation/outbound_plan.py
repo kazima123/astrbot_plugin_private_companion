@@ -13,12 +13,23 @@ that already binds text, originals and their position.
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
+from types import MappingProxyType
+from typing import Any, Literal, Protocol
 
 from companion_v2.delivery.plan import CONTENT_KINDS, OutboundPlan
 
 
 DEFAULT_ORDER = "[]"
 MAX_ORDER_KINDS = len(CONTENT_KINDS)
+
+ReplyQuotePolicyMode = Literal["classic", "smart_gap", "smart_pushed", "probabilistic"]
+REPLY_QUOTE_POLICIES = frozenset(("classic", "smart_gap", "smart_pushed", "probabilistic"))
+DEFAULT_REPLY_QUOTE_POLICY: ReplyQuotePolicyMode = "classic"
+SMART_GAP_MIN_INTERVENING_MESSAGES = 2
+SMART_GAP_HIGH_LATENCY_SECONDS = 12.0
+SMART_PUSHED_MIN_INTERVENING_MESSAGES = 1
+SMART_PUSHED_FALLBACK_LATENCY_SECONDS = 60.0
 
 
 def component_order(settings):
@@ -93,7 +104,157 @@ def _native_message_id(value):
     return value
 
 
-def quote_target(settings, *, text, inputs):
+class ReplyQuotePolicy(Protocol):
+    """Boundary policy deciding whether a group reply part carries a native quote."""
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str: ...
+
+
+class ClassicReplyQuotePolicy:
+    """Classic fixed policy: quotes whenever enabled and text exceeds ``reply_quote_skip_chars``."""
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str:
+        threshold = settings.get("reply_quote_skip_chars", 0)
+        if threshold and len("".join(text.split())) <= threshold:
+            return ""
+        return target_id
+
+
+class SmartGapReplyQuotePolicy:
+    """Deterministic distance & latency quote policy (0 randomness).
+
+    - Forces a quote whenever intervening messages >= 2 OR response latency >= 12s
+      (eliminating visual cutting-in illusions on slow replies).
+    - Omits redundant quotes when adjacent (distance == 0) and fast (< 12s).
+    - At distance == 1, respects ``reply_quote_skip_chars``.
+    """
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str:
+        if response_latency_seconds is not None and float(response_latency_seconds) >= SMART_GAP_HIGH_LATENCY_SECONDS:
+            return target_id
+        if target_distance is not None:
+            distance = max(0, int(target_distance))
+            if distance >= SMART_GAP_MIN_INTERVENING_MESSAGES:
+                return target_id
+            if distance == 0:
+                return ""
+        elif response_latency_seconds is not None:
+            return ""
+        threshold = settings.get("reply_quote_skip_chars", 0)
+        if threshold and len("".join(text.split())) <= threshold:
+            return ""
+        return target_id
+
+
+class SmartPushedReplyQuotePolicy:
+    """Deterministic pushed-count quote policy (zero 12s latency false-positives).
+
+    - Quotes whenever at least 1 intervening message arrived (``pushed >= 1``),
+      OR extreme response delay (``>= 60s``), OR a merged multi-target turn.
+    - Omits quotes when adjacent (``pushed == 0``) and ``< 60s``, avoiding
+      redundant self-quotes during deep-thinking turns in quiet chats.
+    """
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str:
+        if bool(settings.get("_is_multitarget_route")):
+            return target_id
+        if target_distance is not None and max(0, int(target_distance)) >= SMART_PUSHED_MIN_INTERVENING_MESSAGES:
+            return target_id
+        if (
+            response_latency_seconds is not None
+            and float(response_latency_seconds) >= SMART_PUSHED_FALLBACK_LATENCY_SECONDS
+        ):
+            return target_id
+        return ""
+
+
+class ProbabilisticReplyQuotePolicy:
+    """Distance-weighted probabilistic quote policy (human-like group quoting)."""
+
+    def resolve(
+        self,
+        settings: Mapping[str, Any],
+        *,
+        text: str,
+        target_id: str,
+        target_distance: int | None = None,
+        response_latency_seconds: float | None = None,
+    ) -> str:
+        from .group_view_rhythm import should_attach_probabilistic_quote
+
+        reply_chars = len("".join(str(text or "").split()))
+        threshold = settings.get("reply_quote_skip_chars", 0)
+        if threshold and reply_chars <= threshold and (target_distance is None or int(target_distance) < 3):
+            return ""
+        distance = max(0, int(target_distance)) if target_distance is not None else 0
+        elapsed = float(response_latency_seconds) if response_latency_seconds is not None else 5.0
+        prev_was_self = bool(settings.get("_prev_group_message_was_self", False))
+        seed_key = str(settings.get("_quote_seed_key") or target_id)
+        attach, _prob = should_attach_probabilistic_quote(
+            seed_key=seed_key,
+            target_id=target_id,
+            reply_chars=reply_chars,
+            prev_was_self=prev_was_self,
+            elapsed_seconds=elapsed,
+            target_distance=distance,
+        )
+        return target_id if attach else ""
+
+
+REPLY_QUOTE_POLICY_REGISTRY: MappingProxyType[str, ReplyQuotePolicy] = MappingProxyType({
+    "classic": ClassicReplyQuotePolicy(),
+    "smart_gap": SmartGapReplyQuotePolicy(),
+    "smart_pushed": SmartPushedReplyQuotePolicy(),
+    "probabilistic": ProbabilisticReplyQuotePolicy(),
+})
+
+
+def resolve_reply_quote_policy(mode: str | None) -> ReplyQuotePolicy:
+    """Resolve the reply quote strategy from ``REPLY_QUOTE_POLICY_REGISTRY``."""
+    key = str(mode or DEFAULT_REPLY_QUOTE_POLICY).strip().lower()
+    return REPLY_QUOTE_POLICY_REGISTRY.get(key, REPLY_QUOTE_POLICY_REGISTRY[DEFAULT_REPLY_QUOTE_POLICY])
+
+
+def quote_target(
+    settings,
+    *,
+    text,
+    inputs,
+    target_distance: int | None = None,
+    response_latency_seconds: float | None = None,
+):
     """The native message this part quotes, or an empty string."""
     if not settings.get("reply_quote_enabled", False):
         return ""
@@ -101,10 +262,17 @@ def quote_target(settings, *, text, inputs):
         return ""
     if not inputs:
         return ""
-    threshold = settings.get("reply_quote_skip_chars", 0)
-    if threshold and len("".join(text.split())) <= threshold:
+    target_id = _native_message_id(inputs[0][0])
+    if not target_id:
         return ""
-    return _native_message_id(inputs[0][0])
+    policy = resolve_reply_quote_policy(settings.get("reply_quote_policy"))
+    return policy.resolve(
+        settings,
+        text=text,
+        target_id=target_id,
+        target_distance=target_distance,
+        response_latency_seconds=response_latency_seconds,
+    )
 
 
 def mention_targets(settings, *, inputs):
@@ -115,7 +283,17 @@ def mention_targets(settings, *, inputs):
     return (sender,) if sender else ()
 
 
-def outbound_plan(*, settings, scope_kind, sequence, first_text_sequence, text, inputs):
+def outbound_plan(
+    *,
+    settings,
+    scope_kind,
+    sequence,
+    first_text_sequence,
+    text,
+    inputs,
+    target_distance: int | None = None,
+    response_latency_seconds: float | None = None,
+):
     """The sealed additions for one part, or None when it carries none."""
     order = component_order(settings)
     quote, mentions = "", ()
@@ -123,7 +301,13 @@ def outbound_plan(*, settings, scope_kind, sequence, first_text_sequence, text, 
     # visible answer of the turn; addressing the speaker follows the same rule.
     if (scope_kind == "group" and text.strip()
             and (sequence == first_text_sequence or not settings.get("reply_quote_first_part_only", True))):
-        quote = quote_target(settings, text=text, inputs=inputs)
+        quote = quote_target(
+            settings,
+            text=text,
+            inputs=inputs,
+            target_distance=target_distance,
+            response_latency_seconds=response_latency_seconds,
+        )
         mentions = mention_targets(settings, inputs=inputs)
     plan = OutboundPlan(quote, mentions, (), order)
     return None if plan.empty else plan

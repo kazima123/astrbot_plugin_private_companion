@@ -38,7 +38,6 @@ from .configuration_api import ConfigurationWebAPI
 from .persona_workshop_api import PersonaWorkshopWebAPI
 from .reality_access_api import RealityAccessWebAPI
 from .screen_access_api import ScreenAccessWebAPI
-from .game_access_api import GameAccessWebAPI
 from .native_extension_api import NativeExtensionWebAPI
 from .account_session_api import AccountSessionWebAPI
 from .image_material_api import ImageMaterialsWebAPI
@@ -46,6 +45,10 @@ from .qzone_api import QzoneWebAPI
 from .host_options_api import HostOptionsWebAPI
 from .storage_api import StorageWebAPI
 from .tuning_api import TuningWebAPI
+from .delivery_audit_api import DeliveryAuditWebAPI
+from .soul_sandbox_api import SoulSandboxWebAPI
+from .context_editor_api import ContextEditorWebAPI
+from .soul_api import SoulWebAPI
 from .log_api import LogWebAPI
 from .display_names import display_names
 from .huawei_health.api import HuaweiHealthWebAPI
@@ -111,7 +114,18 @@ def http_handler(handler):
             if inspect.isawaitable(value):
                 value = await value
         except Exception as error:  # noqa: BLE001 - the dashboard must get JSON, not a broken pipe
-            logger.warning("[CompanionV2] 面板接口未处理异常 handler=%s error_type=%s",
+            from companion_v2.storage.runtime import (
+                StorageReaderBusyError, StorageWriterBusyError,
+            )
+            if isinstance(error, (StorageReaderBusyError, StorageWriterBusyError)):
+                # Fast-fail instead of freezing the event loop. The page can
+                # retry; a retry after the pool drains succeeds normally.
+                logger.warning("[CompanionV2] 存储繁忙 handler=%s error_type=%s",
+                               getattr(handler, "__name__", "unknown"), type(error).__name__)
+                return {"status": "error", "message": "storage_busy",
+                        "reason": "the local store is busy; retry shortly",
+                        "data": {"code": "storage_busy"}}
+            logger.exception("[CompanionV2] 面板接口未处理异常 handler=%s error_type=%s",
                            getattr(handler, "__name__", "unknown"), type(error).__name__)
             return {"status": "error", "message": "plugin_web_internal_error",
                     "reason": "the panel request failed", "data": {"code": "plugin_web_internal_error"}}
@@ -183,13 +197,19 @@ class StagingWebAPI:
             all_routes += PersonaWorkshopWebAPI(self.controller).routes()
             all_routes += RealityAccessWebAPI(self.controller).routes()
             all_routes += ScreenAccessWebAPI(self.controller).routes()
-            all_routes += GameAccessWebAPI(self.controller).routes()
             all_routes += AccountSessionWebAPI(self.controller).routes()
             all_routes += ImageMaterialsWebAPI(self.controller).routes()
             all_routes += QzoneWebAPI(self.controller).routes()
             all_routes += HostOptionsWebAPI(self.controller).routes()
             all_routes += StorageWebAPI(self.controller).routes()
             all_routes += TuningWebAPI(self.controller).routes()
+            all_routes += DeliveryAuditWebAPI(self.controller).routes()
+            all_routes += SoulSandboxWebAPI(self.controller).routes()
+            all_routes += ContextEditorWebAPI(self.controller).routes()
+            all_routes += SoulWebAPI(self.controller).routes()
+            all_routes.sort(
+                key=lambda entry: 0 if entry[0].endswith("/perception-native/dashboard-summary") else 1
+            )
             for route, handler, methods, description in all_routes:
                 wrapped = http_handler(handler)
                 register(route, wrapped, methods, description)

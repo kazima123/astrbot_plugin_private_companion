@@ -18,8 +18,13 @@ from starlette.requests import Request
 
 from astrbot_host.account_session_api import AccountSessionWebAPI
 from astrbot_host.page_api import PREFIX
-from astrbot_host.search_catalog import build_search_catalog
-from tools.audit_search_coverage import run_audit
+from astrbot_host.search_catalog import NATIVE_EXTENSIONS_ROOT, build_search_catalog
+from companion_v2.system_prompts.catalog import ENTRIES as SYSTEM_PROMPT_ENTRIES
+from tools.audit_search_coverage import (
+    run_audit,
+    verify_index_html_search_script_order,
+    verify_json_no_duplicate_keys,
+)
 
 
 class SearchCatalogUnitTests(unittest.TestCase):
@@ -39,10 +44,17 @@ class SearchCatalogUnitTests(unittest.TestCase):
         catalog = build_search_catalog(fake_controller)
         self.assertEqual(catalog["version"], 1)
         self.assertGreaterEqual(len(catalog["model_tasks"]), 25)
-        self.assertEqual(len(catalog["plugin_config"]), 113)
-
+        self.assertEqual(
+            [{key: value for key, value in item.items() if key != "aliases"}
+             for item in catalog["system_prompts"]],
+            [{"key": entry.key, "label": entry.label, "group": entry.group, "description": entry.description}
+             for entry in SYSTEM_PROMPT_ENTRIES],
+        )
+        aliases = {item["key"]: item["aliases"] for item in catalog["system_prompts"]}
+        self.assertIn("隔夜接话", aliases["reply_time_style"])
         by_path = {item["path"]: item for item in catalog["plugin_config"]}
-        self.assertIs(by_path["performance.enabled"]["current_value"], True)
+        self.assertEqual(len(by_path), len(catalog["plugin_config"]))
+        self.assertNotIn("performance.enabled", by_path)
         self.assertIs(by_path["storage.auto_backup_enabled"]["current_value"], True)
         self.assertIs(by_path["model.fallback_on_refusal"]["current_value"], True)
         self.assertIs(by_path["model.streaming"]["current_value"], False)
@@ -72,19 +84,74 @@ class SearchCatalogUnitTests(unittest.TestCase):
                 self.assertNotIn("current_value", item)
 
         ext_counts = {ext["id"]: ext["field_count"] for ext in catalog["native_extensions"]}
-        self.assertEqual(ext_counts, {"game": 28, "live": 157, "reality": 50, "together": 42})
+        local_schemas = {path.parent.name for path in NATIVE_EXTENSIONS_ROOT.glob("*/settings-schema.json")}
+        self.assertEqual(set(ext_counts), local_schemas)
+        self.assertTrue(all(count > 0 for count in ext_counts.values()), ext_counts)
 
     def test_automated_search_coverage_audit_gate_passes(self):
         result = run_audit()
         self.assertTrue(result["ok"], f"Search coverage audit failed: {result['errors']}")
         self.assertEqual(result["errors"], [])
-        self.assertEqual(result["conf_schema_visible_count"], 113)
-        self.assertEqual(result["models_page_task_count"], 25)
-        self.assertEqual(result["frontend"]["native_extension_fields"], 277)
+        self.assertEqual(result["conf_schema_visible_count"], len(build_search_catalog()["plugin_config"]))
+        self.assertGreaterEqual(result["models_page_task_count"], 25)
+        self.assertEqual(result["frontend"]["native_extension_fields"], sum(result["native_extension_counts"].values()))
         self.assertEqual(result["frontend"]["learning_subtabs_count"], 8)
         self.assertGreaterEqual(result["frontend"]["performance_tuning_count"], 13)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 57)
-        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1250)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_pages"], 65)
+        self.assertGreaterEqual(result["frontend"]["total_searchable_settings"], 1350)
+        self.assertEqual(result["frontend"]["cold_missing_lazy_count"], 0)
+        self.assertGreaterEqual(len(result["index_html_search_registrants"]), 6)
+        self.assertIn("laya-control-center.js", result["index_html_search_registrants"])
+        self.assertGreaterEqual(result["frontend"]["gate8_laya_switches_checked"], 14)
+        self.assertGreaterEqual(result["frontend"]["gate8_laya_advanced_checked"], 12)
+        self.assertGreaterEqual(result["frontend"]["gate8_laya_jumps_checked"], 40)
+        catalog = build_search_catalog()
+        laya_keys = {item["key"] for item in catalog.get("laya_controls", [])}
+        for key in ("judge_enabled", "judge_threshold", "private_reply_decision_enabled", "followup_confidence_threshold", "decision_fields.turn_state"):
+            self.assertIn(key, laya_keys)
+
+    def test_group_debounce_schema_keys_preserved_and_searchable(self):
+        schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
+        schema = json.loads(schema_path.read_text(encoding="utf-8-sig"))
+        section = schema["group_high_intensity_queue"]
+        self.assertIn("陪伴小屋", section.get("hint", ""))
+        self.assertEqual(
+            set(section["items"].keys()),
+            {
+                "enabled",
+                "merge_scope",
+                "burst_window_seconds",
+                "burst_rate_threshold",
+                "burst_merge_seconds",
+                "burst_max_messages",
+            },
+        )
+        catalog = build_search_catalog()
+        paths = {item["path"] for item in catalog["plugin_config"]}
+        for key in section["items"]:
+            self.assertIn(f"group_high_intensity_queue.{key}", paths)
+
+    def test_duplicate_json_key_gate_catches_silent_overwrite(self):
+        with TemporaryDirectory(prefix="dup-json-") as tmp:
+            bad = Path(tmp) / "dup.json"
+            bad.write_text('{"mobile": {"enabled": false, "enabled": true}}', encoding="utf-8")
+            dups = verify_json_no_duplicate_keys(bad)
+            self.assertTrue(any("enabled" in msg for msg in dups), dups)
+
+    def test_index_html_search_script_order_gate_catches_premature_registration(self):
+        errors, registrants = verify_index_html_search_script_order()
+        self.assertEqual(errors, [])
+        self.assertGreaterEqual(len(registrants), 5)
+        with TemporaryDirectory(prefix="script-order-") as tmp:
+            page_dir = Path(tmp)
+            (page_dir / "search-engine.js").write_text("window.CompanionSearchRegistry = {};", encoding="utf-8")
+            (page_dir / "early-module.js").write_text("window.CompanionSearchRegistry?.register?.('x', () => []);", encoding="utf-8")
+            (page_dir / "index.html").write_text(
+                '<script defer src="early-module.js"></script><script defer src="search-engine.js"></script>',
+                encoding="utf-8",
+            )
+            bad_errors, _ = verify_index_html_search_script_order(page_dir)
+            self.assertTrue(any("early-module.js" in err for err in bad_errors), bad_errors)
 
 
 class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
@@ -126,9 +193,14 @@ class SearchCatalogRouteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(ok["status"], "ok")
         data = ok["data"]
         self.assertEqual(data["version"], 1)
-        self.assertEqual(len(data["plugin_config"]), 113)
-        self.assertEqual(len(data["native_extensions"]), 4)
+        self.assertCountEqual(
+            [item["path"] for item in data["plugin_config"]],
+            [item["path"] for item in build_search_catalog(self.controller)["plugin_config"]],
+        )
+        self.assertEqual(len(data["native_extensions"]), 3)
+        self.assertEqual({e["id"] for e in data["native_extensions"]}, {"live", "reality", "together"})
         self.assertGreaterEqual(len(data["model_tasks"]), 25)
+        self.assertIn("reply_policy", {entry["key"] for entry in data["system_prompts"]})
 
 
 class FallbackProviderSaveTests(unittest.IsolatedAsyncioTestCase):

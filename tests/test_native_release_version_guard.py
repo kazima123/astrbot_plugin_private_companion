@@ -27,16 +27,6 @@ class NativeReleaseVersionGuardTests(unittest.TestCase):
         changed[name] += b"\n# transport change\n"
         self.assertNotEqual(native_artifact_hashes(changed)["screen"], screen_package_hash())
 
-    def test_game_baseline_covers_turtle_soup_authoring_and_matches_runtime(self):
-        from companion_v2.games.native.provider import NativeGameProvider
-
-        files = native_artifact_source_files(ROOT)
-        with tempfile.TemporaryDirectory() as temporary:
-            provider = NativeGameProvider(None, Path(temporary), version=VERSION)
-            self.assertEqual(native_artifact_hashes(files)["game"], provider.artifact_hash)
-            files["companion_v2/games/turtle_soup_ai.py"] += b"\n# authoring change\n"
-            self.assertNotEqual(native_artifact_hashes(files)["game"], provider.artifact_hash)
-
     def source_tree(self, root):
         names = {name for group in NATIVE_HASH_FILES.values() for name in group}
         names.update(directory + "/package.py" for directory in NATIVE_HASH_GLOBS.values())
@@ -45,12 +35,12 @@ class NativeReleaseVersionGuardTests(unittest.TestCase):
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(b"VALUE = 1\n")
 
-    def test_baseline_tracks_all_seven_runtime_artifact_hashes(self):
+    def test_baseline_tracks_all_six_runtime_artifact_hashes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             self.source_tree(root)
             hashes = native_artifact_hashes(native_artifact_source_files(root))
-            self.assertEqual(set(hashes), {"content", "game", "image", "live", "reality", "screen", "together"})
+            self.assertEqual(set(hashes), {"content", "image", "live", "reality", "screen", "together"})
             baseline = native_baseline_document("2.1.1", hashes)
             verify_native_baseline("2.1.1", hashes, baseline)
 

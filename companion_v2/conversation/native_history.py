@@ -2,8 +2,8 @@
 
 import json
 
-from companion_v2.execution.models import TaskContext, TaskError, require, stamp
-from companion_v2.foundation.refs import normalize_utc
+from companion_v2.execution.models import TaskContext, TaskError, encode, require, stamp
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.sources import dependencies as source_dependencies
 from companion_v2.sources.models import GovernanceState
 from companion_v2.sources.repositories import SourceRepository, _source_from_row
@@ -12,6 +12,7 @@ from companion_v2.storage.runtime import table_exists
 
 from .messages import ConversationMessages, source_from_document
 from .native_observations import (
+    ASSISTANT_OWNER,
     REALITY_ASSISTANT_OWNER,
     TOGETHER_OWNERS,
     observations_available,
@@ -35,12 +36,15 @@ def reference_key(ref):
     return ref["kind"], ref["observation_id"]
 
 
-def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
+def rows(runtime, context, *, start=None, end=None, kind=None, turn_id=None, limit=32, group=False):
     if not observations_available(runtime):
         return ()
     has_sends = table_exists(runtime, "conversation_native_sends")
-    where = ["n.context_key = ?", "n.delivery_state IN ('input_observed', 'send_returned')"]
-    values = [context.key]
+    if group and context.scope.kind is not ScopeKind.GROUP:
+        return ()
+    where = ["n.role_binding_key = ?" if group else "n.context_key = ?",
+             "n.delivery_state IN ('input_observed', 'send_returned')"]
+    values = [encode(context.role_binding) if group else context.key]
     if start is not None:
         where.append("n.effective_at >= ?")
         values.append(start)
@@ -50,10 +54,50 @@ def rows(runtime, context, *, start=None, end=None, kind=None, limit=32):
     if kind is not None:
         where.append("n.kind = ?")
         values.append(kind)
+    order = "n.effective_at DESC, n.rowid DESC"
+    if turn_id is not None:
+        where.append("n.turn_id = ?")
+        values.append(turn_id)
+        if has_sends:
+            order = "n.effective_at DESC, COALESCE(s.rowid, n.rowid) DESC"
     query = ("SELECT n.*, s.sent_at FROM conversation_native_observations n LEFT JOIN conversation_native_sends s USING(observation_id) "
              if has_sends else "SELECT n.*, NULL AS sent_at FROM conversation_native_observations n ")
-    query += "WHERE " + " AND ".join(where) + " ORDER BY n.effective_at DESC, n.rowid DESC LIMIT ?"
-    return resolve_rows_context(runtime, runtime.read_all(query, (*values, limit)))
+    query += "WHERE " + " AND ".join(where) + " ORDER BY " + order
+    if limit is not None:
+        query += " LIMIT ?"
+        values.append(limit)
+    return resolve_rows_context(runtime, runtime.read_all(query, tuple(values)))
+
+
+def group_rows(runtime, context, **filters):
+    return rows(runtime, context, group=True, **filters)
+
+
+def group_author(runtime, row, context):
+    """Resolve the author only for an observation in this exact group window and role."""
+    if context.scope.kind is not ScopeKind.GROUP or not row:
+        raise TaskError("native_history_context", "expected a group observation")
+    raw = resolve_context_json(runtime, row["context_json"])
+    original = TaskContext.restore(json.loads(raw))
+    if (original.scope != context.scope or original.role_binding != context.role_binding
+            or row["context_key"] != original.key):
+        raise TaskError("native_history_context", "native history belongs to another group binding")
+    if row["kind"] == "assistant":
+        source = source_from_document(json.loads(row["source_json"]))
+        if source.owner != ASSISTANT_OWNER or row["delivery_state"] != "send_returned":
+            raise TaskError("native_history_changed", "not a sent group reply")
+        sender = original.actor.principal.native_account_id
+        marker = MessageRecall.from_scope(context.scope, row["event_id"], sender)
+        if runtime.read_one("SELECT 1 FROM inbox WHERE consumer = ? AND event_id = ?",
+                            (RECALL_CONSUMER, marker.key)) is not None:
+            raise TaskError("message_withdrawn", "group trigger was withdrawn")
+    return original
+
+
+def group_body(messages, row, context, at):
+    original = group_author(messages.runtime, row, context)
+    # Reuse the normal source, reset, audience, delivery and recall checks.
+    return body(messages, reference(row), original, at)
 
 
 def _format_body(row, source, record, at, *, sent_at, has_sent_row):
@@ -76,30 +120,185 @@ def _format_body(row, source, record, at, *, sent_at, has_sent_row):
                 else "native_send_return" if has_sent_row else "source_observation", **origin}
 
 
+def prefetch_references(runtime, observation_ids, context, at, *, historical=False, extra_source_ids=()):
+    """Batch-load native observations, sends, recalls, sources, and leaf edges into the active validation batch."""
+    observed_at = normalize_utc(at, field="observed_at")
+    batch = source_dependencies.active_validation_batch(runtime, observed_at)
+    if batch is None or not batch.active:
+        return
+    in_chunk = 400
+    loaded_rows = []
+    if observation_ids and observations_available(runtime):
+        obs_prefetched = batch.extras.setdefault("native_history.obs_prefetched", set())
+        obs_map = batch.extras.setdefault("native_history.obs", {})
+        sends_prefetched = batch.extras.setdefault("native_history.sends_prefetched", set())
+        sends_map = batch.extras.setdefault("native_history.sends", {})
+        missing_obs = tuple(dict.fromkeys(
+            oid for oid in observation_ids if isinstance(oid, str) and oid and oid not in obs_prefetched
+        ))
+        if missing_obs:
+            has_sends = table_exists(runtime, "conversation_native_sends")
+            select_sql = (
+                "SELECT n.*, s.sent_at AS _native_sent_at, (s.observation_id IS NOT NULL) AS _has_native_send "
+                "FROM conversation_native_observations n LEFT JOIN conversation_native_sends s USING(observation_id) "
+                "WHERE n.observation_id IN ({marks})"
+                if has_sends else
+                "SELECT n.*, NULL AS _native_sent_at, 0 AS _has_native_send "
+                "FROM conversation_native_observations n WHERE n.observation_id IN ({marks})"
+            )
+            for start in range(0, len(missing_obs), in_chunk):
+                chunk = missing_obs[start:start + in_chunk]
+                marks = ",".join("?" for _ in chunk)
+                rows_chunk = runtime.read_all(select_sql.format(marks=marks), chunk)
+                loaded_rows.extend(resolve_rows_context(runtime, rows_chunk))
+            obs_prefetched.update(missing_obs)
+            for row in loaded_rows:
+                oid = row["observation_id"]
+                obs_map[oid] = row
+                if row["kind"] != "input":
+                    sends_prefetched.add(oid)
+                    if row["_has_native_send"]:
+                        sends_map[oid] = row["_native_sent_at"]
+
+    # Collect recall markers (for input rows) and source ids (for all rows + caller extra_source_ids).
+    recall_checked = batch.extras.setdefault("native_history.recall_checked", set())
+    recalled_set = batch.extras.setdefault("native_history.recalled", set())
+    archived_rows = batch.extras.setdefault("sources.archived_rows", {})
+    meta_rows = batch.extras.setdefault("sources.meta_rows", {})
+    archived_ids = batch.extras.setdefault("sources.archived_prefetched_ids", set())
+    recall_keys = []
+    source_ids = [sid for sid in extra_source_ids if isinstance(sid, str) and sid and sid not in archived_ids]
+    parsed_keys = []
+    ctx_cache = batch.extras.setdefault("native_history.contexts", {})
+    for row in loaded_rows:
+        try:
+            source = source_from_document(json.loads(row["source_json"]))
+            src_key = (source.source_id, source.version.lineage_id, source.version.revision)
+            parsed_keys.append(src_key)
+            if src_key not in batch.full_records:
+                source_ids.append(source.source_id)
+            if row["kind"] == "input":
+                raw_ctx = row["context_json"]
+                original = ctx_cache.get(raw_ctx)
+                if original is None:
+                    original = TaskContext.restore(json.loads(raw_ctx))
+                    ctx_cache[raw_ctx] = original
+                marker = MessageRecall.from_scope(
+                    original.scope, row["event_id"], original.actor.principal.native_account_id,
+                )
+                if marker.key not in recall_checked:
+                    recall_keys.append(marker.key)
+        except (TaskError, ValueError, KeyError, TypeError):
+            continue
+
+    if recall_keys:
+        unique_recalls = tuple(dict.fromkeys(recall_keys))
+        for start in range(0, len(unique_recalls), in_chunk):
+            chunk = unique_recalls[start:start + in_chunk]
+            marks = ",".join("?" for _ in chunk)
+            for rec_row in runtime.read_all(
+                f"SELECT event_id FROM inbox WHERE consumer = ? AND event_id IN ({marks})",
+                (RECALL_CONSUMER, *chunk),
+            ):
+                recalled_set.add(rec_row["event_id"])
+        recall_checked.update(unique_recalls)
+
+    # Batch-load full SourceRecords + leaf source_dependencies into the active validation batch in one pass.
+    if source_ids:
+        unique_source_ids = tuple(dict.fromkeys(source_ids))
+        for start in range(0, len(unique_source_ids), in_chunk):
+            chunk = unique_source_ids[start:start + in_chunk]
+            marks = ",".join("?" for _ in chunk)
+            for src_row in runtime.read_all(
+                f"SELECT * FROM sources WHERE source_id IN ({marks})",
+                chunk,
+            ):
+                src_key = (src_row["source_id"], src_row["lineage_id"], src_row["source_revision"])
+                batch.rows[src_key] = src_row
+                batch.full_records[src_key] = _source_from_row(src_row)
+                archived_rows[src_key] = src_row
+                meta_rows[src_key] = src_row
+        archived_ids.update(unique_source_ids)
+
+        if parsed_keys:
+            obs_source_ids = tuple(dict.fromkeys(k[0] for k in parsed_keys))
+            has_deps: set[tuple[str, str, int]] = set()
+            for start in range(0, len(obs_source_ids), in_chunk):
+                chunk = obs_source_ids[start:start + in_chunk]
+                marks = ",".join("?" for _ in chunk)
+                for dep_row in runtime.read_all(
+                    f"SELECT DISTINCT dependent_id, dependent_lineage, dependent_revision "
+                    f"FROM source_dependencies WHERE dependent_id IN ({marks})",
+                    chunk,
+                ):
+                    has_deps.add((dep_row["dependent_id"], dep_row["dependent_lineage"], dep_row["dependent_revision"]))
+            for src_key in parsed_keys:
+                if src_key in batch.rows and src_key not in has_deps and src_key not in batch.edges:
+                    batch.edges[src_key] = []
+
+
 def body(messages, ref, context, at, *, historical=False):
     reference_key(ref)
     if not observations_available(messages.runtime):
         raise TaskError("native_history_unavailable", "native history is unavailable")
-    row = messages.runtime.read_one("SELECT * FROM conversation_native_observations WHERE observation_id=?",
-                                    (ref["observation_id"],))
+    observed_at = normalize_utc(at, field="observed_at")
+    batch = source_dependencies.active_validation_batch(messages.runtime, observed_at)
+    obs_id = ref["observation_id"]
+    if (batch is not None and batch.active
+            and obs_id in batch.extras.get("native_history.obs_prefetched", ())):
+        row = batch.extras.get("native_history.obs", {}).get(obs_id)
+        context_resolved = True
+    else:
+        row = messages.runtime.read_one("SELECT * FROM conversation_native_observations WHERE observation_id=?",
+                                        (obs_id,))
+        context_resolved = False
     if (row is None or reference(row) != ref or row["context_key"] != context.key
             or row["delivery_state"] not in ("input_observed", "send_returned") or row["observed_at"] > stamp(at)):
         raise TaskError("native_history_changed", "the native history changed or was not sent")
-    original = TaskContext.restore(json.loads(resolve_context_json(messages.runtime, row["context_json"])))
+    raw_ctx = row["context_json"] if context_resolved else resolve_context_json(messages.runtime, row["context_json"])
+    if batch is not None and batch.active:
+        ctx_cache = batch.extras.setdefault("native_history.contexts", {})
+        original = ctx_cache.get(raw_ctx)
+        if original is None:
+            original = TaskContext.restore(json.loads(raw_ctx))
+            ctx_cache[raw_ctx] = original
+    else:
+        original = TaskContext.restore(json.loads(raw_ctx))
     if original.key != context.key or original.scope != context.scope:
         raise TaskError("native_history_context", "native history belongs to another authenticated context")
     source = source_from_document(json.loads(row["source_json"]))
-    validate_observation(messages.runtime, row, context, source, original=original)
-    if not historical and not source_current(messages.runtime, source):
-        raise TaskError("conversation_context_reset", "native history precedes this window's reset")
+    recalled_keys = None
+    if batch is not None and batch.active and row["kind"] == "input":
+        marker = MessageRecall.from_scope(
+            original.scope, row["event_id"], original.actor.principal.native_account_id,
+        )
+        if marker.key in batch.extras.get("native_history.recall_checked", ()):
+            recalled_keys = batch.extras.get("native_history.recalled", set())
+    validate_observation(messages.runtime, row, context, source, original=original, recalled_keys=recalled_keys)
+    if not historical:
+        reset_cache = batch.extras.get("reset.boundary") if (batch is not None and batch.active) else None
+        if reset_cache is not None and source.scope in reset_cache and reset_cache[source.scope] is None:
+            pass
+        elif not source_current(messages.runtime, source):
+            raise TaskError("conversation_context_reset", "native history precedes this window's reset")
     record = messages._read_source(source, context, "text", at)
     if record.content_hash != row["content_hash"]:
         raise TaskError("native_history_changed", "the original native source changed")
-    sent = (messages.runtime.read_one("SELECT sent_at FROM conversation_native_sends WHERE observation_id=?",
-                                     (row["observation_id"],))
-            if row["kind"] != "input" and table_exists(messages.runtime, "conversation_native_sends") else None)
-    return _format_body(row, source, record, at,
-                        sent_at=sent["sent_at"] if sent else None, has_sent_row=sent is not None)
+    if row["kind"] == "input":
+        sent_at, has_sent_row = None, False
+    elif (batch is not None and batch.active
+          and obs_id in batch.extras.get("native_history.sends_prefetched", ())):
+        sends_map = batch.extras.get("native_history.sends", {})
+        has_sent_row = obs_id in sends_map
+        sent_at = sends_map.get(obs_id)
+    elif table_exists(messages.runtime, "conversation_native_sends"):
+        sent = messages.runtime.read_one("SELECT sent_at FROM conversation_native_sends WHERE observation_id=?",
+                                         (obs_id,))
+        has_sent_row = sent is not None
+        sent_at = sent["sent_at"] if sent else None
+    else:
+        sent_at, has_sent_row = None, False
+    return _format_body(row, source, record, at, sent_at=sent_at, has_sent_row=has_sent_row)
 
 
 _DEFAULT_BODY = body
@@ -120,12 +319,12 @@ def _can_use_batched_dialogue(messages):
 
 
 def _dialogue_batched(messages, context, at, *, start=None, end=None, limit=32, max_chars=8000,
-                      include_turns=False):
+                      include_turns=False, kind=None):
     runtime = messages.runtime
     observed_at = normalize_utc(at, field="observed_at")
     at_stamp = stamp(observed_at)
     with source_dependencies.validation_batch(runtime, observed_at):
-        obs_rows = rows(runtime, context, start=start, end=end, limit=limit)
+        obs_rows = rows(runtime, context, start=start, end=end, limit=limit, kind=kind)
         if not obs_rows:
             return ()
         if context.scope.installation_id != runtime.installation_id:
@@ -297,7 +496,7 @@ def _dialogue_batched(messages, context, at, *, start=None, end=None, limit=32, 
 
 
 def dialogue(messages, context, at, *, start=None, end=None, limit=32, max_chars=8000,
-             include_turns=False):
+             include_turns=False, kind=None):
     """Read a bounded, validated private native dialogue in chronological order.
 
     Only input observations and actual assistant send returns are exposed.  The
@@ -308,13 +507,13 @@ def dialogue(messages, context, at, *, start=None, end=None, limit=32, max_chars
         return ()
     if _can_use_batched_dialogue(messages):
         return _dialogue_batched(messages, context, at, start=start, end=end,
-                                 limit=limit, max_chars=max_chars, include_turns=include_turns)
+                                 limit=limit, max_chars=max_chars, include_turns=include_turns, kind=kind)
     result = []
     remaining = max_chars
     # Apply the text budget from the latest messages backwards. Reading in
     # chronological order first could spend the whole budget on older inputs
     # and silently omit the assistant's latest care/recovery feedback.
-    for row in rows(messages.runtime, context, start=start, end=end, limit=limit):
+    for row in rows(messages.runtime, context, start=start, end=end, limit=limit, kind=kind):
         if remaining <= 0:
             break
         try:

@@ -32,6 +32,7 @@ tools is dropped earlier, in ``core_reply_history_guard``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 from collections.abc import Mapping
@@ -47,6 +48,7 @@ COMPANION_TOOL_PREFIX = "companion_v2_"
 # Enough names to recognise the manifest in a log line, few enough to stay one line.
 SUMMARY_LIMIT = 12
 _HOST_COMPUTER_TOOL_PREFIX = "astrbot_"
+DEFERRED_TOOL_META_NAMES = frozenset({"astrbot_tool_search", "astrbot_invoke_tool"})
 _HOST_TOOL_BLOCKED_MARKER = "[TOOL_BLOCKED | 操作未执行]"
 _HOST_TOOL_BLOCKED_GUIDANCE = (
     "实际未执行任何操作。请向用户如实说明本次操作失败及被拦截的原因，"
@@ -233,7 +235,20 @@ def observe_round(event, state, request, response):
     declared = declared_tool_names(request)
     if declared is None:
         return None
-    unknown = list(dict.fromkeys(name for name in names if name not in declared))
+    runner = state.get("runner") if isinstance(state, Mapping) else None
+    deferred_active = (
+        getattr(runner, "tool_schema_mode", None) == "deferred_tool_search"
+        or getattr(runner, "_deferred_tool_session", None) is not None
+    )
+    effective_declared = declared | DEFERRED_TOOL_META_NAMES if deferred_active else set(declared)
+    getter = getattr(event, "get_extra", None) if event is not None else None
+    if callable(getter):
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core_state = getter(CORE_REPLY_CONTEXT_EXTRA)
+        reg = core_state.get("_deferred_tool_registry") if isinstance(core_state, Mapping) else None
+        if reg is not None and isinstance(getattr(reg, "deferred_by_name", None), Mapping):
+            effective_declared = effective_declared | set(reg.deferred_by_name.keys())
+    unknown = list(dict.fromkeys(name for name in names if name not in effective_declared))
     if not unknown:
         return None
     provider = getattr(getattr(state.get("runner"), "provider", None), "provider_config", {}) or {}
@@ -276,17 +291,25 @@ def _host_tool_refusal_reason(content: str) -> str | None:
 
 def _clarify_host_tool_refusal_block(blocks, request, response) -> None:
     """Prepend an explicit execution status before AstrBot computer-tool refusals."""
+    from .core_reply_tools import unwrap_deferred_tool_call
+
     names = getattr(response, "tools_call_name", None) or ()
+    args_list = list(getattr(response, "tools_call_args", None) or ())
     declared = declared_tool_names(request) or ()
     identifiers = getattr(response, "tools_call_ids", None) or ()
-    host_calls = {
-        call_id: name
-        for name, call_id in zip(names, identifiers)
-        if isinstance(name, str)
-        and name.startswith(_HOST_COMPUTER_TOOL_PREFIX)
-        and name in declared
-        and call_id
-    }
+    host_calls = {}
+    for idx, (name, call_id) in enumerate(zip(names, identifiers)):
+        if not isinstance(name, str) or not call_id:
+            continue
+        raw_arg = args_list[idx] if idx < len(args_list) else None
+        resolved_name, _ = unwrap_deferred_tool_call(name, raw_arg)
+        if (
+            isinstance(resolved_name, str)
+            and resolved_name.startswith(_HOST_COMPUTER_TOOL_PREFIX)
+            and resolved_name not in DEFERRED_TOOL_META_NAMES
+            and resolved_name in declared
+        ):
+            host_calls[call_id] = resolved_name
     if not host_calls:
         return
     for block in blocks or ():
@@ -305,7 +328,143 @@ def _clarify_host_tool_refusal_block(blocks, request, response) -> None:
         block.content = f"{header}\n\n{stripped.rstrip()}"
 
 
-_clarify_local_isolation_block = _clarify_host_tool_refusal_block
+def _resolve_group_tool_step_cap(event) -> int:
+    """Return configured group-only soft tool-step cap (0 = follow AstrBot global limit)."""
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        from .core_reply_tools import resolve_group_max_tool_steps
+        getter = getattr(event, "get_extra", None)
+        core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
+        prepared = core.get("prepared") if isinstance(core, Mapping) else None
+        return resolve_group_max_tool_steps(prepared)
+    except Exception:
+        return 0
+
+
+def _append_group_cap_notice(blocks, *, used: int, cap: int) -> None:
+    if not blocks:
+        return
+    notice = (
+        f"\n\n[SYSTEM NOTICE: Group turn tool-step limit reached ({used}/{cap}). "
+        "Do not call any more tools in this turn; answer directly with the information you already have.]"
+    )
+    last_block = blocks[-1]
+    content = getattr(last_block, "content", None)
+    if isinstance(content, str):
+        if "Group turn tool-step limit reached" not in content:
+            last_block.content = content + notice
+    elif isinstance(content, list):
+        try:
+            from astrbot.core.agent.message import TextPart
+            last_block.content = [*content, TextPart(text=notice)]
+        except Exception:
+            pass
+
+
+def _provider_accepts_tool_choice(provider: Any) -> bool:
+    """Return True when a provider's chat method accepts a ``tool_choice`` keyword."""
+    if provider is None:
+        return False
+    for method_name in ("text_chat_stream", "text_chat"):
+        method = getattr(provider, method_name, None)
+        if not callable(method):
+            continue
+        try:
+            params = inspect.signature(method).parameters
+        except (TypeError, ValueError):
+            continue
+        if "tool_choice" in params or any(
+            param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()
+        ):
+            return True
+    return False
+
+
+def _suppress_runner_tools_for_group_cap(state: dict[str, Any], runner: Any, run_context: Any) -> None:
+    """Suppress further tool calls after group cap without altering wire ``tools`` declarations.
+
+    Clearing ``req.func_tool`` or ``ctx.tools`` mid-loop changes the provider's wire
+    ``tools`` schema array and invalidates the KV-cache prefix on the final reply
+    turn.  Instead, keep ``req.func_tool`` / ``ctx.tools`` byte-identical, pass
+    ``tool_choice="none"`` via ``req.extra_body`` and the runner's model-argument
+    builder when supported, and enforce dispatch-time refusal in ``guarded_tools``
+    if the model still emits a tool call.
+    """
+    if state.get("_group_cap_tools_suppressed"):
+        return
+    req = getattr(runner, "req", None)
+    if req is not None:
+        req_local = getattr(req, "__dict__", {})
+        had_extra_body = "extra_body" in req_local
+        prev_extra_body = req_local.get("extra_body") if had_extra_body else getattr(req, "extra_body", None)
+        if isinstance(prev_extra_body, Mapping):
+            next_extra_body = dict(prev_extra_body)
+            next_extra_body["tool_choice"] = "none"
+        else:
+            next_extra_body = {"tool_choice": "none"}
+        try:
+            setattr(req, "extra_body", next_extra_body)
+            state["_group_cap_saved_extra_body"] = (req, had_extra_body, prev_extra_body)
+        except Exception:
+            pass
+
+    model_args_fn = getattr(runner, "_model_arguments", None)
+    if callable(model_args_fn) and "_group_cap_saved_model_args" not in state:
+        runner_local = getattr(runner, "__dict__", {})
+        had_local_model_args = "_model_arguments" in runner_local
+        prev_model_args = runner_local.get("_model_arguments")
+
+        def guarded_model_arguments(*args, **kwargs):
+            payload = model_args_fn(*args, **kwargs)
+            if state.get("group_tool_cap_tripped") and isinstance(payload, dict):
+                active_provider = args[0] if args else kwargs.get("active_provider")
+                if active_provider is None or _provider_accepts_tool_choice(active_provider):
+                    payload["tool_choice"] = "none"
+            return payload
+
+        try:
+            setattr(runner, "_model_arguments", guarded_model_arguments)
+            state["_group_cap_saved_model_args"] = (
+                runner, had_local_model_args, prev_model_args, guarded_model_arguments,
+            )
+        except Exception:
+            pass
+    state["_group_cap_tools_suppressed"] = True
+
+
+def _restore_group_cap_state(state: dict[str, Any]) -> None:
+    saved_extra = state.pop("_group_cap_saved_extra_body", None)
+    if isinstance(saved_extra, tuple) and len(saved_extra) == 3:
+        req, had_extra_body, prev_extra_body = saved_extra
+        try:
+            if had_extra_body:
+                setattr(req, "extra_body", prev_extra_body)
+            elif hasattr(req, "extra_body"):
+                delattr(req, "extra_body")
+        except Exception:
+            pass
+    saved_model_args = state.pop("_group_cap_saved_model_args", None)
+    if isinstance(saved_model_args, tuple) and len(saved_model_args) == 4:
+        runner_obj, had_local, prev_fn, wrapper_fn = saved_model_args
+        try:
+            if getattr(runner_obj, "_model_arguments", None) is wrapper_fn:
+                if had_local:
+                    setattr(runner_obj, "_model_arguments", prev_fn)
+                else:
+                    delattr(runner_obj, "_model_arguments")
+        except Exception:
+            pass
+    saved_budget = state.pop("_group_cap_saved_budget", None)
+    runner = state.get("runner")
+    if saved_budget is not None and runner is not None:
+        had_budget, prev_budget = saved_budget
+        try:
+            if had_budget:
+                setattr(runner, "_step_budget_max", prev_budget)
+            elif hasattr(runner, "_step_budget_max"):
+                delattr(runner, "_step_budget_max")
+        except Exception:
+            pass
 
 
 def install_core_reply_tool_guard(event, run_context):
@@ -330,13 +489,36 @@ def install_core_reply_tool_guard(event, run_context):
         if not callable(original):
             return None
         local = getattr(runner, "__dict__", {})
+        group_cap = _resolve_group_tool_step_cap(event)
         state = {"runner": runner, "run_context": run_context, "warned": {}, "filled": 0,
+                 "group_tool_step_cap": group_cap, "group_tool_steps": 0, "group_tool_cap_tripped": False,
                  "previous": (HANDLE_FUNCTION_TOOLS in local, local.get(HANDLE_FUNCTION_TOOLS)),
                  "wrapper": None, "restored": False}
+        if group_cap > 0:
+            current_budget = getattr(runner, "_step_budget_max", None)
+            if type(current_budget) is int and current_budget > group_cap:
+                state["_group_cap_saved_budget"] = ("_step_budget_max" in local, current_budget)
+                try:
+                    setattr(runner, "_step_budget_max", group_cap)
+                except Exception:
+                    state.pop("_group_cap_saved_budget", None)
 
         async def guarded_tools(*args, **kwargs):
             request = _argument(args, kwargs, "req", 0)
             response = _argument(args, kwargs, "llm_response", 1)
+            if state["group_tool_step_cap"] > 0 and state["group_tool_cap_tripped"]:
+                identifiers = list(getattr(response, "tools_call_ids", None) or ())
+                refused = [
+                    _tool_result(
+                        call_id,
+                        "error: Group turn tool-step limit reached; do not call more tools and answer directly.",
+                    )
+                    for call_id in identifiers
+                    if isinstance(call_id, str) and call_id
+                ]
+                if refused:
+                    yield _blocks_result(refused)
+                return
             try:
                 gap = observe_round(event, state, request, response)
             except Exception as error:
@@ -346,6 +528,19 @@ def install_core_reply_tool_guard(event, run_context):
                                type(error).__name__)
                 gap = None
             carried = False
+            cap = state["group_tool_step_cap"]
+            cap_reached_this_round = False
+            if cap > 0:
+                state["group_tool_steps"] += 1
+                if state["group_tool_steps"] >= cap:
+                    state["group_tool_cap_tripped"] = True
+                    cap_reached_this_round = True
+                    _suppress_runner_tools_for_group_cap(state, runner, run_context)
+                    _turn, reference = turn_identity(event)
+                    logger.info(
+                        "[CompanionV2] 群聊单轮工具步数达到软上限，引导模型直接收口作答 event_ref=%s steps=%d cap=%d",
+                        reference, state["group_tool_steps"], cap,
+                    )
             try:
                 async for item in original(*args, **kwargs):
                     if getattr(item, "kind", None) == "tool_call_result_blocks":
@@ -365,6 +560,12 @@ def install_core_reply_tool_guard(event, run_context):
                             logger.warning(
                                 "[CompanionV2] 工具拒绝反馈整理失败 error_type=%s",
                                 type(error).__name__)
+                        if cap_reached_this_round:
+                            _append_group_cap_notice(
+                                item.tool_call_result_blocks,
+                                used=state["group_tool_steps"],
+                                cap=cap,
+                            )
                     yield item
             except (GeneratorExit, asyncio.CancelledError):
                 # The host stopped reading this round; the turn's own close hook
@@ -377,6 +578,8 @@ def install_core_reply_tool_guard(event, run_context):
                 # assistant tool call paired, which is what the next request needs.
                 blocks = gap.build()
                 if blocks:
+                    if cap_reached_this_round:
+                        _append_group_cap_notice(blocks, used=state["group_tool_steps"], cap=cap)
                     yield _blocks_result(blocks)
 
         state["wrapper"] = guarded_tools
@@ -409,6 +612,7 @@ def close_core_reply_tool_guard(event, run_context=None):
     if run_context is not None and state.get("run_context") is not run_context:
         return
     state["restored"] = True
+    _restore_group_cap_state(state)
     runner, wrapper = state.get("runner"), state.get("wrapper")
     had_local, previous = state.get("previous") or (False, None)
     try:

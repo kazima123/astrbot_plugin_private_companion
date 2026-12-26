@@ -10,8 +10,9 @@ from .output_configuration import MAX_TASK_TIMEOUT_SECONDS, task_timeout_seconds
 from .package import package_hash
 from .references import (EDIT_REFERENCE_ROLES, ReferenceSelectionError, edit_role,
                          select_edit_tickets)
-from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, ImageInvocation, NativeImageError, ReferenceImage,
-                    ReferenceOffer, document, fingerprint, require_text)
+from .types import (ASPECT_RATIOS, DAILY_OUTFIT_CALL_ID, MAX_REFERENCE_IMAGES, MAX_SUBJECT_LABEL,
+                    ImageInvocation, NativeImageError, ReferenceImage, ReferenceOffer, document, fingerprint,
+                    normalize_characters, normalize_preferred_route, require_text)
 from .waiting import deadline_timestamp, wait_for_output
 
 
@@ -21,6 +22,12 @@ PROVIDER_ID = "image.native"
 REFERENCE_ROLES = frozenset((*EDIT_REFERENCE_ROLES, "edit_mask"))
 IMAGE_OPERATIONS = ("generate", "edit", "mask_edit")
 SUBJECT_MODES = ("character", "scene_only", "edit_preserve")
+PREFERRED_ROUTE_DESCRIPTION = (
+    "可选：仅当用户明确点名要求特定画风或生图后端（例如明确说用 NAI/NovelAI、ComfyUI、"
+    "SD WebUI 或某个已启用在线端点）时填写对应已启用路线名（如 \"nai\"）；"
+    "日常默认务必留空以遵循默认路线优先级。"
+    "选择 \"nai\" 时可直接使用英文 Danbooru 标签或简洁英文描述。"
+)
 
 
 def scope_key(context: dict) -> str:
@@ -32,9 +39,27 @@ def scope_key(context: dict) -> str:
     return fingerprint(identity)
 
 
+def role_scope_key(context: dict | None) -> str:
+    """Return a stable capture scope shared by all windows bound to the same role."""
+    if not isinstance(context, dict):
+        return ""
+    role_binding = context.get("role_binding")
+    if not isinstance(role_binding, dict):
+        return ""
+    role = role_binding.get("role")
+    if not isinstance(role, dict) or not role.get("subject_id"):
+        return ""
+    identity = {
+        "installation_id": str(role.get("installation_id") or ""),
+        "kind": str(role.get("kind") or ""),
+        "subject_id": str(role.get("subject_id") or ""),
+    }
+    return "role:" + fingerprint(identity)
+
+
 class NativeImageProvider:
     def __init__(self, owner: NativeImageOwner, *, package_version: str = "0.5.1", artifact_hash: str | None = None,
-                 wait_budget_seconds: float = 300, poll_interval_seconds: float = 0.25,
+                 wait_budget_seconds: float = 300, poll_interval_seconds: float = 0.6,
                  now=time.time, monotonic=time.monotonic, sleep=asyncio.sleep):
         self.owner = owner
         self.version = require_text(package_version, "package_version")
@@ -85,6 +110,10 @@ class NativeImageProvider:
             }
             required = ["prompt"]
             if operation in ("generate", "edit"):
+                properties["use_identity_reference"] = {
+                    "type": "boolean",
+                    "description": "角色新图默认实际上传已配置基础人设图。明确不应上传人设图时设为 false；纯风景、原图保留编辑不自动加人设图。",
+                }
                 properties["aspect_ratio"] = {
                     "type": "string",
                     "enum": list(ASPECT_RATIOS),
@@ -93,6 +122,34 @@ class NativeImageProvider:
                         "横版常用 3:2 或 16:9，竖版常用 2:3 或 9:16，方图用 1:1。"
                     ),
                 }
+                properties["preferred_route"] = {
+                    "type": "string",
+                    "description": PREFERRED_ROUTE_DESCRIPTION,
+                }
+            if operation == "generate":
+                properties["characters"] = {
+                    "type": "array",
+                    "description": (
+                        "可选：多角色分区描述与站位坐标，最多 6 名角色（仅在后端支持多角色文生图且画面含 2 名及以上人物时使用；"
+                        "单人或纯景物直接省略本字段）。启用时主 prompt 只写全局人数、构图与环境光影，各角色外貌穿搭与动作分别填入对应项。"
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "prompt": {"type": "string", "description": "该角色的外貌、穿搭与动作描述。"},
+                            "x": {
+                                "type": "number",
+                                "description": "可选：水平中心坐标 0.0(左)~1.0(右)，默认 0.5（居中）；不指定时直接省略该字段（勿传 null）。",
+                            },
+                            "y": {
+                                "type": "number",
+                                "description": "可选：垂直中心坐标 0.0(上)~1.0(下)，默认 0.5；不指定时直接省略该字段（勿传 null）。",
+                            },
+                        },
+                        "required": ["prompt"],
+                        "additionalProperties": False,
+                    },
+                }
             if operation == "edit":
                 properties["artifact_id"] = {"type": "string", "description": "仅编辑本身份与当前会话范围内 Image 已保存的原图时填写非空产物 ID；使用本轮附图、最近生成图或 reference_ids 时省略此字段，不能填写路径。"}
                 properties["reference_ids"] = {"type": "array", "items": {"type": "string"},
@@ -100,7 +157,7 @@ class NativeImageProvider:
                 properties["reference_indices"] = {"type": "array", "items": {"type": "integer"},
                     "description": "可选：按 0 起始编号精确选择本轮私聊或群聊附图；省略时自动选中本轮附图/引用图，若本轮无图则自动选用当前会话最近生成的图片；仅使用 reference_ids 时才填写 []。"}
                 properties["reference_roles"] = {"type": "array",
-                    "items": {"type": "string", "enum": list(EDIT_REFERENCE_ROLES)},
+                    "items": {"type": "string", "enum": sorted(EDIT_REFERENCE_ROLES)},
                     "description": "按 reference_indices 的选择顺序、再按 reference_ids 顺序指定用途；必须属于素材声明的角色用途。"}
             elif operation == "mask_edit":
                 properties["reference_ids"] = {"type": "array", "items": {"type": "string"},
@@ -132,7 +189,15 @@ class NativeImageProvider:
     def _request(self, request: dict) -> dict:
         self._live()
         try:
-            value = json.loads(document(request))
+            try:
+                value = json.loads(document(request))
+            except NativeImageError as exc:
+                if (exc.code == "invalid_image_request" and isinstance(request, dict)
+                        and request.get("schema") == SCHEMA and request.get("action") == "image.generate"
+                        and isinstance(request.get("arguments"), dict)
+                        and "characters" in request["arguments"]):
+                    normalize_characters(request["arguments"]["characters"], allow_tuple=False)
+                raise
             required = {"schema", "invocation_id", "parent_task_id", "tool_call_id", "action", "origin_key",
                         "context", "binding", "arguments", "arguments_hash", "deadline_at"}
             if not isinstance(value, dict) or required - value.keys() or value["schema"] != SCHEMA:
@@ -154,7 +219,11 @@ class NativeImageProvider:
             operation = value["action"].split(".", 1)[1]
             allowed = {"prompt", "negative_prompt", "subject_mode"}
             if operation in ("generate", "edit"):
-                allowed.add("aspect_ratio")
+                allowed.update(("aspect_ratio", "use_identity_reference", "preferred_route"))
+            if operation == "generate":
+                allowed.add("characters")
+            if "use_identity_reference" in args and type(args["use_identity_reference"]) is not bool:
+                raise NativeImageError("invalid_identity_reference_policy", unconfirmed=False)
             if operation == "edit":
                 allowed.update(("artifact_id", "reference_ids", "reference_indices", "reference_roles"))
             elif operation == "mask_edit":
@@ -167,9 +236,13 @@ class NativeImageProvider:
             if "aspect_ratio" in args:
                 if type(args["aspect_ratio"]) is not str or args["aspect_ratio"] not in ASPECT_RATIOS:
                     raise NativeImageError("invalid_aspect_ratio", unconfirmed=False)
+            if "preferred_route" in args:
+                normalize_preferred_route(args["preferred_route"])
             if "subject_mode" in args:
                 if type(args["subject_mode"]) is not str or args["subject_mode"] not in SUBJECT_MODES:
                     raise NativeImageError("invalid_subject_mode", unconfirmed=False)
+            if operation == "generate" and "characters" in args:
+                normalize_characters(args["characters"], allow_tuple=False)
             if operation == "edit" and "artifact_id" in args and args["artifact_id"] != "":
                 require_text(args["artifact_id"], "artifact_id")
                 if any(name in args for name in ("reference_roles", "reference_ids", "reference_indices")):
@@ -216,6 +289,62 @@ class NativeImageProvider:
             return None
         code = operation.get("error") if isinstance(operation, dict) else None
         return code if isinstance(code, str) and code else None
+
+    def operation_error_detail(self, request: dict, operation_id: str) -> str | None:
+        """Read one sanitized upstream rejection reason for confirmed pre-billing refusals."""
+        if not isinstance(request, dict) or not isinstance(operation_id, str) or not operation_id:
+            return None
+        context = request.get("context")
+        if not isinstance(context, dict) or not context:
+            return None
+        try:
+            operation = self.owner.store.get(scope_key(context), operation_id)
+        except Exception:
+            return None
+        if not isinstance(operation, dict) or operation.get("state") not in {"failed", "stopped"}:
+            return None
+        code = operation.get("error")
+        receipt = operation.get("receipt")
+        diagnostics = receipt.get("diagnostics") if isinstance(receipt, dict) else None
+        if not isinstance(diagnostics, list):
+            return None
+        from companion_v2.conversation.tool_failures import (
+            IMAGE_CONTENT_POLICY_DETAIL,
+            sanitize_upstream_detail,
+        )
+        if code in {"native_endpoint_rejected", "native_endpoints_rejected"}:
+            attempted = [
+                item for item in diagnostics
+                if isinstance(item, dict) and item.get("reason") != "skipped_same_content_family"
+            ]
+            if (attempted
+                    and any(item.get("scope") == "content" for item in attempted)
+                    and not any(item.get("scope") in {"unconfirmed", "account", "rate"} for item in attempted)
+                    and (attempted[-1].get("scope") == "content"
+                         or all(item.get("scope") == "content" or item.get("status") == 0 for item in attempted))):
+                return IMAGE_CONTENT_POLICY_DETAIL
+            # Never expose auth/billing/entitlement refusals (401/402/403) to the model.
+            # For non-auth endpoint parameter/path rejections (400/404/405/413/422),
+            # surface one bounded, strictly sanitized upstream reason so QQ/private
+            # replies can diagnose parameter mismatches without leaking secrets.
+            for item in attempted:
+                if item.get("scope") != "endpoint":
+                    continue
+                if item.get("status") not in {400, 404, 405, 413, 422}:
+                    continue
+                cleaned = sanitize_upstream_detail(item.get("detail"))
+                if cleaned:
+                    return cleaned
+            return None
+        if code not in {"nai_upstream_policy_blocked", "nai_request_rejected"}:
+            return None
+        for item in diagnostics:
+            if not isinstance(item, dict) or item.get("scope") != "endpoint":
+                continue
+            cleaned = sanitize_upstream_detail(item.get("detail"))
+            if cleaned:
+                return cleaned
+        return None
 
     def _read_background_operation(self, context, *, origin_key, task_id, invocation_id, call_id,
                                    operation_id, receipt_ref):
@@ -271,17 +400,26 @@ class NativeImageProvider:
         artifacts = [{"artifact_id": item["artifact_id"], "operation_id": operation["id"],
                       "content_hash": item["sha256"], "mime_type": item["media_type"], "size_bytes": item["size_bytes"]}
                      for item in receipt.get("artifacts", ())] if succeeded else []
+        result_doc = None
+        if succeeded:
+            result_doc = {"operation_id": operation["id"], "operation": operation["request"]["operation"],
+                          "artifact_ids": [item["artifact_id"] for item in artifacts],
+                          "reference_inputs": operation["request"].get("references", []),
+                          "original_provider_generation": operation["generation"],
+                          "original_invocation_id": operation["request"]["invocation_id"],
+                          "adopted": False, "delivered": False}
+            backend_meta = receipt.get("backend") if isinstance(receipt, dict) else None
+            if isinstance(backend_meta, dict):
+                for key in ("route_id", "backend", "endpoint_id", "model"):
+                    val = backend_meta.get(key)
+                    if isinstance(val, str) and val.strip():
+                        result_doc[key] = val.strip()[:160]
         return {"schema": SCHEMA, "invocation_id": request["invocation_id"], "origin_key": request["origin_key"],
                 "arguments_hash": request["arguments_hash"], "binding": request["binding"],
                 "state": state, "effect": "committed" if succeeded else "not_committed" if failed else "unknown",
                 "operation_id": operation["id"],
                 "receipt_ref": receipt.get("receipt_id") or "image.native.operation:" + operation["id"],
-                "result": {"operation_id": operation["id"], "operation": operation["request"]["operation"],
-                           "artifact_ids": [item["artifact_id"] for item in artifacts],
-                           "reference_inputs": operation["request"].get("references", []),
-                           "original_provider_generation": operation["generation"],
-                           "original_invocation_id": operation["request"]["invocation_id"],
-                           "adopted": False, "delivered": False} if succeeded else None,
+                "result": result_doc,
                 "artifacts": artifacts}
 
     @staticmethod
@@ -289,10 +427,11 @@ class NativeImageProvider:
         if type(values) not in (tuple, list) or len(values) > MAX_REFERENCE_IMAGES:
             raise NativeImageError("native_references_invalid")
         required = {"reference_handle", "reference_id", "source_key", "content_hash", "position"}
+        optional = {"roles", "subject_label", "outfit_lock"}
         result = []
         for item in values:
             keys = set(item) if type(item) is dict else set()
-            if (type(item) is not dict or keys not in (required, required | {"roles"})
+            if (type(item) is not dict or not required.issubset(keys) or keys - required - optional
                     or any(type(item[name]) is not str or not item[name] for name in
                            ("reference_handle", "reference_id", "source_key", "content_hash"))
                     or len(item["content_hash"]) != 64
@@ -304,6 +443,14 @@ class NativeImageProvider:
                 if (type(roles) not in (tuple, list) or not roles or len(roles) > len(REFERENCE_ROLES)
                         or any(type(role) is not str or role not in REFERENCE_ROLES for role in roles)
                         or len(set(roles)) != len(roles)):
+                    raise NativeImageError("native_references_invalid")
+            if "subject_label" in item:
+                subject_label = item["subject_label"]
+                if (type(subject_label) is not str or len(subject_label) > MAX_SUBJECT_LABEL
+                        or "\x00" in subject_label or "\n" in subject_label or "\r" in subject_label):
+                    raise NativeImageError("native_references_invalid")
+            if "outfit_lock" in item:
+                if type(item["outfit_lock"]) is not str or item["outfit_lock"] not in ("", "request", "reference"):
                     raise NativeImageError("native_references_invalid")
             result.append(dict(item))
         if (len({item["reference_handle"] for item in result}) != len(result)
@@ -394,8 +541,14 @@ class NativeImageProvider:
             if selected and not callable(fetch_reference):
                 raise NativeImageError("native_reference_reader_unavailable", unconfirmed=False)
             try:
-                reference_offers = tuple(ReferenceOffer(item["reference_id"], item["source_key"], item["content_hash"], role)
-                                         for item, role in selected)
+                reference_offers = tuple(
+                    ReferenceOffer(
+                        item["reference_id"], item["source_key"], item["content_hash"], role,
+                        subject_label=item.get("subject_label", ""),
+                        outfit_lock=item.get("outfit_lock", ""),
+                    )
+                    for item, role in selected
+                )
             except NativeImageError as exc:
                 raise NativeImageError(exc.code, unconfirmed=False) from None
             if reference_offers:
@@ -407,7 +560,11 @@ class NativeImageProvider:
                     for offer in requested:
                         item, role = ticket_by_id[offer.reference_id]
                         raw = await fetch_reference(item["reference_handle"], offer.sha256, role=role)
-                        resolved.append(ReferenceImage(offer.reference_id, raw, offer.source_key, offer.sha256, role))
+                        resolved.append(ReferenceImage(
+                            offer.reference_id, raw, offer.source_key, offer.sha256, role,
+                            subject_label=offer.subject_label,
+                            outfit_lock=offer.outfit_lock,
+                        ))
                     return tuple(resolved)
         envelope = {key: value[key] for key in ("schema", "invocation_id", "parent_task_id", "tool_call_id", "action",
                                                "origin_key", "context", "binding", "arguments", "arguments_hash", "deadline_at")}
@@ -420,13 +577,24 @@ class NativeImageProvider:
             envelope["image_prompt"] = image_prompt
         nai_prompt = value.get("nai_prompt")
         if nai_prompt is not None:
-            if (not isinstance(nai_prompt, dict) or set(nai_prompt) != {"positive", "negative"}
-                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))):
+            valid_keys = set(nai_prompt) in ({"positive", "negative"}, {"positive", "negative", "negative_mode"})
+            neg_mode = nai_prompt.get("negative_mode") if isinstance(nai_prompt, dict) else None
+            if (not isinstance(nai_prompt, dict) or not valid_keys
+                    or any(not isinstance(nai_prompt[key], str) for key in ("positive", "negative"))
+                    or (neg_mode is not None and neg_mode not in ("merge", "replace"))):
                 raise NativeImageError("invalid_image_prompt_preferences", unconfirmed=False)
             envelope["nai_prompt"] = nai_prompt
         parameters = {}
         if "aspect_ratio" in arguments:
             parameters["aspect_ratio"] = arguments["aspect_ratio"]
+        if operation in ("generate", "edit") and "preferred_route" in arguments:
+            cleaned_route = normalize_preferred_route(arguments["preferred_route"])
+            if cleaned_route:
+                parameters["preferred_route"] = cleaned_route
+        if operation == "generate" and "characters" in arguments:
+            normalized_characters = normalize_characters(arguments["characters"], allow_tuple=False)
+            if normalized_characters:
+                parameters["characters"] = normalized_characters
         image_intent = value.get("image_intent")
         if image_intent is not None:
             if (not isinstance(image_intent, dict)

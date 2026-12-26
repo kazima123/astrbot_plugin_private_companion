@@ -22,7 +22,14 @@ from pathlib import Path
 from astrbot.api.web import request
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.storage.compaction import compact_and_slim_databases, database_health_report
+from companion_v2.storage.compaction import (
+    compact_and_slim_databases,
+    database_health_report,
+    register_native_image_migrator,
+)
+from .native_extensions.image_native.store import migrate_native_image_store_at
+
+register_native_image_migrator(migrate_native_image_store_at)
 from companion_v2.storage.management import (auto_backup_policy, cleanup_backups, cleanup_plan,
                                              inventory, retention_policy, valid_auto_backup_interval)
 
@@ -121,8 +128,8 @@ class StorageWebAPI:
         selected_backup = storage.get("backup_path", "") if isinstance(storage, dict) else ""
         desired = selected_root(default_root, selected)
         active = Path(controller.data_root).resolve()
-        _, installation_id, backup_directory, backup_root = self._backup_context(selected_backup)
-        active_inventory = inventory(active, backup_directory=backup_root or backup_directory)
+        runtime_root, installation_id, backup_directory, backup_root = self._backup_context(selected_backup)
+        active_inventory = inventory(active, backup_directory=backup_root or backup_directory, runtime_root=runtime_root)
         desired_inventory = active_inventory if desired == active else inventory(desired)
         plan = cleanup_plan(active, **policy, backup_directory=backup_directory,
                             installation_id=installation_id)
@@ -220,6 +227,7 @@ class StorageWebAPI:
             return compact_and_slim_databases(
                 runtime,
                 native_image_dir=self._resolve_native_image_dir(runtime),
+                native_image_migrator=migrate_native_image_store_at,
                 **options,
             )
 

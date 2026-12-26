@@ -129,8 +129,8 @@ window.CompanionStatePage = (() => {
     stateByScope.set(stateScopeKey, {...data, loading:false, error:false, notice:""});
   }
 
-  function blank() { return {catalog:null,target:-1,role:-1,windowSelected:false,status:null,cursor:"",loading:false,manualRefreshing:false,error:false,notice:"",ready:false,
-    pendingMaintenance:null,maintenanceSubmitting:false}; }
+  function blank() { return {catalog:null,target:-1,role:-1,windowSelected:false,status:null,cursor:"",includeHistory:false,loading:false,manualRefreshing:false,error:false,notice:"",ready:false,
+    pendingMaintenance:null,maintenanceSubmitting:false,planningSubmitting:false}; }
   function target() { return data?.catalog?.targets[data.target]; }
   function role() { return target()?.roles[data.role]; }
   function visibleStatus(result) {
@@ -236,17 +236,65 @@ window.CompanionStatePage = (() => {
     const meta=[mood.baseline!=null?`基线 ${mood.baseline}`:"",mood.intensity||"",status.state?.mood_dynamics?.neutral?"中性带":""].filter(Boolean);
     return `<div class="state-mood-axes" aria-label="心情四维读数">${chips}</div>${meta.length?`<div class="state-mood-tags">${meta.map(tag=>`<span>${e(tag)}</span>`).join("")}</div>`:""}`;
   }
+  function sleepProjectionState(status) {
+    const sleeping = status?.body_sleep?.state === "sleeping";
+    const sleepStart = Date.parse(status?.body_sleep?.started_at || "");
+    const stateUpdated = Date.parse(status?.state?.updated_at || "");
+    const displayProjection = status?.state?.sleep_display_projection || status?.body_sleep?.display_projection || null;
+    const preBedtimeStale = Boolean(
+      sleeping && (
+        status?.body_sleep?.pre_bedtime_state_stale === true
+        || status?.state?.pre_bedtime_state_stale === true
+        || displayProjection?.stale === true
+        || (Number.isFinite(sleepStart) && Number.isFinite(stateUpdated) && stateUpdated < sleepStart)
+      )
+    );
+    return {sleeping, preBedtimeStale, displayProjection};
+  }
+  function isPlanningFailure(status) {
+    const planning = status?.planning;
+    if (!planning?.enabled || !planning?.calendar_enabled || planning.running) return false;
+    const dailyState = planning.daily_result?.state;
+    return ["failed","expired","dead_letter","cancelled","uncertain","blocked","deferred"].includes(dailyState);
+  }
+  function planningRegenerateBarMarkup(status, {compact = false} = {}) {
+    const settings = status?.settings || {}, planning = status?.planning;
+    const continuous = settings.schedule_simulation_mode === "continuous";
+    const failure = isPlanningFailure(status);
+    const running = Boolean(planning?.running || data?.planningSubmitting);
+    if (compact && !failure && !data?.planningSubmitting) return "";
+    if (!settings.calendar_enabled || continuous || (!settings.planning_enabled && !failure)) return "";
+    const busy = Boolean(data?.loading || data?.planningSubmitting || planning?.running || editor?.busy);
+    const label = data?.planningSubmitting ? "正在重新规划…" : planning?.running ? "规划进行中…" : "重新生成日程";
+    const hint = failure
+      ? "当日日程规划未完成，可一键重新生成，或在私聊发送「重新生成日程」。"
+      : "可一键触发当日日程重新规划，也可在私聊发送「重新生成日程」。";
+    return `<div class="state-planning-retry${failure ? " is-warning" : ""}${compact ? " is-compact" : ""}" data-state-planning-retry>
+      <div class="state-planning-retry-copy">
+        <strong>${failure ? "当日日程尚未生成完成" : "手动重新生成今日日程"}</strong>
+        <span>${e(hint)}</span>
+      </div>
+      <button type="button" class="memory-button state-planning-retry-btn${running ? " is-busy" : ""}" id="${compact ? "state-dashboard-regenerate-plan" : "state-regenerate-plan"}" data-state-regenerate-plan ${busy ? 'disabled aria-busy="true"' : ""}>
+        <i data-lucide="${running ? "loader-circle" : "refresh-cw"}" aria-hidden="true"></i>
+        <span>${label}</span>
+      </button>
+    </div>`;
+  }
   function workspaceOverview(status,feature) {
     const settings=status.settings||{},state=status.state||{},values=state.values||{};
     const timeline=state.cycle_timeline;
+    const {preBedtimeStale,displayProjection}=sleepProjectionState(status);
+    const moodOverviewVal=!settings.mood_enabled?"未启用"
+      :preBedtimeStale?(displayProjection?.mood||"安睡中")
+      :values.mood&&typeof values.mood==="object"
+        ?moodText(values.mood)||moodNumbers(values.mood):moodText(values.mood)||"尚未记录";
+    const moodOverviewDetail=preBedtimeStale?"当前处于睡眠期间，入睡前心情记录已暂存，醒来后自动更新。":moodDetail(status);
     const content={
       energy:{label:"当前能量",value:settings.energy_enabled===false?"未启用":typeof values.energy==="number"&&Number.isFinite(values.energy)?`${values.energy} / 100`:valueLabel(values.energy),detail:""},
       health:{label:"当前健康感受",value:valueLabel(values.health,settings.enabled&&settings.health_enabled!==false),detail:""},
       hunger:{label:"当前饥饿感受",value:valueLabel(values.hunger,settings.enabled&&settings.hunger_enabled!==false),detail:""},
       cycle:{label:"当前阶段",value:phaseLabel(status),detail:timeline?.cycle_day?`周期第 ${timeline.cycle_day} / ${timeline.cycle_days} 天；时长调整从下一轮起采用。`:""},
-      mood:{label:"当前心情",value:!settings.mood_enabled?"未启用":values.mood&&typeof values.mood==="object"
-        ?moodText(values.mood)||moodNumbers(values.mood):moodText(values.mood)||"尚未记录",
-        detail:moodDetail(status)},
+      mood:{label:"当前心情",value:moodOverviewVal,detail:moodOverviewDetail},
       patrol:{label:"巡视安排",value:settings.daily_state_patrol_enabled?`每天 ${settings.daily_state_patrol_time||"未设时刻"}`:"未启用",detail:`使用角色本地时区；记录保留 ${settings.daily_state_patrol_retention_days??"未提供"} 天。`},
     }[feature];
     if(!content)return "";
@@ -284,15 +332,22 @@ window.CompanionStatePage = (() => {
     const plan=status.sleep_schedule||{}, execution=status.body_sleep;
     const variation=Number(plan.variation_minutes||0);
     const planned=plan.enabled ? `${e(plan.time||"未设定")}${variation?` · 自然浮动 ±${e(variation)} 分钟`:""} · ${e(plan.timezone||"")} · ${e(plan.duration_minutes)} 分钟` : "自动睡眠日程未启用";
-    const rhythmLabels={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",recovering:"醒来恢复"};
+    const rhythmLabels={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",interrupted:"睡眠中断",recovering:"醒来恢复"};
     const rhythm=plan.rhythm;
-    const rhythmText=rhythm?.phase ? `${rhythmLabels[rhythm.phase]||"节律观察中"}${rhythm.basis==="execution_receipt"?" · 执行回执":" · 作息参考"}${rhythm.sleep_debt_minutes>0?" · 上次睡眠偏短":""}` : "尚无节律参考";
+    const phys=plan.physiology||{};
+    const rawDebt=rhythm?.sleep_debt_minutes ?? phys.sleep_debt_minutes ?? execution?.sleep_debt_minutes;
+    const debtMin=typeof rawDebt==="number"&&Number.isFinite(rawDebt)?Math.max(0,Math.round(rawDebt)):0;
+    const rawPressure=rhythm?.sleep_pressure ?? phys.sleep_pressure ?? execution?.sleep_pressure;
+    const physParts=[];
+    if(debtMin>0)physParts.push(`欠睡 ${debtMin} 分钟`);
+    if(typeof rawPressure==="number"&&Number.isFinite(rawPressure))physParts.push(`睡眠压力 ${Math.round(rawPressure)}/100`);
+    const rhythmText=rhythm?.phase ? `${rhythmLabels[rhythm.phase]||"节律观察中"}${rhythm.basis==="execution_receipt"?" · 执行回执":" · 作息参考"}${physParts.length?` · ${physParts.join(" · ")}`:""}` : "尚无节律参考";
     const executor=!plan.enabled ? "未安排" : plan.executor_state === "available"
       ? `${e(window.CompanionProduct?.executorLabel?.(plan) || "已选定私聊窗口")}${plan.executor_is_current?"（当前窗口）":""}`
       : "暂无有效授权窗口";
     const actual=execution?.state === "sleeping" ? `睡眠中 · 计划醒来 ${when(execution.planned_wake_at)}`
       : execution?.state === "awake" ? `最近一次睡眠已结束 · ${when(execution.ended_at)}`
-        : execution?.state === "interrupted" ? "最近一次睡眠已中断" : "当前没有进行中的睡眠";
+        : execution?.state === "interrupted" ? `睡眠中断${execution.wake_until?` · 清醒宽限至 ${when(execution.wake_until)}`:""}` : "当前没有进行中的睡眠";
     return `<section id="state-sleep-schedule" class="state-sleep-summary"><header><h4>睡眠作息</h4></header>
       <dl><div><dt>日程</dt><dd>${planned}</dd></div><div><dt>执行窗口</dt><dd>${executor}</dd></div>
       <div><dt>下次入睡 / 计划醒来</dt><dd>${plan.next_sleep_at?`${when(plan.next_sleep_at)} / ${when(plan.next_wake_at)}`:"未安排"}</dd></div>
@@ -448,33 +503,69 @@ window.CompanionStatePage = (() => {
   function dashboardMarkup(status) {
     const values=status.state?.values||{},settings=status.settings||{};
     const maintenance=maintenanceFeedback(status);
+    const routineDue=status.maintenance?.enabled!==false&&maintenance.scheduled?status.maintenance?.next_at:null;
+    const reviewDeferred=Boolean(status.maintenance?.review_deferred_by_sleep);
+    const reviewDue=status.maintenance?.review_due_at;
+    const reviewTiming=reviewDeferred?"复核预约 醒后复核":reviewDue?`复核预约 ${when(reviewDue)}`:"";
+    const timing=[routineDue?`下次例行更新 ${when(routineDue)}`:"",reviewTiming]
+      .filter(Boolean).join(" · ");
+    const {sleeping,preBedtimeStale,displayProjection}=sleepProjectionState(status);
+    const updatedText=status.state?.updated_at
+      ?`更新于 ${when(status.state.updated_at)}${sleeping?" · 睡眠期间快照暂停更新":""}`
+      :(sleeping?"睡眠期间快照暂停更新":statusLabel(status.state?.state));
     const energy=settings.energy_enabled===false?"未启用":typeof values.energy==="number"&&Number.isFinite(values.energy)?values.energy:valueLabel(values.energy);
-    const sleep=status.body_sleep?.state==="sleeping"?"睡眠中":settings.enabled===false?"维护已关闭":settings.sleep_enabled===false?"未启用":valueLabel(values.sleep);
+    const sleep=sleeping?"睡眠中":settings.enabled===false?"维护已关闭":settings.sleep_enabled===false?"未启用":valueLabel(values.sleep);
+    const sleepMeta=sleeping?"实际睡眠回执 · 其余状态将在醒后刷新":`${settings.enabled===false||settings.sleep_enabled===false?"状态模拟未运行":"状态模拟已启用"} · ${status.sleep_schedule?.enabled?"自动作息已启用":"自动作息未启用"}`;
     const health=!settings.enabled?"维护已关闭":settings.health_enabled===false?"已关闭":valueLabel(values.health);
     const hunger=!settings.enabled?"维护已关闭":settings.hunger_enabled===false?"已关闭":valueLabel(values.hunger);
     const rawMood=values.mood;
     const mood=!settings.enabled?"维护已关闭":!settings.mood_enabled?"未启用"
+      :preBedtimeStale?(displayProjection?.mood||"安睡中")
       :typeof rawMood==="string"?rawMood:rawMood?.description||"尚未记录";
+    const moodMeta=preBedtimeStale?"入睡前记录暂存 · 醒后自动更新":"心情模拟设置";
+    const busy=!settings.enabled?"维护已关闭":settings.busy_enabled===false?"未启用"
+      :preBedtimeStale?(displayProjection?.busy||"休息中 · 暂不打扰")
+      :valueLabel(values.busy,true);
+    const busyMeta=preBedtimeStale?"睡眠期间暂不打扰 · 醒后刷新":"日程状态与忙碌处理";
     return `<section class="state-dashboard" aria-labelledby="state-dashboard-title">
       <header><div><span class="state-eyebrow">${e(personaLabel())}</span><h2 id="state-dashboard-title">状态看板</h2></div>
-        <span class="state-dashboard-updated">${e(status.state?.updated_at?`更新于 ${when(status.state.updated_at)}`:statusLabel(status.state?.state))}</span></header>
+        <span class="state-dashboard-updated">${e(updatedText)}</span></header>
       <div class="state-dashboard-grid">
         ${dashboardItem("energy","能量",energy,"battery-medium",`表达强度 ${settings.humanized_state_intensity??50} / 100`,"tone-energy")}
         ${dashboardItem("health","健康",health,"heart-pulse","人格共享模拟","tone-health")}
         ${dashboardItem("hunger","饥饿",hunger,"utensils","人格共享模拟","tone-hunger")}
-        ${dashboardItem("sleep","睡眠",sleep,"moon-star",`${settings.enabled===false||settings.sleep_enabled===false?"状态模拟未运行":"状态模拟已启用"} · ${status.sleep_schedule?.enabled?"自动作息已启用":"自动作息未启用"}`,"tone-sleep")}
+        ${dashboardItem("sleep","睡眠",sleep,"moon-star",sleepMeta,"tone-sleep")}
         ${dashboardItem("cycle","生理期",phaseLabel(status),"calendar-heart",settings.cycle_enabled?"人格共享模拟":"周期模拟未开启","tone-cycle")}
         ${dashboardItem("location","位置",valueLabel(values.location,settings.location_enabled!==false),"map-pin","对话中记录的人格位置","tone-location")}
-        ${dashboardItem("mood","心情",mood,"smile","心情模拟设置","tone-mood")}
-        ${dashboardItem("busy","忙碌",valueLabel(values.busy,settings.busy_enabled!==false),"briefcase-business","日程状态与忙碌处理","tone-busy")}
+        ${dashboardItem("mood","心情",mood,"smile",moodMeta,"tone-mood")}
+        ${dashboardItem("busy","忙碌",busy,"briefcase-business",busyMeta,"tone-busy")}
       </div>
       <footer><span class="state-dashboard-status ${maintenance.tone}" role="status"><i aria-hidden="true"></i>${e(maintenance.label)}</span>
-        <span>${maintenance.scheduled&&status.maintenance?.enabled!==false&&status.maintenance?.next_at?`下次更新 ${e(when(status.maintenance.next_at))}`:""}</span></footer>
+        <span>${e(timing)}</span></footer>
     </section>`;
+  }
+  function effectiveTimezoneInfo(status) {
+    const valid = value => {
+      if (typeof value !== "string" || !value.trim()) return "";
+      const cleaned = value.trim();
+      try { new Intl.DateTimeFormat("zh-CN", {timeZone:cleaned}); return cleaned; }
+      catch { return ""; }
+    };
+    const policy = status?.timezone_policy || status?.sleep_schedule || null;
+    const mode = String(policy?.timezone_mode || "").trim().toLowerCase();
+    if (mode === "follow_user") {
+      let localZone = "";
+      try { localZone = valid(Intl.DateTimeFormat().resolvedOptions().timeZone); } catch {}
+      const zone = valid(policy?.effective_role_timezone) || valid(policy?.user_timezone) || localZone || "Asia/Shanghai";
+      return {zone, mode:"follow_user", label:"同频陪伴", detail:`同频陪伴（${zone}）`};
+    }
+    const zone = valid(policy?.effective_role_timezone) || valid(status?.settings?.planning_timezone) || "Asia/Shanghai";
+    return {zone, mode:mode === "role_city" ? "role_city" : "", label:zone, detail:zone};
   }
   function extraButtons(status) {
     const settings=status.settings||{};
-    const zone=settings.planning_timezone||"Asia/Shanghai";
+    const tz=effectiveTimezoneInfo(status);
+    const zone=tz.zone;
     const local=options=>{try{return new Intl.DateTimeFormat("zh-CN",{timeZone:zone,...options}).format(new Date());}catch{return "时区待核对";}};
     const location=window.CompanionStateMaintenance?.weatherLocationParts(settings.planning_weather_location)?.name;
     const activePresentation=[settings.typing_enabled&&"正在输入",settings.online_status_enabled&&"在线状态",settings.presence_enabled&&"自定义短状态"].filter(Boolean);
@@ -485,7 +576,7 @@ window.CompanionStatePage = (() => {
       {name:"presentation",label:"QQ 状态",icon:"radio-tower",value:`${activePresentation.length} 项已开启`,help:presentationHelp},
       {name:"planning",label:"日程配置",icon:"calendar-days",value:settings.calendar_enabled?(settings.schedule_simulation_mode==="continuous"?"连续日程":"日程编排"):"日程已关闭",help:"规划方式 · 安排与公开文案"},
       {name:"weather",label:"天气",icon:"cloud-sun",value:settings.planning_weather_enabled?(location||"地点待配置"):"天气感知已关闭",help:"角色所在地 · 实况信息时效"},
-      {name:"datetime",label:"时间与日期",icon:"calendar-clock",value:local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({month:"long",day:"numeric",weekday:"long"}),help:zone+" · 日期背景"},
+      {name:"datetime",label:"时间与日期",icon:"calendar-clock",value:local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({month:"long",day:"numeric",weekday:"long"}),help:tz.label+" · 日期背景"},
     ];
     return `<nav class="state-extra-nav" aria-label="日程与环境状态设置">${cards.map(({name,label,icon,value,help,action})=>
       `<button type="button" id="state-extra-${name}" class="state-extra-card" ${action||`data-state-feature="${name}" aria-expanded="${activeFeature===name}" aria-controls="state-feature-detail"`}><i data-lucide="${icon}" aria-hidden="true"></i><span class="state-extra-copy"><strong>${label}</strong><span>${e(value)}</span><small>${e(help)}</small></span><i class="state-extra-arrow" data-lucide="chevron-right" aria-hidden="true"></i></button>`).join("")}</nav>`;
@@ -500,34 +591,69 @@ window.CompanionStatePage = (() => {
     }
     else if(feature==="sleep") {
       const plan=status.sleep_schedule||{},execution=status.body_sleep;
-      const rhythmNames={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",recovering:"醒来恢复"};
-      const current=execution?.state==="sleeping"?"睡眠中":execution?.state==="interrupted"?"最近一次睡眠已中断":valueLabel(values.sleep,settings.enabled!==false&&settings.sleep_enabled!==false);
-      const details=execution?.state==="sleeping"?`计划醒来 ${when(execution.planned_wake_at)}；这是实际睡眠回执。`:"状态模拟负责更新困意与主观睡眠感受；自动入睡按单独的角色作息执行，并记录睡眠回执。";
+      const rhythmNames={awake:"清醒",sleepy:"逐渐困倦",winding_down:"准备休息",sleeping:"睡眠中",interrupted:"睡眠中断",recovering:"醒来恢复"};
+      const current=execution?.state==="sleeping"?"睡眠中":execution?.state==="interrupted"?"睡眠中断":valueLabel(values.sleep,settings.enabled!==false&&settings.sleep_enabled!==false);
+      const details=execution?.state==="sleeping"
+        ? `计划醒来 ${when(execution.planned_wake_at)}；这是实际睡眠回执。`
+        : execution?.state==="interrupted"
+          ? `${execution.wake_until?`清醒宽限至 ${when(execution.wake_until)}；`:""}当前处于夜间中断宽限，宽限结束后按剩余睡眠时间决定续睡或结束。`
+          : "状态模拟负责更新困意与主观睡眠感受；自动入睡按单独的角色作息执行，并记录睡眠回执。";
       const simulation=settings.enabled===false?"后台状态维护已关闭":settings.sleep_enabled===false?"未启用":"已启用";
       const schedule=plan.enabled?`${plan.time||"未设时刻"} 入睡 · ${plan.duration_minutes??"未提供"} 分钟`:"未启用";
-      body=overviewMarkup(feature,"当前睡眠",current,details,[["睡眠状态模拟",simulation],["按角色作息自动入睡",schedule],["执行窗口",plan.executor_state==="available"?`${window.CompanionProduct?.executorLabel?.(plan)||"已选定私聊窗口"}${plan.executor_is_current?"（当前窗口）":""}`:plan.enabled?"暂无有效授权窗口":"自动作息未启用"],["时区与自然浮动",`${plan.timezone||"未提供"} · ±${plan.variation_minutes??0} 分钟`],["节律阶段",plan.rhythm?.phase?`${rhythmNames[plan.rhythm.phase]||"节律观察中"} · ${plan.rhythm.basis==="execution_receipt"?"执行回执":"作息参考"}`:"尚无节律参考"]]);
-      body+=`<section class="state-config-group"><header><span class="state-config-index">01</span><div><h4>作息概览</h4><p>以下是当前生效的作息参数；就寝时刻与时长在「日记与生活」编辑。</p></div></header><dl class="state-config-readonly">${[["就寝时刻",plan.time||"尚未配置"],["睡眠时长",plan.duration_minutes!=null?`${plan.duration_minutes} 分钟`:"尚未配置"],["自然浮动",plan.variation_minutes!=null?`±${plan.variation_minutes} 分钟`:"尚未配置"],["作息时区",plan.timezone||"尚未配置"]].map(([label,value])=>`<div><dt>${label}</dt><dd>${e(value)}</dd></div>`).join("")}</dl><details class="state-config-sleep-timing"><summary>查看下次入睡与执行详情</summary>${sleepMarkup(status)}</details></section>`;
+      const phys=plan.physiology||{};
+      const rawDebt=plan.rhythm?.sleep_debt_minutes ?? phys.sleep_debt_minutes ?? execution?.sleep_debt_minutes;
+      const debtMin=typeof rawDebt==="number"&&Number.isFinite(rawDebt)?Math.max(0,Math.round(rawDebt)):0;
+      const rawPressure=plan.rhythm?.sleep_pressure ?? phys.sleep_pressure ?? execution?.sleep_pressure;
+      const physParts=[];
+      if(debtMin>0||phys.has_sleep_history||execution)physParts.push(`欠睡 ${debtMin} 分钟`);
+      if(typeof rawPressure==="number"&&Number.isFinite(rawPressure))physParts.push(`睡眠压力 ${Math.round(rawPressure)}/100`);
+      if(typeof execution?.slept_minutes==="number"&&Number.isFinite(execution.slept_minutes)&&(execution.slept_minutes>0||execution.state==="sleeping"||execution.state==="interrupted")){
+        const sleptMin=Math.max(0,Math.round(execution.slept_minutes));
+        const targetMin=typeof execution?.target_minutes==="number"&&Number.isFinite(execution.target_minutes)&&execution.target_minutes>0?Math.round(execution.target_minutes):0;
+        physParts.push(targetMin>0?`实睡 ${sleptMin} / 目标 ${targetMin} 分钟`:`实睡 ${sleptMin} 分钟`);
+      }
+      if(typeof execution?.interruptions==="number"&&execution.interruptions>0){
+        const earlyIntr=typeof execution?.early_interruptions==="number"&&Number.isFinite(execution.early_interruptions)?Math.max(0,Math.round(execution.early_interruptions)):0;
+        physParts.push(earlyIntr>0?`中断 ${execution.interruptions} 次（早醒 ${earlyIntr} 次）`:`中断 ${execution.interruptions} 次`);
+      }
+      const rhythmDetail=plan.rhythm?.phase
+        ? `${rhythmNames[plan.rhythm.phase]||"节律观察中"} · ${plan.rhythm.basis==="execution_receipt"?"执行回执":"作息参考"}${debtMin>0?` · 欠睡 ${debtMin} 分钟`:""}`
+        : "尚无节律参考";
+      body=overviewMarkup(feature,"当前睡眠",current,details,[["睡眠状态模拟",simulation],["按角色作息自动入睡",schedule],["执行窗口",plan.executor_state==="available"?`${window.CompanionProduct?.executorLabel?.(plan)||"已选定私聊窗口"}${plan.executor_is_current?"（当前窗口）":""}`:plan.enabled?"暂无有效授权窗口":"自动作息未启用"],["时区与自然浮动",`${plan.timezone||"未提供"} · ±${plan.variation_minutes??0} 分钟`],["节律阶段",rhythmDetail],["生理负荷与欠睡",physParts.join(" · ")||"暂无生理记录"]]);
+      body+=`<section class="state-config-group"><header><span class="state-config-index">01</span><div><h4>作息概览</h4><p>以下是当前生效的作息参数；就寝时刻与时长在「日记与生活」编辑。</p></div></header><dl class="state-config-readonly">${[["就寝时刻",plan.time||"尚未配置"],["睡眠时长",plan.duration_minutes!=null?`${plan.duration_minutes} 分钟`:"尚未配置"],["自然浮动",plan.variation_minutes!=null?`±${plan.variation_minutes} 分钟`:"尚未配置"],["作息时区",plan.timezone||"尚未配置"]].map(([label,value])=>`<div><dt>${label}</dt><dd>${e(value)}</dd></div>`).join("")}</dl><details class="state-config-sleep-timing" data-collapsible-id="state.sleep-timing"${window.CompanionCollapsibleState?.openAttr?.("state.sleep-timing",false)||""}><summary>查看下次入睡与执行详情</summary>${sleepMarkup(status)}</details></section>`;
       body+=relatedSettings([["日记与生活 · 睡眠与休息","编辑就寝时刻、睡眠时长与自然浮动。","book-open","data-state-open-life-sleep"],["开口闸门 · 睡眠时是否回复","睡眠中是否回复、如何回复，在「主动联系」里设置。","message-square",'data-state-gate="sleep"']]);
-    } else if(feature==="busy")body=overviewMarkup(feature,"当前状态",valueLabel(values.busy,settings.busy_enabled!==false),"忙碌状态参考已接受的日程；忙碌时如何回复单独设置。")
+    } else if(feature==="busy") {
+      const {preBedtimeStale,displayProjection}=sleepProjectionState(status);
+      const busyValue=settings.busy_enabled===false?"未启用":preBedtimeStale?(displayProjection?.busy||"休息中 · 暂不打扰"):valueLabel(values.busy,true);
+      const busyDesc=preBedtimeStale?"当前处于睡眠期间，忙碌状态暂不沿用睡前记录；醒来后将按最新日程自动刷新。":"忙碌状态参考已接受的日程；忙碌时如何回复单独设置。";
+      body=overviewMarkup(feature,"当前状态",busyValue,busyDesc)
       +`<section class="state-config-note"><h4>为什么不能直接编辑</h4><p>忙碌是日程的产物。要改忙碌时段就改日程；要改忙碌时怎么回复，就去开口闸门。</p></section>`
       +relatedSettings([["日程与规划 · 查看日程","查看与编辑角色的日程安排、重复规则与例外。","calendar-days",'data-state-open-feature="planning"'],["开口闸门 · 忙碌时是否回复","忙碌中是否回复、如何回复，在「主动联系」里设置。","message-square",'data-state-gate="busy"']]);
-    else if(feature==="location")body=overviewMarkup(feature,"人格位置",valueLabel(values.location,settings.location_enabled!==false),"由对话内容自然形成，随人格在窗口间共享。")
+    } else if(feature==="location")body=overviewMarkup(feature,"人格位置",valueLabel(values.location,settings.location_enabled!==false),"由对话内容自然形成，随人格在窗口间共享。")
       +`<section class="state-config-note"><h4>关于位置</h4><p>位置只在角色自己的语境里使用，不会读取或记录聊天对象的真实位置。</p></section>`;
     else if(feature==="planning") {
       const plan=status.planning,continuous=settings.schedule_simulation_mode==="continuous";
       const densityLabels={sparse:"简约留白",balanced:"均衡日常",full_day:"充实全天"};
-      const densityText=densityLabels[settings.planning_density||"sparse"]||"简约留白";
+      const densityText=densityLabels[settings.planning_density||"balanced"]||"均衡日常";
       const running=!settings.calendar_enabled?"角色日程已关闭":continuous?"对话时接续现有计划":!settings.planning_enabled?"自动规划已关闭":plan?.running?"正在规划":plan?"等待下次检查":"运行状态尚未提供";
-      body=overviewMarkup(feature,"当前运行",running,"日程配置对同一角色的所有私聊生效，各私聊安排仍相互隔离。",[["所选模式",continuous?"连续日程（HDSI）":"日程编排"],["安排节奏",continuous?"接续已接受的计划；自动编排暂停":`${densityText} · 每天安排 · 提前 ${settings.planning_refine_minutes??"未提供"} 分钟细化`],["规划范围",`${settings.planning_horizon_days??"未提供"} 天 · 每次最多 ${settings.planning_max_items??"未提供"} 项`],["下次检查",plan?.next_check?when(plan.next_check):"尚未排程"]]);
-      body+=(editor?.markup({feature,related:relatedSettings([["天气感知","长期安排会参考所在地天气；前往调整开关、地点与信息时效。","cloud-sun","data-state-open-weather"]])})||"")+(editor?.plansMarkup?.()||"");
-      body+=`<details class="state-config-diagnostics"><summary>查看规划运行记录</summary>${window.CompanionStateMaintenance?.planningSummary(status,e)||""}</details>`;
+      body=overviewMarkup(feature,"当前运行",running,"日程配置对同一角色的所有私聊生效，各私聊安排仍相互隔离。",[["所选模式",continuous?"连续日程（HDSI）":"日程编排"],["安排节奏",continuous?"接续已接受的计划；自动编排暂停":`${densityText} · 每天安排 · 提前 ${settings.planning_refine_minutes??"未提供"} 分钟细化`],["规划范围",`${settings.planning_horizon_days??"未提供"} 天 · 每次最多 ${settings.planning_max_items??"未提供"} 项`],["下次检查",plan?.next_check?when(plan.next_check):"尚未排程"]])
+        +planningRegenerateBarMarkup(status);
+      body+=(editor?.markup({feature,related:relatedSettings([
+        ["时间与日期","配置小屋与日程时区。","clock",'data-state-open-feature="datetime"'],
+        ["天气感知","长期安排会参考所在地天气；前往调整开关、地点与信息时效。","cloud-sun","data-state-open-weather"],
+      ])})||"")+(editor?.plansMarkup?.()||"");
+      body+=`<details class="state-config-diagnostics" data-collapsible-id="state.planning-diagnostics"${window.CompanionCollapsibleState?.openAttr?.("state.planning-diagnostics",false)||""}><summary>查看规划运行记录</summary>${window.CompanionStateMaintenance?.planningSummary(status,e)||""}</details>`;
     } else if(feature==="weather") {
       const location=window.CompanionStateMaintenance?.weatherLocationParts(settings.planning_weather_location)||{};
       body=overviewMarkup(feature,"天气参考",settings.planning_weather_enabled?`已开启${location.name?" · "+location.name:" · 地点待配置"}`:"已关闭",`信息沿用 ${settings.planning_weather_max_age_minutes??"未提供"} 分钟；超时会按授权重新读取。`,[["数据来源","在感知页配置和风 / Open-Meteo"],["角色天气地点",[location.name,location.alert_area].filter(Boolean).join(" · ")||"尚未配置"],["信息时效",`${settings.planning_weather_max_age_minutes??"未提供"} 分钟`],["状态更新时间",status.state?.updated_at?when(status.state.updated_at):"尚无记录"]])+(editor?.markup({feature,related:section==='weather'?'':relatedSettings([["数据源与和风凭据","配置天气源、API Host、JWT / API Key 和气象预警。","cloud-sun","data-state-source-settings"]])})||"");
     } else if(feature==="datetime") {
-      const zone=settings.planning_timezone||"Asia/Shanghai";
+      const tz=effectiveTimezoneInfo(status);
+      const zone=tz.zone;
       const local=options=>{try{return new Intl.DateTimeFormat("zh-CN",{timeZone:zone,...options}).format(new Date());}catch{return "时区待核对";}};
-      body=overviewMarkup(feature,"当地时间与日期",local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({year:"numeric",month:"long",day:"numeric",weekday:"long"}),"按角色时区计算；对话日期背景在感知设置中维护。",[["小屋与日程时区",zone],["日期来源","当前系统时间按时区换算"]])
+      const note=tz.mode==="follow_user"
+        ?"当前为同频陪伴，按你的本地时区计算；对话日期背景在感知设置中维护。"
+        :"按角色时区计算；对话日期背景在感知设置中维护。";
+      body=overviewMarkup(feature,"当地时间与日期",local({hour:"2-digit",minute:"2-digit",hourCycle:"h23"})+" · "+local({year:"numeric",month:"long",day:"numeric",weekday:"long"}),note,[["当前生效时区",tz.detail],["日期来源","当前系统时间按时区换算"]])
         +(editor?.markup({feature,related:relatedSettings([["日期与历法背景","设置对话日期时区、日期开关、节假日、农历与节气。","calendar-days","data-state-date-settings"]])})||"");
     } else if(feature==="presentation") {
       const diag=status.presentation_diagnostics;
@@ -675,7 +801,7 @@ window.CompanionStatePage = (() => {
         if(phaseMatch){
           window.CompanionStateMaintenance?.selectCycleView?.("expression");
           window.CompanionStateMaintenance?.selectPhase?.(phaseMatch[1]);
-        }else if(field==="cycle_expression_prompt"){
+        }else if(field==="cycle_expression_prompt"||field==="reply_cycle_hint_mode"){
           window.CompanionStateMaintenance?.selectCycleView?.("expression");
         }else{
           window.CompanionStateMaintenance?.selectCycleView?.("plan");
@@ -756,6 +882,28 @@ window.CompanionStatePage = (() => {
     }
     finalize();
   }
+  const capabilityLinks = {
+    platform: {label:"消息平台", page:"host", action:"账号与会话"},
+    voice: {label:"语音回复", page:"models", action:"模型与连接"},
+    image: {label:"生图", page:"models", action:"模型与连接"},
+    laya: {label:"Laya 决策", page:"decision", subtab:"laya", action:"Laya 控制中心"},
+  };
+  const capabilityStates = {ready:"正常", degraded:"降级", disabled:"未启用", unconfigured:"待配置"};
+
+  function capabilityHealthMarkup(rows) {
+    if (!Array.isArray(rows)) return "";
+    const items = rows.flatMap(row => {
+      if (!row || !Object.hasOwn(capabilityLinks, row.id) || !Object.hasOwn(capabilityStates, row.state)) return [];
+      const {label, page, subtab, action} = capabilityLinks[row.id];
+      const link = row.state === "ready" ? "" : `<button type="button" class="button small" data-go="manage" data-manage="${page}" ${subtab ? `data-manage-subtab="${subtab}"` : ""} aria-label="${e(label + "设置")}">${action}</button>`;
+      return `<li data-capability="${row.id}" class="state-capability-item">
+        <div class="state-capability-heading"><strong>${label}</strong><span data-capability-state="${row.state}">${capabilityStates[row.state]}</span></div>
+        <p>${e(row.detail || "")}</p>${link}</li>`;
+    });
+    return items.length ? `<section class="state-capability-panel panel" aria-label="能力状态">
+      <h3>能力状态</h3><ul>${items.join("")}</ul></section>` : "";
+  }
+
   function render() {
     if (!root?.isConnected || !data) return;
     const status=data.status,roleTarget=target(),contactView=section==="contact",weatherView=section==="weather",patrolView=section==="patrol";
@@ -793,7 +941,8 @@ window.CompanionStatePage = (() => {
       const values=status.state?.values||{};
       const temporary=Array.isArray(values.conditions)&&values.conditions.length
         ?`<section class="state-conditions-inline"><h3>当前临时状态</h3><ul>${values.conditions.map(item=>`<li><strong>${e(item.kind)}</strong><span>${e(item.text)}</span><small>${item.expires_at?`记录至 ${when(item.expires_at)}`:"未设结束时间"}</small></li>`).join("")}</ul></section>`:"";
-      content=`${dashboardMarkup(status)}${extraButtons(status)}
+      content=`${dashboardMarkup(status)}${activeFeature==="planning"?"":planningRegenerateBarMarkup(status,{compact:true})}${extraButtons(status)}
+        ${capabilityHealthMarkup(status.capability_health)}
         ${activeFeature?featurePanelMarkup(status,activeFeature,{entering:featureEntering}):""}${temporary}`;
     }
     const selectedScope=window.CompanionProduct?.selection?.();
@@ -855,7 +1004,7 @@ window.CompanionStatePage = (() => {
       if(focused)root.querySelector("#"+focused)?.focus({preventScroll:true});
     }
     syncSettingsButton();
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   function schedule() {
     stopTimer();
@@ -889,7 +1038,7 @@ window.CompanionStatePage = (() => {
   async function directory() {
     const ticket=++version; stopTimer(); backgroundLoading=false;
     const cached=stateByScope.get(stateScopeKey), fresh=blank();
-    if(cached){fresh.catalog=cached.catalog;fresh.target=cached.target;fresh.role=cached.role;fresh.status=cached.status;fresh.cursor=cached.cursor;
+    if(cached){fresh.catalog=cached.catalog;fresh.target=cached.target;fresh.role=cached.role;fresh.status=cached.status;fresh.cursor=cached.cursor;fresh.includeHistory=!!cached.includeHistory;
       fresh.windowSelected=cached.windowSelected;fresh.pendingMaintenance=cached.pendingMaintenance;fresh.ready=!!cached.catalog;}
     data=fresh; data.loading=true; render();
     try {
@@ -919,7 +1068,9 @@ window.CompanionStatePage = (() => {
     if(silent)backgroundLoading=true;
     else {backgroundLoading=false;data.loading=true;data.manualRefreshing=Boolean(manual);render();}
     try {
-      const result=await api("GET",endpoint(),{after_id:data.cursor});
+      const query={after_id:data.cursor};
+      if(data.includeHistory)query.include_history="1";
+      const result=await api("GET",endpoint(),query);
       if(!live(ticket))return;
       if(!result.state||!result.settings||!result.sleep_schedule)throw Object.assign(new Error("invalid_response"),{code:"invalid_response"});
       data.status=visibleStatus({...result,request_cursor:data.cursor});
@@ -975,6 +1126,38 @@ window.CompanionStatePage = (() => {
         }
         schedule();
       }
+    }
+  }
+  async function requestRegenerateSchedule() {
+    if(!root?.isConnected||!data?.status||data.loading||data.planningSubmitting||section!=="state")return;
+    const ticket=version;
+    const opKey=typeof crypto!=="undefined"&&typeof crypto.randomUUID==="function"
+      ?crypto.randomUUID():`plan-${Date.now()}-${Math.random().toString(36).slice(2,8)}`;
+    data.planningSubmitting=true;
+    notice("正在重新规划今日日程…");
+    render();
+    try {
+      const result=await api("POST",endpoint()+"/command",{
+        action:"calendar.plan",
+        mode:"daily",
+        refresh:true,
+        operation_key:opKey,
+      });
+      if(!live(ticket))return;
+      data.planningSubmitting=false;
+      const queued=Boolean(result?.running||result?.queued||result?.state==="queued");
+      notice(queued?"已提交重新规划，生成完成后会自动刷新…":"今日日程已重新生成。");
+      await load(data.cursor,{silent:false});
+      if(live(ticket))void Promise.resolve(window.CompanionProduct?.refreshSummary?.()).catch(()=>{});
+    } catch(error) {
+      if(!live(ticket))return;
+      data.planningSubmitting=false;
+      const code=error?.code||"";
+      const msg=(code==="state_command_invalid"||code==="not_found")
+        ?"当前后端暂不支持一键重生成，可在私聊发送「重新生成日程」。"
+        :reason(code);
+      notice(msg,true);
+      render();
     }
   }
   async function requestMaintenance() {
@@ -1111,7 +1294,14 @@ window.CompanionStatePage = (() => {
     }
     const maintain=event.target.closest("#state-maintain");
     if(maintain){if(data.status?.settings?.enabled===false)openSettings(maintain);else requestMaintenance();return;}
+    if(event.target.closest("[data-state-regenerate-plan]")){requestRegenerateSchedule();return;}
     if(event.target.closest("#state-refresh, #state-home-settings-refresh")&&!editor?.busy){if(data.ready)load(data.cursor,{manual:true});else directory();}
+    const history=event.target.closest("[data-calendar-history]");
+    if(history&&!history.disabled&&!data.loading&&(!editor||editor.discardIfPristine())){
+      data.includeHistory=!data.includeHistory;
+      load("");
+      return;
+    }
     const page=event.target.closest("[data-state-page]");
     if(page&&!page.disabled&&(!editor||editor.discardIfPristine()))load(page.dataset.statePage);
   }

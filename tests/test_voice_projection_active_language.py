@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 
 def _ensure_astrbot_stub():
-    if importlib.util.find_spec("astrbot") is not None:
+    if "astrbot" not in sys.modules and importlib.util.find_spec("astrbot") is not None:
         return
     def _pkg(name):
         mod = sys.modules.get(name)
@@ -77,7 +77,8 @@ class VoiceProjectionActiveLanguageTests(unittest.TestCase):
             def __init__(self, _app, _target, *, layer=ConfigLayer.WINDOW):
                 self.layer = layer
 
-            def status(self, _operator):
+            def status(self, _operator, *, settings_only):
+                assert settings_only, "voice projection should not read reply diagnostics"
                 if self.layer is ConfigLayer.ROLE:
                     return Outcome.success({"settings": role_settings, "edit_token": "tok-role"})
                 if window_settings is None:

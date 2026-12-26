@@ -13,12 +13,18 @@ from companion_v2.execution.models import Lane, ProviderBinding, digest, encode
 from companion_v2.identity_policy.models import _opaque
 
 from .failures import ModelFailure
+from .fallbacks import fallback_ids
 from .refusal import DEFAULT_REFUSAL_TERMS_TEXT, parse_refusal_terms
 from .response_diagnostics import ResponseDiagnostics
 
 
 MAX_TOOL_CATALOG = 64
 MAX_MODEL_OUTPUT_TOKENS = 65_536
+DEFAULT_BACKGROUND_REASONING_POLICY = "inherit"
+BACKGROUND_REASONING_POLICIES = ("inherit", "smart", "low", "off")
+REASONING_POLICIES = ("inherit", "smart", "low", "minimal", "off")
+DEFAULT_BACKGROUND_STREAMING_POLICY = "inherit"
+BACKGROUND_STREAMING_POLICIES = ("inherit", "on", "off")
 _HEX64 = re.compile(r"\A[0-9a-f]{64}\Z")
 _HEX_BYTES = b"0123456789abcdef"
 _STR_TYPE_SET = {str}
@@ -152,6 +158,7 @@ class ModelTaskProfile:
     replacement_scope: str = "all"
     prompt_sections: tuple[PromptSection, ...] = ()
     refusal_terms: str = DEFAULT_REFUSAL_TERMS_TEXT
+    reasoning_policy: str = "inherit"
 
     def __post_init__(self):
         for name in ("kind", "default_provider", "version"):
@@ -160,10 +167,9 @@ class ModelTaskProfile:
             raise ValueError("model tasks require an explicit lane and task prompt")
         if type(self.max_output_tokens) is not int or not 1 <= self.max_output_tokens <= MAX_MODEL_OUTPUT_TOKENS:
             raise ValueError("output ceiling is outside the local model profile")
-        if self.default_fallback:
-            _opaque(self.default_fallback, field="default_fallback")
         if not isinstance(self.default_fallback, str):
-            raise ValueError("fallback must be an identifier or explicit empty string")
+            raise ValueError("fallback must be stored as text")
+        fallback_ids(self.default_fallback, strict=True)
         if not self.capabilities or len(set(self.capabilities)) != len(self.capabilities):
             raise ValueError("model capabilities must be nonempty and unique")
         for capability in self.capabilities:
@@ -178,6 +184,8 @@ class ModelTaskProfile:
             raise ValueError("model timeout must be between 1 and 600 seconds")
         if self.replacement_scope not in ("all", "plugin", "conversation"):
             raise ValueError("replacement scope must name a supported task class")
+        if self.reasoning_policy not in REASONING_POLICIES:
+            raise ValueError("reasoning policy must be inherit, smart, low, minimal, or off")
         if (any(not isinstance(section, PromptSection) for section in self.prompt_sections)
                 or len({section.key for section in self.prompt_sections}) != len(self.prompt_sections)
                 or any(section.key == "task_prompt" for section in self.prompt_sections)):
@@ -422,6 +430,13 @@ class ModelEnvelope:
     reply_prefix_ready: Callable[[ModelDraft], bool] | None = field(default=None, compare=False, repr=False)
     refusal_terms: tuple[str, ...] = ()
     image_history_budget: object | None = field(default=None, compare=False, repr=False)
+    # Ephemeral transport controls set by the gateway/router per dispatch;
+    # excluded from request digests and prompt content so cache prefixes stay intact.
+    provider_timeout_seconds: float | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
+    keepalive_streaming: bool | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
+    reasoning_policy: str = field(default="inherit", compare=False, repr=False, metadata={"encode": False})
+    thinking_output_cap: int | None = field(default=None, compare=False, repr=False, metadata={"encode": False})
+    plain_text_fallback_mode: str = field(default="", compare=False, repr=False, metadata={"encode": False})
 
 
 @dataclass(frozen=True)
@@ -448,8 +463,11 @@ class ProviderResponse:
     failure: ModelFailure | None = None
     captured_output: CapturedModelOutput | None = None
     diagnostics: ResponseDiagnostics | None = None
+    response_format_downgraded: bool = False
 
     def __post_init__(self):
+        if type(self.response_format_downgraded) is not bool:
+            raise ValueError("response_format_downgraded must be an explicit boolean")
         if self.diagnostics is not None and not isinstance(self.diagnostics, ResponseDiagnostics):
             raise ValueError("provider diagnostics must contain only trusted response metadata")
         if self.status not in ("generated", "not_started", "unknown"):
@@ -546,3 +564,4 @@ class ModelCompletion:
     usage_known: bool
     tool_calls: tuple[ToolCall, ...] = ()
     captured_output: CapturedModelOutput | None = None
+    response_format_downgraded: bool = False

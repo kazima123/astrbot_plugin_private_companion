@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from functools import cached_property
 import hashlib
 import json
 from types import MappingProxyType
@@ -24,9 +25,10 @@ def fingerprint(value: object) -> str:
 
 
 class ConfigurationError(ValueError):
-    def __init__(self, code: str, reason: str) -> None:
+    def __init__(self, code: str, reason: str, *, details: dict | None = None) -> None:
         super().__init__(reason)
         self.code = code
+        self.details = dict(details) if isinstance(details, dict) else None
 
 
 class ConfigLayer(str, Enum):
@@ -99,7 +101,7 @@ class ConfigTarget:
             result["subject_id"] = self.subject.subject_id
         return result
 
-    @property
+    @cached_property
     def key(self) -> str:
         return fingerprint(self.document())
 

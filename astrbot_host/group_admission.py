@@ -11,6 +11,7 @@ def group_trigger_facts(event, account_id):
     parts = segments if isinstance(segments, list) else getattr(message, "message", ())
     bot_ids = bot_mention_ids(event, account_id)
     mentioned, mentions_others, mentions_all, has_image, replies = False, False, False, False, []
+    mentioned_others = []
     for part in parts:
         if isinstance(part, Mapping):
             kind, data = part.get("type"), part.get("data", {})
@@ -27,6 +28,8 @@ def group_trigger_facts(event, account_id):
                 mentions_all = True
             else:
                 mentions_others = True
+                if qq is not None and str(qq).strip():
+                    mentioned_others.append(str(qq).strip())
         elif kind in ("reply", "Reply") and identifier is not None:
             replies.append(str(identifier))
         elif kind in ("image", "Image"):
@@ -38,16 +41,27 @@ def group_trigger_facts(event, account_id):
             mentions_all = True
         else:
             mentions_others = True
-    quoted_bot = any(
-        getattr(getattr(part, "type", None), "value", getattr(part, "type", None)) == "Reply"
-        and str(getattr(part, "id", "")) in replies
-        and str(getattr(part, "sender_id", "")) == account_id
-        for part in getattr(message, "message", ()))
+            if target:
+                mentioned_others.append(str(target).strip())
+    # Only a top-level reply with the same native ID establishes an addressee.
+    # Forwarded messages and deeper quotes are context, never invitations.
+    senders = set()
+    for part in getattr(message, "message", ()):
+        kind = getattr(getattr(part, "type", None), "value", getattr(part, "type", None))
+        if kind in ("Reply", "reply") and str(getattr(part, "id", "")) in replies:
+            sender = str(getattr(part, "sender_id", "") or "").strip()
+            if sender:
+                senders.add(sender)
+    quoted_bot = bool(senders and senders <= bot_ids)
+    quoted_other = bool(senders - bot_ids)
     # is_wake also means an event listener activated, so it is not a reply trigger.
     return {"mentioned": mentioned,
             "native_wakeup": getattr(event, "is_at_or_wake_command", False) is True,
             "mentions_others": mentions_others, "reply_ids": tuple(dict.fromkeys(replies)),
-            "mentions_all": mentions_all, "quoted_bot": quoted_bot, "has_image": has_image}
+            "mentions_all": mentions_all, "quoted_bot": quoted_bot, "quoted_other": quoted_other,
+            "has_image": has_image,
+            "mentioned_other_ids": tuple(dict.fromkeys(mentioned_others)),
+            "quoted_sender_ids": tuple(sorted(senders - bot_ids))}
 
 
 def mentioned_account_ids(event):
@@ -67,3 +81,10 @@ def mentioned_account_ids(event):
         if value.isascii() and value.isdecimal():
             found.append(value)
     return tuple(dict.fromkeys(found))
+
+
+def mentioned_other_account_ids(event, account_id):
+    """Read non-bot, non-all @ target IDs from the authenticated native component chain."""
+    if getattr(event, "message_obj", None) is None:
+        return ()
+    return group_trigger_facts(event, account_id)["mentioned_other_ids"]

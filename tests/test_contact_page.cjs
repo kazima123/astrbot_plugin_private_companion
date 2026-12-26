@@ -49,6 +49,33 @@ const baseSettings = () => ({
   allow_insomnia_night_message: false,
 });
 
+test('state contact summary reports driver recovery and escapes fault codes', () => {
+  const context = {window: {}};
+  vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../pages/陪伴小屋/state-contact.js'), 'utf8'), context);
+  const status = {
+    edit_token: 'fixture', host_state: 'running', effective: {model_registered: true},
+    purposes: {chat: {label: '日常话题'}},
+    settings: {...baseSettings(), event_max_age_seconds: 3600, pause_until: '', note: '',
+      silence_min_confidence: .66, silence_feedback_penalty: .2, 'chat.pause_until': '',
+      weather_checkin_enabled: false, weather_checkin_time: '08:30', weather_sample_minutes: 60,
+      weather_change_enabled: false, dedup_weather_window_minutes: 1080, official_weather_alert_enabled: false,
+      official_alert_poll_minutes: 5, official_alert_min_severity: ''},
+  };
+  const escape = value => String(value).replace(/[&"<>]/g, char => ({
+    '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;',
+  })[char]);
+  const summary = () => context.window.CompanionStateContact.summary(status, escape);
+  assert.match(summary(), /运行中.*联系模型已登记/);
+  status.driver_health = {retrying: true, recovered_count_24h: 1};
+  assert.match(summary(), /后台循环正在重试/);
+  status.driver_health = {retrying: false, recovered_count_24h: 2, last_recovered_at: '2026-10-12T10:00:00+00:00'};
+  assert.match(summary(), /最近恢复于[^"]*">运行中 · 近 24 小时自动恢复 2 次/);
+  status.host_state = 'faulted';
+  status.driver_health = {failure_reason: 'retry_exhausted', failure_code: 'fixture"><b>'};
+  assert.match(summary(), /运行异常 · 自动恢复次数已达上限/);
+  assert.match(summary(), /错误码 fixture&quot;&gt;&lt;b&gt;/);
+});
+
 /* 上界：只保留后面两条通用断言用得到的字段。 */
 function harness({nativeApi = NATIVE, configApi = CONFIG, sessionStore = new Map(), localStorageStore = new Map(),
   sessionStorageBlocked = false, localStorageBlocked = false, historyBlocked = false,
@@ -190,6 +217,8 @@ test('挂载只读取安装级配置正本，不访问宿主当前会话', async
   assert.equal(h.page.state.data.settings.enabled, true);
   assert.equal(h.page.state.data.configToken, 'c'.repeat(64));
   assert.match(h.element.innerHTML, /全局设置/);
+  const timezone = h.element.innerHTML.match(/<details class="ct-timezone-override">[\s\S]*?<\/details>/);
+  assert.match(timezone?.[0] || "", /免打扰时区 · Asia\/Shanghai[\s\S]*data-field="quiet_timezone"/);
 });
 
 test('全局设置始终只来自 installation 分区', async () => {
@@ -600,13 +629,21 @@ const CONTACT_FIELDS = {
     "wake_morning_start", "wake_require_device_evidence",
   ],
   purposes: [
-    "affection.enabled", "affection.weight", "care.enabled", "care.weight", "chat.enabled",
-    "chat.weight", "creation.enabled", "creation.weight", "environment.enabled",
-    "environment.weight", "followup.enabled", "followup.weight", "greeting.enabled",
-    "greeting.weight", "invitation.enabled", "invitation.weight", "life.enabled",
-    "life.weight", "meal.enabled", "meal.weight", "news.enabled", "news.weight",
-    "play.enabled", "play.weight", "reminder.enabled", "reminder.weight", "repair.enabled",
-    "repair.weight", "screen.enabled", "screen.weight",
+    "affection.enabled", "affection.guidance_mode", "affection.weight",
+    "care.enabled", "care.guidance_mode", "care.weight",
+    "chat.enabled", "chat.guidance_mode", "chat.weight",
+    "creation.enabled", "creation.guidance_mode", "creation.weight",
+    "environment.enabled", "environment.guidance_mode", "environment.weight",
+    "followup.enabled", "followup.guidance_mode", "followup.weight",
+    "greeting.enabled", "greeting.guidance_mode", "greeting.weight",
+    "invitation.enabled", "invitation.guidance_mode", "invitation.weight",
+    "life.enabled", "life.guidance_mode", "life.weight",
+    "meal.enabled", "meal.guidance_mode", "meal.weight",
+    "news.enabled", "news.guidance_mode", "news.weight",
+    "play.enabled", "play.guidance_mode", "play.weight",
+    "reminder.enabled", "reminder.guidance_mode", "reminder.weight",
+    "repair.enabled", "repair.guidance_mode", "repair.weight",
+    "screen.enabled", "screen.guidance_mode", "screen.weight",
   ],
   gates: ["note", "pause_until"],
   budgets: [
@@ -624,7 +661,8 @@ const CONTACT_FIELDS = {
     "balance_critical_percent_threshold", "balance_critical_threshold",
     "balance_currency_label", "balance_include_amount_in_message",
     "balance_low_percent_threshold", "balance_low_threshold", "balance_message_cooldown_hours",
-    "date_checkin_enabled", "date_checkin_time", "dedup_weather_window_minutes",
+    "cache_sharing_history_turns", "cache_sharing_proactive",
+    "date_checkin_enabled", "date_checkin_time", "date_event_window_minutes", "dedup_weather_window_minutes",
     "enable_llm_proactive_persona_judge", "external_event_self_link_enabled",
     "generation_history_limit", "generation_mode", "history_max_chars", "important_date_lookahead_days",
     "meal_care_followup_minutes", "meal_checkin_enabled", "meal_dinner_time",
@@ -632,14 +670,18 @@ const CONTACT_FIELDS = {
     "news_hot_sources", "news_share_enabled", "news_source_kind", "news_source_uid",
     "news_source_url", "official_alert_min_severity", "official_alert_poll_minutes",
     "official_weather_alert_enabled", "planning_history_material_limit", "poke_action_cooldown_minutes",
-    "poke_action_daily_limit", "poke_action_enabled", "proactive_persona_judge_cache_minutes",
+    "poke_action_daily_limit", "poke_action_enabled",
+    "proactive_cadence_engine", "proactive_expression_style",
+    "proactive_persona_judge_cache_minutes",
     "proactive_persona_judge_threshold",
+    "reminder_followup_enabled", "reminder_followup_interval_minutes",
+    "reminder_followup_max_count", "reminder_persona_voice_enabled",
     "screen_glance_cooldown_minutes", "screen_glance_daily_limit", "screen_glance_enabled",
     "screen_glance_followup_after_minutes", "screen_glance_followup_cooldown_minutes",
     "screen_glance_followup_enabled", "screen_glance_goodnight_delay_minutes",
     "screen_glance_goodnight_enabled", "voice_action_cooldown_minutes", "voice_action_enabled",
     "voice_action_max_chars", "weather_change_enabled", "weather_checkin_enabled",
-    "weather_checkin_time", "weather_sample_minutes", "web_exploration_enabled",
+    "weather_checkin_time", "weather_event_window_minutes", "weather_sample_minutes", "web_exploration_enabled",
     "web_exploration_interests", "web_exploration_min_interval_hours",
     "web_exploration_result_count", "writing_history_material_limit",
   ],
@@ -662,7 +704,7 @@ test('设置视图渲染出的字段清单与本页写出口完全一致', async
     assert.deepEqual(names.slice().sort(), expected.slice(),
       view + ' 的字段清单变了。加字段要连这份清单一起改；少字段说明有控件没接上。');
   }
-  assert.equal(seen.size, 137, '设置视图合起来必须是 137 个 data-field 绑定');
+  assert.equal(seen.size, 162, '设置视图合起来必须是 162 个 data-field 绑定');
   /* 强度档位共用一个字段，走 data-tier 而不是 data-field：
      只数 data-field 会把它整个漏掉。三个问候锚点同理（它们不是控件，是环上的热点）。 */
   h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'dial'}} : null}});
@@ -2085,4 +2127,58 @@ test('路由拒绝沿用诊断步骤展示具体账号和原因，发送前终�
   assert.match(h.element.innerHTML, /该账号的平台连接不可用/);
   assert.match(h.element.innerHTML, /data-state="failed"/);
   assert.doesNotMatch(h.element.innerHTML, /owner_result/);
+});
+
+test('契机矩阵支持按目的独立配置本轮指导模式（默认/自定义/关闭）并支持定位跳转', async () => {
+  const h = harness();
+  const settings = {...baseSettings(), 'chat.guidance_mode': 'off', 'care.guidance_mode': 'custom',
+    'care.guidance_prompt': '只做轻声关心，不追问作息。', 'greeting.guidance_mode': 'default'};
+  await boot(h, settings);
+  h.element.dispatch('click', {target: {closest: sel => sel === '[data-view]' ? {dataset: {view: 'purposes'}} : null}});
+  const chatRow = h.element.innerHTML.split('data-purpose="chat"')[1].split('</article>')[0];
+  const careRow = h.element.innerHTML.split('data-purpose="care"')[1].split('</article>')[0];
+  const greetingRow = h.element.innerHTML.split('data-purpose="greeting"')[1].split('</article>')[0];
+  assert.match(chatRow, /data-field="chat\.guidance_mode"/);
+  assert.match(chatRow, /已关闭内置引导/);
+  assert.match(chatRow, /今日已发次数、对方回应状态、来源核验与 send\/skip 协议始终保留/);
+  assert.match(careRow, /data-field="care\.guidance_prompt"/);
+  assert.match(careRow, /只做轻声关心，不追问作息。/);
+  assert.match(greetingRow, /沿用内置默认/);
+  assert.equal(h.page.viewForField('chat.guidance_mode', 'bond'), 'purposes');
+  assert.equal(h.page.viewForField('chat.guidance_prompt', 'bond'), 'purposes');
+});
+
+test('主动消息表达风格与主动节奏语义辅助引擎选项展示清晰并可独立编辑', async () => {
+  const h = harness();
+  await boot(h);
+  h.element.dispatch('click', {target:{closest:sel => sel === '[data-view]' ? {dataset:{view:'sources'}} : null}});
+  const html = h.element.innerHTML;
+  assert.match(html, /data-field="proactive_expression_style"/);
+  assert.match(html, /主动消息表达风格/);
+  assert.match(html, /真人随口（推荐）/);
+  assert.match(html, /经典完整/);
+  assert.match(html, /data-field="proactive_cadence_engine"/);
+  assert.match(html, /主动节奏语义辅助引擎/);
+  assert.match(html, /自动优先 Laya JEV（推荐）/);
+  assert.match(html, /轻量 LLM 辅助（复用任务路由）/);
+  assert.match(html, /仅本地规则/);
+  assert.equal(h.page.viewForField('proactive_expression_style', 'context'), 'sources');
+  assert.equal(h.page.viewForField('proactive_cadence_engine', 'context'), 'sources');
+
+  h.element.dispatch('change', {
+    target: {
+      value: 'classic_full',
+      dataset: {field: 'proactive_expression_style', kind: 'select'},
+      closest: sel => sel === '[data-field]' ? {dataset: {field: 'proactive_expression_style', kind: 'select'}, value: 'classic_full'} : null,
+    },
+  });
+  h.element.dispatch('change', {
+    target: {
+      value: 'llm',
+      dataset: {field: 'proactive_cadence_engine', kind: 'select'},
+      closest: sel => sel === '[data-field]' ? {dataset: {field: 'proactive_cadence_engine', kind: 'select'}, value: 'llm'} : null,
+    },
+  });
+  assert.equal(h.page.state.data.draft.proactive_expression_style, 'classic_full');
+  assert.equal(h.page.state.data.draft.proactive_cadence_engine, 'llm');
 });

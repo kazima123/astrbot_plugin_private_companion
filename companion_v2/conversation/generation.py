@@ -20,7 +20,7 @@ from .segmentation import SegmentationPolicy
 from .reply_settings import (group_safety_settings, validate as validate_settings,
                               voice_policy as captured_voice_policy)
 from .reply_preparation import observed_statements, prepare_reply
-from .text_processing import text_policy
+from .text_processing import MAX_FALLBACK_NOTICE_CHARS, text_policy
 from .voice_reply import (VoiceReplyPolicy, capability_instruction as voice_capability_instruction,
                           detected_speech_language, eligible, voice_policy_for_turn)
 from companion_v2.delivery.media import payload_hash
@@ -53,8 +53,16 @@ MODEL_FAILURE_REASONS = {
 }
 
 
-def model_failure_notice(code):
-    """One public sentence: the friendly fallback plus the actionable reason."""
+def model_failure_notice(code, *, custom_notice=""):
+    """One public sentence: optional role-customized fallback or default plus actionable reason."""
+    cleaned = custom_notice.strip() if isinstance(custom_notice, str) else ""
+    if cleaned:
+        cleaned = "".join(ch for ch in cleaned if ord(ch) >= 32 or ch in "\n\t")[:MAX_FALLBACK_NOTICE_CHARS].strip()
+        if cleaned:
+            reason = MODEL_FAILURE_REASONS.get(code, "")
+            if "{reason}" in cleaned:
+                return cleaned.replace("{reason}", reason).strip()
+            return cleaned
     return MODEL_FAILURE_NOTICE + MODEL_FAILURE_REASONS.get(code, "")
 
 
@@ -260,6 +268,59 @@ class LocalReplyGenerator:
                            getattr(error, "reason", str(error))[:1000])
             return None
 
+    def _finalize_expression_feedback_sync(self, run, *, raw_draft_text="", trailing_meta=None):
+        """Consume deferred expression style feedback post-LLM or on suppressed turns."""
+        expression = getattr(self.messages, "expression_style_context", None)
+        if expression is None or not getattr(self.messages, "trailing_meta_active", False):
+            return
+        if trailing_meta is None and isinstance(raw_draft_text, str) and raw_draft_text:
+            from .trailing_meta import extract_trailing_meta
+            _, trailing_meta = extract_trailing_meta(raw_draft_text)
+        context = run.task.spec.context
+        batch_id = run.task.spec.request_ref
+        rows = self.messages.runtime.read_all(
+            "SELECT event_json FROM conversation_inputs WHERE batch_id = ? AND withdrawn = 0 ORDER BY position",
+            (batch_id,),
+        )
+        if not rows:
+            return
+        from datetime import datetime
+        from .messages import source_from_document
+        latest_text, latest_at = "", None
+        for row in rows:
+            try:
+                event_doc = json.loads(row["event_json"])
+                source = source_from_document(event_doc["source"])
+                record = self.messages._read_source(source, context, "text", self.messages.tasks.now())
+                received_at = datetime.fromisoformat(event_doc["received_at"])
+            except Exception:
+                continue
+            if isinstance(record.payload, str):
+                latest_text = record.payload
+                latest_at = received_at
+        if latest_at is None:
+            return
+        authoritative = (
+            {"evaluated": True, "user_feedback": trailing_meta.user_feedback}
+            if (trailing_meta is not None and trailing_meta.present)
+            else None
+        )
+        try:
+            with self.messages.runtime.transaction() as connection:
+                connection.execute("SAVEPOINT expression_feedback_post_llm")
+                try:
+                    expression.consume_feedback(
+                        connection, context=context, text=latest_text,
+                        received_at=latest_at, authoritative_feedback=authoritative,
+                    )
+                    connection.execute("RELEASE SAVEPOINT expression_feedback_post_llm")
+                except Exception as error:
+                    connection.execute("ROLLBACK TO SAVEPOINT expression_feedback_post_llm")
+                    connection.execute("RELEASE SAVEPOINT expression_feedback_post_llm")
+                    logger.warning("V2 post-LLM expression feedback failed: %s", type(error).__name__)
+        except Exception as error:
+            logger.warning("V2 post-LLM expression feedback failed: %s", type(error).__name__)
+
     def _commit_laya_silence(self, run, *, action):
         if action not in ("wait", "silent"):
             raise ValueError("only a Laya wait or silent decision can suppress a reply")
@@ -276,13 +337,14 @@ class LocalReplyGenerator:
             connection.execute("""UPDATE conversation_batches SET state = 'ready', revision = revision + 1,
                 call_id = NULL, manifest_hash = ?, part_count = 0, presentation_action = 'silent'
                 WHERE batch_id = ?""", (manifest, batch_id))
+        self._finalize_expression_feedback_sync(run, raw_draft_text="", trailing_meta=None)
         participation = getattr(self.messages.tools, "group_participation", None)
         if participation is not None:
             participation.record_no_reply(run.task.spec.context, batch_id)
         logger.info("[CompanionV2] Laya 决策跳过主模型 batch=%s action=%s", batch_id, action)
         return TaskResult("succeeded", result_ref=batch_id)
 
-    def _private_failure_notice(self, run, error, stream_reply):
+    def _private_failure_notice(self, run, error, stream_reply, presentation=None):
         if not (isinstance(error, sqlite3.IntegrityError)
                 or isinstance(error, TaskError) and error.code.startswith("model_")):
             return None
@@ -302,9 +364,20 @@ class LocalReplyGenerator:
         if remaining < delivery.timeout_seconds:
             return None
         code = error.code if isinstance(error, TaskError) else "model_settlement_failed"
-        logger.warning("[CompanionV2] 私聊模型回复未完成，改发本地收尾提示 batch=%s failure=%s",
-                       batch_id, code)
-        return ModelCompletion(None, ModelDraft(model_failure_notice(code), ()), False)
+        custom_notice = ""
+        if presentation is not None and isinstance(getattr(presentation, "model_failure_notice", None), str):
+            custom_notice = presentation.model_failure_notice
+        else:
+            try:
+                saved = json.loads(batch["contributions_json"])
+                reply_cfg = (saved.get("reply_settings") or {}).get("settings") if isinstance(saved, dict) else None
+                if isinstance(reply_cfg, dict) and isinstance(reply_cfg.get("model_failure_notice"), str):
+                    custom_notice = reply_cfg["model_failure_notice"]
+            except (TypeError, ValueError, KeyError):
+                custom_notice = ""
+        logger.warning("[CompanionV2] 私聊模型回复未完成，改发本地收尾提示 batch=%s failure=%s custom=%s",
+                       batch_id, code, bool(custom_notice.strip()))
+        return ModelCompletion(None, ModelDraft(model_failure_notice(code, custom_notice=custom_notice), ()), False)
 
     def _request(self, run, segmentation=None, streaming=None, voice=None, presentation=None, base_request=None,
                  image_output=None):
@@ -329,7 +402,7 @@ class LocalReplyGenerator:
         base_request = self.messages.request(run)
         from companion_v2.expression.configuration import read_settings as expression_settings
         expression_policy = expression_settings(self.messages.runtime, run.task.spec.context)
-        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", True)
+        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", False)
             and expression_policy.style_review_enabled
             and any(item.purpose == "expression_style_rule" for item in base_request.context.materials))
         streaming_before_style = streaming
@@ -478,7 +551,7 @@ class LocalReplyGenerator:
                                                      max_rules=rule_limit)
         selected_style_ids = frozenset(json.loads(material.payload)["signal_id"]
             for material in request.context.materials if material.purpose == "expression_style_rule")
-        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", True)
+        expression_review = (sealed.get("expression_style", {}).get("style_review_enabled", False)
             and expression_policy.style_review_enabled
             and any(item.purpose == "expression_style_rule" for item in request.context.materials))
         if not expression_review:
@@ -559,13 +632,14 @@ class LocalReplyGenerator:
                 request = _promote_instruction_suffix(request, "\n" + VIDEO_INSTRUCTION)
         if laya is not None:
             segment_mode = decision.get("segment_mode")
+            # Keep upstream SSE streaming untouched for relay keepalive; only
+            # switch downstream segmentation delivery to buffered when Laya asks
+            # for single/keep_together/natural post-processing.
             if segment_mode in ("single", "keep_together"):
                 segmentation = replace(segmentation, enabled=False, llm_controlled=False,
                                        streaming_mode="buffered")
-                streaming = False
             elif segment_mode == "natural" and segmentation.enabled:
                 segmentation = replace(segmentation, llm_controlled=True, streaming_mode="buffered")
-                streaming = False
             guidance = {
                 "brief": "简洁回应，保留完成任务所需的信息。",
                 "normal": "按自然对话长度回应，不刻意拉长。",
@@ -636,7 +710,7 @@ class LocalReplyGenerator:
             try:
                 session = await asyncio.to_thread(self._open_session_sync, run, request, tools)
             except (TaskError, sqlite3.IntegrityError) as error:
-                completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply)
+                completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply, presentation)
                 if completion is None:
                     raise
                 local_failure_notice = True
@@ -728,7 +802,7 @@ class LocalReplyGenerator:
                 try:
                     completion = await stream_reply.generate(generating) if stream_reply is not None else await generating
                 except (TaskError, sqlite3.IntegrityError) as error:
-                    completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply)
+                    completion = await asyncio.to_thread(self._private_failure_notice, run, error, stream_reply, presentation)
                     if completion is None:
                         raise
                     local_failure_notice = True
@@ -751,6 +825,10 @@ class LocalReplyGenerator:
                 if completion.draft is not None:
                     if participation is not None and participation.finish_if_skipped(
                             run.task.spec.context, run.task.spec.request_ref):
+                        await asyncio.to_thread(
+                            self._finalize_expression_feedback_sync, run,
+                            raw_draft_text=getattr(completion.draft, "text", "") or "",
+                        )
                         return TaskResult("succeeded", result_ref=run.task.spec.request_ref)
                     if participation is not None:
                         participation.allow_reply(run.task.spec.context, run.task.spec.request_ref)
@@ -762,7 +840,15 @@ class LocalReplyGenerator:
                     history += (await tools.execute_async(run, completion.call_id, call),)
                     if participation is not None and participation.finish_if_skipped(
                             run.task.spec.context, run.task.spec.request_ref):
+                        await asyncio.to_thread(
+                            self._finalize_expression_feedback_sync, run,
+                            raw_draft_text="",
+                        )
                         return TaskResult("succeeded", result_ref=run.task.spec.request_ref)
+            await asyncio.to_thread(
+                self._finalize_expression_feedback_sync, run,
+                raw_draft_text=getattr(completion.draft, "text", "") or "",
+            )
             if stream_reply is not None and await stream_reply.finish(completion.call_id, completion.draft):
                 logger.info("[CompanionV2] 流式回复生成完成 batch=%s parts=%d elapsed_ms=%d",
                             run.task.spec.request_ref, len(stream_reply.parts), round((perf_counter() - started) * 1000))

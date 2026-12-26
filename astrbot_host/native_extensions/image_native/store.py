@@ -3,19 +3,28 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import sqlite3
-import tempfile
 import time
 from contextlib import contextmanager
 from pathlib import Path
 from uuid import uuid4
 
+from companion_v2.storage.fs_paths import (
+    atomic_write_bytes,
+    iter_files_under,
+    path_stat,
+    read_file_bytes,
+    remove_file,
+)
 from companion_v2.storage.image_payloads import image_extension
 from companion_v2.storage.sqlite_tuning import active_sqlite_tuning_profile, apply_sidecar_pragmas
 
 from .types import NativeImageError, document, fingerprint, inspect_image
+
+logger = logging.getLogger(__name__)
 
 NATIVE_IMAGE_FILE_MARKER = b"\x00PCNIMG1/"
 _MARKER_REL_RE = re.compile(r"^[0-9a-f]{2}/[0-9a-f]{64}\.(?:png|jpg|webp|gif|bin)$")
@@ -77,21 +86,16 @@ class ImageStore:
         digest_hex = hashlib.sha256(content).hexdigest()
         ext = image_extension(content, media_type)
         rel = f"{digest_hex[:2]}/{digest_hex}{ext}"
-        target_dir = self.media_root / digest_hex[:2]
-        target_dir.mkdir(parents=True, exist_ok=True)
-        target = target_dir / f"{digest_hex}{ext}"
-        if not target.is_file() or target.stat().st_size != len(content):
-            fd, tmp_name = tempfile.mkstemp(prefix=".nimg-", suffix=".tmp", dir=target_dir)
-            try:
-                with os.fdopen(fd, "wb") as handle:
-                    handle.write(content)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                os.replace(tmp_name, target)
-            finally:
-                if os.path.exists(tmp_name):
-                    os.unlink(tmp_name)
+        target = self.media_root / digest_hex[:2] / f"{digest_hex}{ext}"
+        atomic_write_bytes(target, content, prefix=".nimg-", suffix=".tmp")
         return NATIVE_IMAGE_FILE_MARKER + rel.encode("ascii")
+
+    def _offload_present(self, marker: bytes, size: int) -> bool:
+        # Called inside BEGIN IMMEDIATE. A sweep can have won the race between
+        # disk offload and publication, in which case keep the inline bytes.
+        rel = marker[len(NATIVE_IMAGE_FILE_MARKER):].decode("ascii")
+        info = path_stat(self.media_root / rel)
+        return info is not None and info.st_size == size
 
     def _load_media_bytes(self, raw: bytes) -> bytes:
         if not self.is_file_marker(raw):
@@ -104,7 +108,7 @@ class ImageStore:
             raise NativeImageError("image_artifact_corrupt")
         path = self.media_root / rel
         try:
-            return path.read_bytes()
+            return read_file_bytes(path)
         except OSError as error:
             raise NativeImageError("image_artifact_corrupt") from error
 
@@ -222,11 +226,27 @@ class ImageStore:
 
     def complete(self, scope: str, operation_id: str, images: tuple[bytes, ...], backend_receipt: dict) -> dict:
         # Verify and offload every image to content-addressed disk storage before
-        # starting the short SQLite publication transaction.
+        # starting the short SQLite publication transaction. If disk offload still
+        # fails (e.g. broken directory permissions), fall back to storing the raw
+        # bytes inline in SQLite so paid images are never lost.
         checked = [(raw, inspect_image(raw)) for raw in images]
         if not checked:
             raise NativeImageError("image_outputs_missing")
-        markers = [self._store_media_bytes(raw, media_type=info.get("media_type", "")) for raw, info in checked]
+        markers: list[bytes] = []
+        for raw, info in checked:
+            try:
+                markers.append(self._store_media_bytes(raw, media_type=info.get("media_type", "")))
+            except OSError as error:
+                logger.warning(
+                    "[CompanionV2][image] media file offload failed, falling back to inline BLOB "
+                    "op=%s size=%d approx_path_len=%d errno=%s winerror=%s",
+                    operation_id,
+                    len(raw),
+                    len(os.path.abspath(str(self.media_root))) + 72,
+                    getattr(error, "errno", None),
+                    getattr(error, "winerror", None),
+                )
+                markers.append(raw)
         with self.db() as db:
             self._current(db)
             operation = self._decode(db.execute("SELECT * FROM operations WHERE scope=? AND id=?", (scope, operation_id)).fetchone())
@@ -247,6 +267,8 @@ class ImageStore:
             receipt["fingerprint"] = fingerprint(receipt)
             for item, marker in zip(artifacts, markers):
                 metadata = {**item, "operation_receipt": receipt}
+                if self.is_file_marker(marker) and not self._offload_present(marker, item["size_bytes"]):
+                    marker = checked[item["ordinal"]][0]
                 db.execute("INSERT INTO artifacts(id,scope,operation_id,ordinal,metadata,data) VALUES(?,?,?,?,?,?)",
                            (item["artifact_id"], scope, operation_id, item["ordinal"], document(metadata), marker))
             db.execute("UPDATE operations SET state='succeeded',receipt=?,error='',updated=? WHERE id=?", (document(receipt), time.time(), operation_id))
@@ -292,7 +314,7 @@ class ImageStore:
                 ).fetchall()
             if not rows:
                 break
-            updates: list[tuple[bytes, str]] = []
+            updates: list[tuple[bytes, str, int]] = []
             for row in rows:
                 last_rowid = int(row["rowid"])
                 raw = bytes(row["data"])
@@ -305,12 +327,14 @@ class ImageStore:
                 except (TypeError, ValueError):
                     pass
                 marker = self._store_media_bytes(raw, media_type=media_type)
-                updates.append((marker, row["id"]))
-                migrated += 1
-                bytes_offloaded += max(0, len(raw) - len(marker))
+                updates.append((marker, row["id"], len(raw)))
             if updates:
                 with self.db() as db:
-                    db.executemany("UPDATE artifacts SET data = ? WHERE id = ?", updates)
+                    for marker, artifact_id, size in updates:
+                        if self._offload_present(marker, size):
+                            db.execute("UPDATE artifacts SET data = ? WHERE id = ?", (marker, artifact_id))
+                            migrated += 1
+                            bytes_offloaded += max(0, size - len(marker))
         return {
             "migrated": migrated,
             "already_file_backed": already_file_backed,
@@ -341,18 +365,20 @@ class ImageStore:
                         referenced.add(rel)
         removed = 0
         reclaimed = 0
-        for file_path in self.media_root.rglob("*"):
-            if not file_path.is_file() or file_path.name.startswith("."):
+        for rel, full_path in iter_files_under(self.media_root):
+            name = os.path.basename(full_path)
+            if name.startswith("."):
                 continue
-            rel = file_path.relative_to(self.media_root).as_posix()
             if rel not in referenced:
                 try:
-                    st = file_path.stat()
+                    st = path_stat(full_path)
+                    if st is None:
+                        continue
                     if grace > 0.0 and st.st_mtime >= cutoff:
                         continue
-                    file_path.unlink()
-                    removed += 1
-                    reclaimed += st.st_size
+                    if remove_file(full_path):
+                        removed += 1
+                        reclaimed += st.st_size
                 except OSError:
                     continue
         return {"removed_files": removed, "reclaimed_bytes": reclaimed}
@@ -416,20 +442,17 @@ def migrate_native_image_store_at(directory: Path | str, *, batch_size: int = 64
             digest_hex = hashlib.sha256(raw).hexdigest()
             ext = image_extension(raw, media_type)
             rel = f"{digest_hex[:2]}/{digest_hex}{ext}"
-            target_dir = media_root / digest_hex[:2]
-            target_dir.mkdir(parents=True, exist_ok=True)
-            target = target_dir / f"{digest_hex}{ext}"
-            if not target.is_file() or target.stat().st_size != len(raw):
-                fd, tmp_name = tempfile.mkstemp(prefix=".nimg-", suffix=".tmp", dir=target_dir)
-                try:
-                    with os.fdopen(fd, "wb") as handle:
-                        handle.write(raw)
-                        handle.flush()
-                        os.fsync(handle.fileno())
-                    os.replace(tmp_name, target)
-                finally:
-                    if os.path.exists(tmp_name):
-                        os.unlink(tmp_name)
+            target = media_root / digest_hex[:2] / f"{digest_hex}{ext}"
+            try:
+                atomic_write_bytes(target, raw, prefix=".nimg-", suffix=".tmp")
+            except OSError as error:
+                logger.warning(
+                    "[CompanionV2][image] inline artifact offload skipped for id=%s errno=%s winerror=%s",
+                    row["id"],
+                    getattr(error, "errno", None),
+                    getattr(error, "winerror", None),
+                )
+                continue
             marker = NATIVE_IMAGE_FILE_MARKER + rel.encode("ascii")
             updates.append((marker, row["id"]))
             migrated += 1

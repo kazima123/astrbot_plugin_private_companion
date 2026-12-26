@@ -3,15 +3,17 @@
 from collections import OrderedDict
 from datetime import datetime, timedelta
 import json
+from zoneinfo import ZoneInfo
 
 from companion_v2.agenda.appointments import AppointmentSilence, occurrence_at, upcoming_occurrences
 from companion_v2.agenda.models import AgendaError, Schedule
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import SourceRef, SubjectKind, VersionRef
 from companion_v2.identity_policy.private_domain import source_ref
-from companion_v2.sources.dependencies import link
+from companion_v2.sources.dependencies import link, validation_batch
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
+from companion_v2.sources.privacy import redact_public_text
 
 from .contact_models import ContactIntent
 from .models import EvidenceSnapshot, Opportunity, Thought, ThoughtKind
@@ -98,32 +100,57 @@ class CalendarContactEvents:
         return Opportunity("calendar-" + digest([context.key, record["id"], sequence, stamp(due)]),
             context.scope, opened, expires)
 
+    def _active_timezone(self, context, record) -> str:
+        """Resolve the role's active effective timezone instead of stale record timezone."""
+        from companion_v2.role_work.life.timezone_policy import (
+            resolve_role_timezone_policy,
+            valid_timezone,
+        )
+        try:
+            policy = resolve_role_timezone_policy(self.runtime, context)
+            if policy is not None and valid_timezone(policy.effective_role_timezone):
+                return policy.effective_role_timezone
+        except Exception:
+            pass
+        return Schedule.restore(record["schedule"]).timezone_name
+
     @staticmethod
-    def _material(record, sequence, due, *, phase="upcoming"):
+    def _material(record, sequence, due, *, phase="upcoming", timezone_name=None):
         schedule = Schedule.restore(record["schedule"])
+        tz_name = timezone_name or schedule.timezone_name
+        zone = ZoneInfo(tz_name)
         duration = timedelta(minutes=record["duration_minutes"])
         ends = due + duration
         if phase == "post_commitment":
             return {"event": "accepted_commitment_concluded", "title": record["title"],
                 "detail": record["detail"], "sequence": sequence,
                 "starts_at": stamp(due), "ends_at": stamp(ends),
-                "local_start": due.astimezone(schedule.zone()).isoformat(),
-                "local_end": ends.astimezone(schedule.zone()).isoformat(),
-                "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
+                "local_start": due.astimezone(zone).isoformat(),
+                "local_end": ends.astimezone(zone).isoformat(),
+                "timezone": tz_name, "duration_minutes": record["duration_minutes"],
                 "meaning": "这是双方此前已接受、且预定时间段已经结束的约定；这只证明原定时间已过，不证明双方线下见过面或完成了约定事项，结合期间实际聊天情况自然回味或轻声问候。"}
         if phase == "role_plan_finished":
+            planning = record.get("planning")
+            seed = ""
+            if (isinstance(planning, dict) and planning.get("share_seed_scope") == "role"
+                    and planning.get("mode") in ("daily", "horizon") and not record.get("sources")
+                    and not planning.get("reference_hints")):
+                value = planning.get("share_seed")
+                if isinstance(value, str):
+                    seed = " ".join(redact_public_text(value).split())[:48]
             return {"event": "role_plan_window_concluded", "title": record["title"],
                 "detail": record["detail"], "sequence": sequence,
                 "starts_at": stamp(due), "ends_at": stamp(ends),
-                "local_start": due.astimezone(schedule.zone()).isoformat(),
-                "local_end": ends.astimezone(schedule.zone()).isoformat(),
-                "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
+                "local_start": due.astimezone(zone).isoformat(),
+                "local_end": ends.astimezone(zone).isoformat(),
+                "timezone": tz_name, "duration_minutes": record["duration_minutes"],
                 "presence": record.get("presence", ""),
-                "meaning": "这是角色自己日程表上已过预定时间段的一项安排；不证明实际执行、刚忙完或取得成果。日程结束只是可选的联系机会，结合近期对话判断有没有值得分享的内容；同一件事没有真实新变化、话题已经收尾时，通常留白，不从计划标题续编进度。"}
+                **({"share_seed": seed} if seed else {}),
+                "meaning": "这是角色自己日程表上刚到收尾时段的一项安排；日程代表原定生活节奏，不证明实际执行或已确认回执。可顺着此刻状态与近期对话，把它当作自然的生活切口随口分享或轻轻过渡。"}
         return {"event": "accepted_commitment_upcoming", "title": record["title"],
             "detail": record["detail"], "sequence": sequence,
-            "starts_at": stamp(due), "local_start": due.astimezone(schedule.zone()).isoformat(),
-            "timezone": schedule.timezone_name, "duration_minutes": record["duration_minutes"],
+            "starts_at": stamp(due), "local_start": due.astimezone(zone).isoformat(),
+            "timezone": tz_name, "duration_minutes": record["duration_minutes"],
             "meaning": "这是人类明确接受、尚未开始的约定；不能据此声称已经见面、出席或完成。"}
 
     @staticmethod
@@ -142,7 +169,9 @@ class CalendarContactEvents:
             "record_hash": digest(record)}
         if phase != "upcoming":
             receipt["phase"] = phase
-        payload = json.dumps({**self._material(record, sequence, due, phase=phase), "_receipt": receipt},
+        active_tz = self._active_timezone(context, record)
+        payload = json.dumps({**self._material(record, sequence, due, phase=phase, timezone_name=active_tz),
+                              "_receipt": receipt},
             ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         with self.runtime.transaction():
             require(self.contacts.sources.publish(
@@ -170,10 +199,11 @@ class CalendarContactEvents:
             context = TaskContext.restore(receipt["context"])
             record = self._record(context, receipt["id"], at, phase=phase)
             due = occurrence_at(record, receipt["sequence"])
+            active_tz = self._active_timezone(context, record)
             if (due is None or source.reference != self._source_ref(context, record, receipt["sequence"], due, phase=phase)
                     or source.audience != context.audience or record["revision"] != receipt["revision"]
                     or digest(record) != receipt["record_hash"] or stamp(due) != receipt["starts_at"]
-                    or payload != self._material(record, receipt["sequence"], due, phase=phase)
+                    or payload != self._material(record, receipt["sequence"], due, phase=phase, timezone_name=active_tz)
                     or source.content_hash != digest(source.payload)):
                 raise ValueError("original calendar commitment changed")
         except TaskError:
@@ -210,39 +240,44 @@ class CalendarContactEvents:
             self._scans[context.key] = (token, "", at + POLL_INTERVAL)
             return None, False
         page_cursor = cursor
-        page = self.calendar.inventory(context, after_id=cursor, limit=PAGE_SIZE)
-        next_cursor = page["next_cursor"] or ""
         lead, lag = self._window(preferences)
         # The scan only has to reach occurrences that could be open right now; the
         # opportunity itself decides, so "到点" (lead 0) opens exactly at the instant.
         scan_start, scan_end = at - lag - timedelta(seconds=1), at + max(lead, timedelta(minutes=1)) + lag
-        for record in page["items"]:
-            cursor = record["id"]
-            if record["kind"] != "commitment" or record["state"] != "accepted" or record.get("reminder_id"):
-                continue
-            try:
-                self._record(context, record["id"], at)
-                occurrences = self._upcoming(record, scan_start, scan_end)
-            except (TaskError, AgendaError, KeyError, TypeError, ValueError):
-                continue
-            for sequence, due in occurrences:
-                opportunity = self._opportunity(context, record, sequence, due, lead, lag)
-                if not opportunity.opened_at <= at < opportunity.expires_at:
-                    continue
-                if self._known(context, opportunity):
+        active_since = scan_start - timedelta(days=1)
+        candidates = []
+        with validation_batch(self.runtime, at):
+            page = self.calendar.inventory(context, after_id=cursor, limit=PAGE_SIZE, active_since=active_since)
+            next_cursor = page["next_cursor"] or ""
+            for record in page["items"]:
+                cursor = record["id"]
+                if record["kind"] != "commitment" or record["state"] != "accepted" or record.get("reminder_id"):
                     continue
                 try:
-                    source = self._project(context, record, sequence, due, at)
+                    self._record(context, record["id"], at)
+                    occurrences = self._upcoming(record, scan_start, scan_end)
                 except (TaskError, AgendaError, KeyError, TypeError, ValueError):
                     continue
-                marker = {"id": record["id"], "revision": record["revision"],
-                    "sequence": sequence, "starts_at": stamp(due), "record_hash": digest(record),
-                    "purpose": "reminder"}
-                thought = Thought("calendar-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-                    "一项已被人类明确接受的约定即将开始，可以自然地简短提醒；不合适就跳过，不说成已经发生。",
-                    EvidenceSnapshot(context.scope, at, (source,)), 1.0)
-                self._scans[context.key] = (token, page_cursor, at)
-                return (opportunity, (ContactIntent("reminder", thought),), marker), True
+                for sequence, due in occurrences:
+                    opportunity = self._opportunity(context, record, sequence, due, lead, lag)
+                    if not opportunity.opened_at <= at < opportunity.expires_at:
+                        continue
+                    if self._known(context, opportunity):
+                        continue
+                    candidates.append((record, sequence, due, opportunity))
+        for record, sequence, due, opportunity in candidates:
+            try:
+                source = self._project(context, record, sequence, due, at)
+            except (TaskError, AgendaError, KeyError, TypeError, ValueError):
+                continue
+            marker = {"id": record["id"], "revision": record["revision"],
+                "sequence": sequence, "starts_at": stamp(due), "record_hash": digest(record),
+                "purpose": "reminder"}
+            thought = Thought("calendar-event-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
+                "一项已被人类明确接受的约定即将开始，可以自然地简短提醒；不合适就跳过，不说成已经发生。",
+                EvidenceSnapshot(context.scope, at, (source,)), 1.0)
+            self._scans[context.key] = (token, page_cursor, at)
+            return (opportunity, (ContactIntent("reminder", thought),), marker), True
         more = next_cursor != ""
         self._scans[context.key] = (token, next_cursor, at if more else at + POLL_INTERVAL)
         return None, more
@@ -274,53 +309,59 @@ class CalendarContactEvents:
             self._scans[scan_key] = (token, "", at + POLL_INTERVAL)
             return None, False
         page_cursor = cursor
-        page = self.calendar.inventory(context, after_id=cursor, limit=PAGE_SIZE)
-        next_cursor = page["next_cursor"] or ""
         lead, lag = self._window(preferences)
-        for record in page["items"]:
-            cursor = record["id"]
-            if record.get("state") != "accepted" or record.get("reminder_id"):
-                continue
-            kind = record.get("kind")
-            if kind == "commitment" and followup_ok:
-                phase, candidate_purpose = "post_commitment", "followup"
-                max_window = POST_COMMITMENT_DELAY + POST_COMMITMENT_WINDOW
-            elif kind == "role_plan" and life_ok:
-                phase, candidate_purpose = "role_plan_finished", "life"
-                max_window = ROLE_PLAN_FINISH_WINDOW
-            else:
-                continue
-            duration = timedelta(minutes=record.get("duration_minutes") or 0)
-            scan_start = at - duration - max_window - timedelta(seconds=1)
-            scan_end = at + timedelta(seconds=1)
-            try:
-                self._record(context, record["id"], at, phase=phase)
-                occurrences = self._upcoming(record, scan_start, scan_end)
-            except (TaskError, AgendaError, KeyError, TypeError, ValueError):
-                continue
-            for sequence, due in occurrences:
-                opportunity = self._opportunity(context, record, sequence, due, lead, lag, phase=phase)
-                if not opportunity.opened_at <= at < opportunity.expires_at:
+        transition_lookback = max(POST_COMMITMENT_DELAY + POST_COMMITMENT_WINDOW, ROLE_PLAN_FINISH_WINDOW)
+        active_since = at - timedelta(days=2) - transition_lookback
+        candidates = []
+        with validation_batch(self.runtime, at):
+            page = self.calendar.inventory(context, after_id=cursor, limit=PAGE_SIZE, active_since=active_since)
+            next_cursor = page["next_cursor"] or ""
+            for record in page["items"]:
+                cursor = record["id"]
+                if record.get("state") != "accepted" or record.get("reminder_id"):
                     continue
-                if self._known(context, opportunity):
+                kind = record.get("kind")
+                if kind == "commitment" and followup_ok:
+                    phase, candidate_purpose = "post_commitment", "followup"
+                    max_window = POST_COMMITMENT_DELAY + POST_COMMITMENT_WINDOW
+                elif kind == "role_plan" and life_ok:
+                    phase, candidate_purpose = "role_plan_finished", "life"
+                    max_window = ROLE_PLAN_FINISH_WINDOW
+                else:
                     continue
+                duration = timedelta(minutes=record.get("duration_minutes") or 0)
+                scan_start = at - duration - max_window - timedelta(seconds=1)
+                scan_end = at + timedelta(seconds=1)
                 try:
-                    source = self._project(context, record, sequence, due, at, phase=phase)
+                    self._record(context, record["id"], at, phase=phase)
+                    occurrences = self._upcoming(record, scan_start, scan_end)
                 except (TaskError, AgendaError, KeyError, TypeError, ValueError):
                     continue
-                marker = {"id": record["id"], "revision": record["revision"],
-                    "sequence": sequence, "starts_at": stamp(due), "record_hash": digest(record),
-                    "purpose": candidate_purpose, "phase": phase}
-                if phase == "post_commitment":
-                    summary = ("双方此前约定的时间段刚刚走完，可以顺着刚才的约定自然回味一句或轻轻关心对方现在怎么样；"
-                               "时间过去不等于确认完成了约定内容，不合适就跳过。")
-                else:
-                    summary = ("角色日程表上的一段安排已过预定时间，这本身不证明活动执行或产生新进展。"
-                               "结合近期对话与真实记录，有自然的新内容才考虑分享；同一话题已经收尾或只是状态未变，可以留白。")
-                thought = Thought("calendar-transition-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-                    summary, EvidenceSnapshot(context.scope, at, (source,)), 1.0)
-                self._scans[scan_key] = (token, page_cursor, at)
-                return (opportunity, (ContactIntent(candidate_purpose, thought),), marker), True
+                for sequence, due in occurrences:
+                    opportunity = self._opportunity(context, record, sequence, due, lead, lag, phase=phase)
+                    if not opportunity.opened_at <= at < opportunity.expires_at:
+                        continue
+                    if self._known(context, opportunity):
+                        continue
+                    candidates.append((record, sequence, due, opportunity, phase, candidate_purpose))
+        for record, sequence, due, opportunity, phase, candidate_purpose in candidates:
+            try:
+                source = self._project(context, record, sequence, due, at, phase=phase)
+            except (TaskError, AgendaError, KeyError, TypeError, ValueError):
+                continue
+            marker = {"id": record["id"], "revision": record["revision"],
+                "sequence": sequence, "starts_at": stamp(due), "record_hash": digest(record),
+                "purpose": candidate_purpose, "phase": phase}
+            if phase == "post_commitment":
+                summary = ("双方此前约定的时间段已经结束，可以顺着原约定自然回味一句或留一句轻关心，"
+                           "不必套用「刚才」起头或强行追问；时间过去不等于确认完成了约定内容，不合适就跳过。")
+            else:
+                summary = ("角色日程表上的一段安排刚到预定尾声，可以顺着当下的生活节奏自然聊起此刻状态、小感想或轻松过渡；"
+                           "日程本身不等同于已完成回执，结合近期对话选一个有真实生活感的切口即可。")
+            thought = Thought("calendar-transition-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
+                summary, EvidenceSnapshot(context.scope, at, (source,)), 1.0)
+            self._scans[scan_key] = (token, page_cursor, at)
+            return (opportunity, (ContactIntent(candidate_purpose, thought),), marker), True
         more = next_cursor != ""
         self._scans[scan_key] = (token, next_cursor, at if more else at + POLL_INTERVAL)
         return None, more

@@ -1,9 +1,11 @@
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 import json
 import unittest
 from unittest.mock import patch
 
+from companion_v2.adapters.astrbot.model_wire import build_wire
 from companion_v2.agenda.models import AgendaTarget, Schedule
 from companion_v2.conversation.flow import ConversationPolicy
 from companion_v2.execution.models import TaskError
@@ -59,6 +61,17 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         state = app.background_history.interaction(context, self.clock.now())
         self.assertEqual((state["contacts_since_last_input"], state["unresolved_contacts"]), (1, 1))
 
+    async def test_current_authority_does_not_include_contacts_delivered_after_input(self):
+        app = await self.enabled()
+        received = self.clock.now()
+        self.clock.advance(timedelta(seconds=1))
+        await self.contact_with_evidence(app)
+        context = self.contact_context()
+        now = self.clock.now()
+        snapshot = app.background_history.capture(context, now, delivered_through=received)
+        self.assertEqual(snapshot["references"], [])
+        self.assertEqual(len(app.background_history.capture(context, now)["references"]), 1)
+
     async def test_past_contact_remains_readable_after_pause_and_opportunity_expiry(self):
         app = await self.enabled()
         await self.contact_with_evidence(app)
@@ -71,16 +84,24 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         self.settings(app, {"dedup_enabled": False}).unwrap()
         source, _ = await self.contact_with_evidence(app)
         self.advance(app, 1)
+        self.model_behavior = lambda _env: asyncio.sleep(0, result=answered(
+            json.dumps({"decision": "send", "text": "第二条独立确认的主动消息。"}, ensure_ascii=False)
+        ))
         second = (await self.contact(app, self.opportunity("derived"))).unwrap().task
         await self.delivery_state(app, second.task_id, "delivered")
         record = json.loads(app.runtime.read_one("SELECT record_json FROM proactive_contacts WHERE task_id = ?", (second.task_id,))[0])
         self.assertEqual(record["sources"], [])
         self.assertEqual(len(record["history"]["references"]), 1)
         app.proactive.sources.revoke(source, expected_governance_revision=1, observed_at=self.clock.now()).unwrap()
-        self.assertEqual(app.background_history.recent(self.contact_context()).unwrap(), ())
+        # Revoking Contact #1's source hides Contact #1, without cascading to wipe independent Contact #2!
+        surviving = app.background_history.recent(self.contact_context()).unwrap()
+        self.assertEqual([item["text"] for item in surviving], ["第二条独立确认的主动消息。"])
+        self.model_behavior = None
         third = (await self.contact(app, self.opportunity("after-revocation"))).unwrap().task
         await self.delivery_state(app, third.task_id, "delivered")
-        self.assertFalse(any(m.owner == "delivery.history" for m in self.called[-1].original.context.materials))
+        wire = build_wire(self.contact_calls()[-1])
+        history = [m["content"] for m in wire.messages if m["role"] == "assistant"]
+        self.assertEqual(history, ["第二条独立确认的主动消息。"])
 
     async def test_history_withdrawal_during_foreground_generation_discards_derived_reply(self):
         host = await self.start(self.host(policy=ConversationPolicy(0, 0, 180, 0)))
@@ -219,8 +240,9 @@ class BackgroundHistoryTests(ContactScheduleFixture, unittest.IsolatedAsyncioTes
         await self.until(lambda: app.runtime.read_one("SELECT COUNT(*) FROM execution_attempts WHERE lane = 'background' AND slot_held = 1", ())[0] == 0)
         task = (await self.contact(app)).unwrap().task
         await self.delivery_state(app, task.task_id, "delivered")
-        history = [json.loads(m.payload) for m in self.contact_calls()[0].original.context.materials if m.owner == "delivery.history"]
-        self.assertEqual([item["text"] for item in history], ["约好提醒喝水"])
+        wire = build_wire(self.contact_calls()[0])
+        history = [m["content"] for m in wire.messages if m["role"] == "assistant"]
+        self.assertEqual(history, ["约好提醒喝水"])
         batch = host.receive(self.event("after-reminder")).unwrap()
         await self.done(app, batch)
         history = [json.loads(m.payload) for m in self.called[-1].original.context.materials if m.owner == "delivery.history"]

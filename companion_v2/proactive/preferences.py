@@ -12,6 +12,7 @@ from companion_v2.execution.models import TaskError, require
 from companion_v2.execution.service import outcome
 from companion_v2.foundation.refs import normalize_utc
 
+from . import contact_pause
 from .configuration import GROUP, PURPOSES, dedup_policies, local_time, pause_time, target_for
 
 
@@ -29,6 +30,7 @@ DEDUP_EVENT_POLICY = (
     ("date_event", "daily_slot"), ("meal_event", "daily_slot"),
     ("news_event", "content_fingerprint"), ("balance_event", "event_anchor"),
     ("reality_location_event", "event_revision"),
+    ("reminder_voice_event", "event_anchor"),
 )
 
 
@@ -38,9 +40,17 @@ class ContactPreferences:
     values: Mapping[str, Scalar]
     observed_at: datetime
     local_values: Mapping[str, Scalar] | None = None
+    paused_by_agreement: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "values", MappingProxyType(dict(self.values)))
+
+    def master_disabled(self) -> bool:
+        """Whether proactive contact's master ``enabled`` switch is off in any effective layer."""
+        return any(
+            values is not None and values.get("enabled") is False
+            for values in (self.values, self.local_values)
+        )
 
     def automatic_reason(self):
         for values in (self.values, self.local_values):
@@ -51,6 +61,12 @@ class ContactPreferences:
             if values.get("automatic_enabled") is False:
                 return "contact_automatic_disabled"
         return None
+
+    def kill_switch_reason(self):
+        """Non-None reason whenever either the master switch or automatic scheduling is disabled."""
+        if self.master_disabled():
+            return "proactive_disabled"
+        return self.automatic_reason()
 
     def reason(self, purpose, *, ignore_time_restrictions=False, ignore_master_switch=False):
         if purpose not in PURPOSES:
@@ -65,7 +81,7 @@ class ContactPreferences:
         if (not values["enabled"] and not ignore_master_switch) or not values[purpose + ".enabled"]:
             return "proactive_disabled"
         if not ignore_time_restrictions:
-            if any(until is not None and self.observed_at < until for until in
+            if self.paused_by_agreement or any(until is not None and self.observed_at < until for until in
                    (pause_time(values["pause_until"]), pause_time(values[purpose + ".pause_until"]))):
                 return "proactive_paused"
         if not ignore_time_restrictions and values["quiet_enabled"]:
@@ -118,4 +134,6 @@ class ProactivePreferences:
             with unshared():
                 local = require(self.configuration.read(context.actor, target=target_for(context), group_id=GROUP, observed_at=at))
             local_values = {key.removeprefix(GROUP + "."): value for key, value in local.values.items()}
-        return ContactPreferences(snapshot, {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}, at, local_values)
+        values = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
+        agreement = contact_pause.current(self.configuration.runtime, context, at)
+        return ContactPreferences(snapshot, values, at, local_values, paused_by_agreement=agreement is not None)

@@ -399,7 +399,9 @@ test("the perception overview stays on perception while decision settings remain
   assert.match(app, /if\(\$\('#perceptionOverviewWorkspace'\)\)guarded\('感知上下文',[\s\S]*?CompanionPerceptionOverviewPage\?\.mount/);
   assert.doesNotMatch(app, /决策页复用感知页的只读上下文流/);
   assert.match(app, /decisionView:entry\.section==='joke_guard'\?'safety':'group'/);
-  assert.match(app, /const decisionView=\['wakeup_direct','wakeup_interest','wakeup_members'\]/);
+  assert.match(app, /CompanionReplyPage\?\.sectionRouteFor\?\.\(section\)/);
+  const replyJs = fs.readFileSync(path.join(pageRoot, "reply-page.js"), "utf8");
+  assert.match(replyJs, /response:\s*\["wakeup_direct",\s*"wakeup_interest",\s*"wakeup_members"\]/);
   const searchOpen = app.slice(app.indexOf("function openSearchSetting("), app.indexOf("function openTokenTaskSettings("));
   const tokenOpen = app.slice(app.indexOf("function openTokenTaskSettings("), app.indexOf("function openSearch("));
   assert.match(searchOpen, /if\(location\.decisionView\)window\.CompanionDecisionPage\?\.setView/);
@@ -452,4 +454,147 @@ test("private access editors separate known users from unbound accounts", () => 
   assert.match(installation.note, /插件安装全局生效/);
   assert.equal(window.CompanionConfigEditors.endpointFor(null, "", ["private_access_installation"]),
     "/astrbot_plugin_private_companion/config");
+});
+
+test("decision sub-tabs place Laya Control Center immediately to the right of overview and match app.js route whitelist", () => {
+  const privateView = harness();
+  privateView.page.mount(privateView.root, {scopeKind: "private", groupSettingsMarkup: ""});
+  const privateTabs = [...privateView.root.innerHTML.matchAll(/data-decision-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(privateTabs, ["overview", "laya", "response", "tempo", "safety", "guard", "group"]);
+  assert.equal(privateView.root.dataset.activeView, "overview");
+  privateView.page.unmount();
+
+  const groupView = harness();
+  groupView.page.mount(groupView.root, {scopeKind: "group", groupSettingsMarkup: ""});
+  const groupTabs = [...groupView.root.innerHTML.matchAll(/data-decision-tab="([^"]+)"/g)].map(m => m[1]);
+  assert.deepEqual(groupTabs, ["overview", "laya", "response", "tempo", "safety", "group"]);
+  groupView.page.unmount();
+
+  const app = fs.readFileSync(path.join(pageRoot, "app.js"), "utf8");
+  assert.match(app, /tab==='decision'\?\(\['overview','laya','response','tempo','safety','guard','group'\]\.includes\(subtab\)/);
+});
+
+test("renderPanels rehydrates lucide icons after panel updates and targeted guard refreshes never clobber overview DOM", async () => {
+  const panels = new Map(["overview", "response", "tempo", "safety", "guard", "group"]
+    .map(view => [view, {dataset: {decisionPanel: view}, _html: "", writes: 0, hidden: false,
+      get innerHTML() { return this._html; },
+      set innerHTML(val) { this._html = String(val); this.writes += 1; }}]));
+  const current = {textContent: ""};
+  const iconHydrationLog = [];
+  const listeners = new Map();
+  let resolveGuardRequest = null;
+  const root = {
+    innerHTML: "", dataset: {},
+    querySelector(selector) {
+      if (selector === "[data-decision-current]") return current;
+      const panel = selector.match(/^\[data-decision-panel="([^"]+)"\]$/);
+      return panel ? panels.get(panel[1]) || null : null;
+    },
+    querySelectorAll(selector) {
+      if (selector === "[data-decision-panel]") return [...panels.values()];
+      if (selector === "[data-lucide]") return [{name: "cpu"}];
+      return [];
+    },
+    addEventListener(type, handler) {
+      const list = listeners.get(type) || [];
+      if (!list.includes(handler)) list.push(handler);
+      listeners.set(type, list);
+    },
+    removeEventListener(type, handler) {
+      listeners.set(type, (listeners.get(type) || []).filter(item => item !== handler));
+    },
+  };
+  const window = {
+    CompanionProduct: {
+      bridgeFor: async () => ({
+        apiGet: () => new Promise(resolve => { resolveGuardRequest = resolve; }),
+        apiPost: () => new Promise(resolve => { resolveGuardRequest = resolve; }),
+      }),
+      unwrap: value => value,
+    },
+    lucide: {
+      createIcons(arg) {
+        iconHydrationLog.push({
+          overviewWrites: panels.get("overview").writes,
+          guardWrites: panels.get("guard").writes,
+          hasCpuIconMarkup: panels.get("overview").innerHTML.includes('data-lucide="cpu"'),
+          nodesCount: arg?.nodes?.length || 0,
+        });
+      },
+    },
+  };
+  vm.runInNewContext(source, {window});
+  const page = window.CompanionDecisionPage;
+
+  // Mount in private scope with harassment endpoint (triggers frame-0 loadHarassment -> targeted renderPanels(["guard"])).
+  page.mount(root, {scopeKind: "private", harassmentApi: "/harassment", groupSettingsMarkup: ""});
+  assert.equal(panels.get("overview").writes, 1, "overview panel rendered exactly once on mount (no redundant renderPanels + guard clobber)");
+  assert.equal(panels.get("guard").writes, 2, "guard panel rendered on mount and targeted loading refresh");
+  const afterMount = iconHydrationLog[iconHydrationLog.length - 1];
+  assert.equal(afterMount.hasCpuIconMarkup, true);
+  assert.equal(afterMount.nodesCount, 1);
+  assert.equal(afterMount.overviewWrites, panels.get("overview").writes, "lucide.createIcons ran AFTER the latest overview DOM write");
+
+  // Resolve harassment fetch -> must only update guard panel, leaving overview DOM untouched!
+  await new Promise(resolve => setImmediate(resolve));
+  resolveGuardRequest({settings: {enabled: true, cooldown_seconds: 120, strike_block_at: 3}, entries: [], audit: [], reasons: {}});
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(panels.get("overview").writes, 1, "harassment response must not tear down overview panel DOM");
+  assert.equal(panels.get("guard").writes, 3, "harassment response updates guard panel in place");
+
+  // Tab switch and reply status update must re-run lucide.createIcons AFTER rewriting overview panel!
+  const beforeSwitch = iconHydrationLog.length;
+  page.setView("response");
+  page.setView("overview");
+  page.updateReplyStatus({settings: {group_wakeup_enabled: true}});
+  assert.ok(iconHydrationLog.length >= beforeSwitch + 3, "each renderPanels rehydrates lucide icons");
+  const latest = iconHydrationLog[iconHydrationLog.length - 1];
+  assert.equal(latest.overviewWrites, panels.get("overview").writes, "final icon hydration is synchronized with latest overview write");
+  page.unmount();
+});
+
+test("decision overview and tempo panel render group_debounce summary chips accurately across presets", () => {
+  const view = harness();
+  view.page.mount(view.root, {groupSettingsMarkup: '<section id="decisionReplyWorkspace"></section>'});
+
+  view.page.updateReplyStatus({
+    settings: {
+      group_wakeup_enabled: true,
+      group_wakeup_cold_group_enabled: false,
+      group_wakeup_fatigue_limit: 5,
+      group_wakeup_fatigue_decay_minutes: 90,
+      group_wakeup_cooldown_seconds: 90,
+      group_debounce_enabled: true,
+      group_debounce_preset: "standard",
+    },
+  });
+  assert.match(view.panels.get("overview").innerHTML, /群聊防抖 标准合并/);
+  assert.match(view.panels.get("overview").innerHTML, /<b>群聊防抖<\/b><span>标准合并<\/span>/);
+
+  view.page.setView("tempo");
+  assert.match(view.panels.get("tempo").innerHTML, /<span>群聊防抖<\/span><strong>标准合并<\/strong>/);
+  assert.match(view.current.textContent, /群聊防抖 · 标准合并/);
+
+  view.page.updateReplyStatus({
+    settings: {
+      group_wakeup_enabled: true,
+      group_debounce_enabled: true,
+      group_debounce_preset: "speaker_burst",
+      group_burst_enabled: true,
+      group_burst_merge_scope: "speaker",
+    },
+  });
+  assert.match(view.panels.get("overview").innerHTML, /群聊防抖 活跃群·按发言人/);
+  assert.match(view.panels.get("tempo").innerHTML, /<span>群聊防抖<\/span><strong>活跃群·按发言人<\/strong>/);
+
+  view.page.updateReplyStatus({
+    settings: {
+      group_wakeup_enabled: true,
+      group_debounce_enabled: false,
+      group_debounce_preset: "off",
+    },
+  });
+  assert.match(view.panels.get("overview").innerHTML, /群聊防抖 已关闭/);
+  assert.match(view.panels.get("tempo").innerHTML, /0 秒等待 · 逐条进入回复判定/);
+  view.page.unmount();
 });

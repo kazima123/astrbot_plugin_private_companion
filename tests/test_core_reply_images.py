@@ -154,8 +154,14 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
     async def test_real_sdk_loop_reports_missing_image_send(self):
         await self.exercise_native_image_delivery("not_sent")
 
+    async def test_real_sdk_loop_auto_fallbacks_pending_image_when_model_forgets_send(self):
+        await self.exercise_native_image_delivery("fallback")
+
     async def test_real_sdk_loop_reports_unknown_image_send_without_replay(self):
         await self.exercise_native_image_delivery("unknown")
+
+    async def test_real_sdk_loop_remembers_image_after_auto_send(self):
+        await self.exercise_native_image_delivery("auto_send")
 
     async def exercise_native_image_delivery(self, outcome):
         from astrbot.core.agent.hooks import BaseAgentRunHooks
@@ -163,20 +169,26 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         from astrbot.core.agent.runners.tool_loop_agent_runner import ToolLoopAgentRunner
         from astrbot.core.agent.tool import ToolSet
         from astrbot.core.astr_agent_context import AstrAgentContext
-        from astrbot.core.astr_agent_tool_exec import FunctionToolExecutor
-        from astrbot.core.pipeline.process_stage.follow_up import _ACTIVE_AGENT_RUNNERS
         from astrbot.core.provider.entities import LLMResponse, ProviderRequest
         from astrbot.core.star.context import Context
         from astrbot_host.core_reply_image_delivery import complete_generated_image_delivery
         from astrbot_host.core_reply_native_send import SendMessageToUserTool, inject_core_reply_send_tool
         from astrbot_host.core_reply_tool_dispatch import observe_core_tool_dispatch_begin, restore_core_tool_dispatch
+        from tests.astrbot_test_compat import HostFollowUpTestAdapter, import_function_tool_executor
         from tests.test_core_reply_pipeline import PipelineEvent
 
-        editing = outcome == "not_sent"
+        editing = outcome in {"not_sent", "fallback"}
+        if outcome != "auto_send":
+            changes = {OUTPUT_GROUP + ".image_delivery_mode": "model_review"}
+            if outcome == "not_sent":
+                changes[OUTPUT_GROUP + ".pending_image_auto_fallback"] = False
+            self.configure_images(ImageOutputConfigurationOwner(self.runtime), output_fields(), changes)
         action = "image.edit" if editing else "image.generate"
         prompt = "帮我把这张图改成蓝色" if editing else "来张自拍看看"
         images = (image_bytes("red"),) if editing else ()
         event, original = self.prepare("native-image-loop", images, event=PipelineEvent(), text=prompt)
+        memory = NS(push=AsyncMock(return_value="photo-memory"))
+        self.app.memory_push = memory
         request = ProviderRequest(prompt=prompt, system_prompt=original.system_prompt,
             func_tool=ToolSet(tools=[*original.func_tool.tools, SendMessageToUserTool()]))
         inject_core_reply_send_tool(event, request)
@@ -195,12 +207,14 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
                     tools_call_name=[native_tool_name(action)],
                     tools_call_args=[{"prompt": "蓝色" if editing else "selfie，在书桌边穿着家居服"}])
             if len(requests) == 2:
+                if outcome == "auto_send":
+                    return LLMResponse(role="assistant", completion_text="给你看看。")
                 results = "\n".join(message.content for message in wrapper.messages
                                     if message.role == "tool" and isinstance(message.content, str))
                 path = re.search(r"cached at path='([^']+)'", results).group(1)
                 cached.append(Path(path))
                 self.assertEqual(cached[0].read_bytes(), image_bytes("blue" if editing else "red"))
-                if outcome == "not_sent":
+                if outcome in {"not_sent", "fallback"}:
                     return LLMResponse(role="assistant", completion_text="给你看看。")
                 return LLMResponse(role="assistant", completion_text="", tools_call_ids=["selfie-send"],
                     tools_call_name=["send_message_to_user"], tools_call_args=[{"messages": [
@@ -218,9 +232,10 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         provider = NS(provider_config={"id": "synthetic-image-model", "modalities": ["text", "image"]},
                       get_model=lambda: "synthetic", text_chat=text_chat)
         runner = ToolLoopAgentRunner()
-        await runner.reset(provider, request, wrapper, FunctionToolExecutor(), Hooks())
-        _ACTIVE_AGENT_RUNNERS[event.unified_msg_origin] = runner
-        self.addCleanup(_ACTIVE_AGENT_RUNNERS.pop, event.unified_msg_origin, None)
+        await runner.reset(provider, request, wrapper, import_function_tool_executor()(), Hooks())
+        followups = HostFollowUpTestAdapter()
+        followups.register(event.unified_msg_origin, runner)
+        self.addCleanup(followups.unregister, event.unified_msg_origin, runner)
         self.addCleanup(restore_core_tool_dispatch, event)
         for _ in range(3):
             if runner.done():
@@ -228,14 +243,36 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
             _responses = [response async for response in runner.step()]
         self.assertTrue(runner.done())
         self.assertEqual(len(self.image_backend.calls), 1)
+        if outcome == "auto_send":
+            self.assertEqual([[type(part) for part in chain] for chain in event.sent], [[Image]])
+            platform.send_by_session.assert_not_awaited()
+            memory.push.assert_awaited_once()
+            return
         self.assertEqual(len(cached), 1)
         final_text = runner.get_final_llm_resp().completion_text
         if outcome == "not_sent":
             platform.send_by_session.assert_not_awaited()
+            memory.push.assert_not_awaited()
             self.assertEqual(final_text, "给你看看。\n\n图片已生成，但这轮没有发送。")
             self.assert_no_reply_work(event)
             return
+        if outcome == "fallback":
+            self.assertEqual([[type(part) for part in chain] for chain in event.sent], [[Image]])
+            platform.send_by_session.assert_not_awaited()
+            memory.push.assert_awaited_once()
+            record, = memory.push.call_args.args
+            self.assertEqual(record.visibility, "private_pair")
+            self.assertTrue(dict(record.metadata)["artifact_id"])
+            self.assertEqual(final_text, "给你看看。")
+            return
         platform.send_by_session.assert_awaited_once()
+        if outcome == "returned":
+            memory.push.assert_awaited_once()
+            record, = memory.push.call_args.args
+            self.assertEqual(record.visibility, "private_pair")
+            self.assertTrue(dict(record.metadata)["artifact_id"])
+        else:
+            memory.push.assert_not_awaited()
         expected_text = ("给你看看。\n\n图片已生成，发送结果暂时无法确认。"
                          if outcome == "unknown" else "给你看看。")
         self.assertEqual(final_text, expected_text)
@@ -279,8 +316,11 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         result = await self.call(event, request, "image.generate", {"prompt": "selfie，在书桌边穿着家居服"}, "selfie")
         self.result(result, "red")
         invocation = self.image_backend.calls[0][0]
-        self.assertEqual(invocation.envelope["image_prompt"], {
-            "positive": "角色一致性\nanime illustration\nselfie，在书桌边穿着家居服", "negative": "错误人物"})
+        prompt = invocation.envelope["image_prompt"]
+        text, _, scene = prompt["positive"].partition("\n\n")
+        self.assertEqual(text, "角色一致性\nanime illustration\nselfie，在书桌边穿着家居服")
+        self.assertIn("当前拍摄时段", scene)
+        self.assertEqual(prompt["negative"], "错误人物")
         self.assert_no_reply_work(event)
 
     async def test_generate_then_edit_saved_artifact_returns_native_mcp_original_without_independent_send(self):
@@ -658,11 +698,56 @@ class CoreReplyImagesTests(NativeImageFixture, HostFixture, unittest.IsolatedAsy
         received = await self.call(event, request, "image.edit", arguments, "empty-artifact")
         self.result(received, "blue")
         invocation, references = self.image_backend.calls[0]
-        self.assertEqual(invocation.envelope["arguments"], arguments)
-        self.assertEqual(invocation.envelope["arguments_hash"], digest(arguments))
+        submitted = invocation.envelope["arguments"]
+        prompt, _, scene = submitted["prompt"].partition("\n\n")
+        self.assertEqual({**submitted, "prompt": prompt}, arguments)
+        self.assertIn("当前拍摄时段", scene)
+        self.assertEqual(invocation.envelope["arguments_hash"], digest(submitted))
         self.assertEqual(len(references), 1)
         self.assertEqual((references[0].role, references[0].data), ("identity", payload))
         self.assert_no_reply_work(event)
+
+    async def test_default_base_identity_upload_and_explicit_opt_out(self):
+        from companion_v2.references.usage import default_usage
+        config = ReferenceConfigurationOwner(self.runtime)
+        config.write(reference_target(self.context), reference_fields(),
+            changes={REFERENCE_GROUP + ".enabled": True}, reset=(),
+            expected_revision=0, observed_at=self.clock.now())
+        payload = image_bytes("purple")
+        asset = ReferenceAsset("base-identity", ReferenceKind.REFERENCE_IMAGE,
+            ReferenceRole.IDENTITY, ContentDigest(hashlib.sha256(payload).hexdigest()),
+            len(payload), "image/png", "role-reference:test:base-identity",
+            ReferenceSource.OPERATOR, created_at=self.clock.now())
+        repository = ReferenceAssetRepository(self.runtime)
+        owner = reference_owner_key(self.context)
+        repository.put(owner, asset, created_at=self.clock.now(), payload=payload)
+        repository.update_registration(owner, asset.asset_id, label="基础图",
+            roles=(ReferenceRole.IDENTITY,), expected_revision=asset.revision,
+            updated_at=self.clock.now(), usage={**default_usage(), "base_identity": True})
+        event, request = self.prepare("native-base-default", text="来张角色自拍")
+        received = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
+        self.assertIsInstance(received, CallToolResult, received)
+        self.assertEqual(json.loads(received.content[0].text)["state"], "succeeded")
+        invocation, references = self.image_backend.calls[0]
+        self.assertEqual(invocation.operation, "edit")
+        self.assertEqual([(reference.role, reference.data) for reference in references], [("identity", payload)])
+        replay = await self.call(event, request, "image.generate", {"prompt": "角色自拍"}, "default-base")
+        self.assertEqual(replay.content, received.content)
+        self.assertEqual(len(self.image_backend.calls), 1)
+        event, request = self.prepare("native-base-skip", text="不用人设图画一个新人物")
+        received = await self.call(event, request, "image.generate",
+            {"prompt": "一个新人物", "use_identity_reference": False}, "skip-base")
+        self.assertEqual(json.loads(received.content[0].text)["state"], "succeeded")
+        invocation, references = self.image_backend.calls[1]
+        self.assertEqual(invocation.operation, "generate")
+        self.assertEqual(references, ())
+        self.assertFalse(invocation.envelope["image_intent"]["allow_fallback_references"])
+        conflict = await self.call(event, request, "image.edit",
+            {"prompt": "no identity", "use_identity_reference": False,
+             "reference_ids": ["base-identity"], "reference_indices": []}, "skip-conflict")
+        conflict = json.loads(conflict) if isinstance(conflict, str) else json.loads(conflict.content[0].text)
+        self.assertEqual(conflict["state"], "failed")
+        self.assertEqual(len(self.image_backend.calls), 2)
 
     async def test_mask_edit_receives_original_input_and_mask_through_native_references(self):
         mask = PILImage.new("RGB", (3, 2), "black")

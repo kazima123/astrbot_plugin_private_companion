@@ -24,7 +24,6 @@ cannot execute.  Observed in production twice in 48h as AstrBot's
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Mapping
 from typing import Any
 
@@ -33,7 +32,11 @@ from companion_v2.conversation.history_legality import (
     ToolPairingRepair,
     repair_tool_call_pairing,
 )
-from companion_v2.conversation.text_processing import mask_markdown_code
+from companion_v2.conversation.text_processing import strip_legacy_room_label
+from companion_v2.conversation.voice_markup import (
+    extract_pc_instructions,
+    strip_pc_instructions,
+)
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_tool_guard import (
     _value,
@@ -46,9 +49,6 @@ from .core_reply_tool_guard import (
 
 
 logger = logging.getLogger(__name__)
-_REPLAYED_TURN_MARKER = re.compile(
-    r"(?P<open><system_reminder>)|</system_reminder>(?P<replay>[ \t\r\n]*th(?=[\u3400-\u9fff]))?"
-)
 
 
 def _event_ref(event: Any) -> str:
@@ -113,59 +113,170 @@ def _repair(messages: Any, event: Any, *, where: str) -> ToolPairingRepair:
     return report
 
 
-def _trim_replayed_reasoning(text):
-    if not isinstance(text, str) or text.count("</system_reminder>") < 2:
-        return text
-    first_replay = opened_at = None
-    for marker in _REPLAYED_TURN_MARKER.finditer(mask_markdown_code(text)):
-        if marker.group("open"):
-            opened_at = marker.start()
-        else:
-            if opened_at is not None and marker.group("replay"):
-                if first_replay is not None:
-                    return text[:first_replay].rstrip()
-                first_replay = opened_at
-            opened_at = None
-    return text
-
-
 def _copy_with(item, key, value):
     return {**item, key: value} if isinstance(item, Mapping) else item.model_copy(update={key: value})
 
 
-def _trim_history_reasoning(messages, event, *, where):
+def _current_turn_start(messages, current_prompt=None):
+    """Find the user input that started the active assistant/tool turn."""
+    prompt = current_prompt.strip() if isinstance(current_prompt, str) else ""
+    last_user_index = None
+    for index in range(len(messages) - 1, -1, -1):
+        message = messages[index]
+        # AstrBot can attach tool-generated images and reminders as user-role
+        # messages inside the current tool turn.
+        if _value(message, "role") != "user" or _value(message, "_turn_continuation", False):
+            continue
+        last_user_index = index
+        if not prompt:
+            break
+        content = _value(message, "content")
+        if isinstance(content, str) and content.strip() == prompt:
+            return index
+        if isinstance(content, list):
+            text = "\n".join(
+                str(_value(part, "text", "") or "")
+                for part in content
+                if _value(part, "type") == "text"
+            ).strip()
+            if text == prompt:
+                return index
+        break
+    if prompt:
+        # Prompt and history can use different text forms for multimodal input.
+        # Preserve the latest user turn in that ambiguous shape rather than risk
+        # dropping reasoning that the active tool loop still needs.
+        return last_user_index if last_user_index is not None else len(messages)
+    # Without a prompt, preserve the assistant/tool rounds following the last
+    # user message. This conservative fallback covers an in-flight tool loop.
+    return last_user_index if last_user_index is not None else len(messages)
+
+
+def _trim_assistant_reasoning(message, *, trim_signed=False):
+    """Remove historical reasoning on a copy, preserving tool protocol data."""
+    from astrbot.core.agent.message import Message
+
+    if not isinstance(message, (Mapping, Message)) or _value(message, "role") != "assistant":
+        return message, 0, False
+    if _value(message, "reasoning_signature"):
+        return message, 0, False
+    content = _value(message, "content")
+    if not isinstance(content, list):
+        return message, 0, False
+    think_parts = [part for part in content if _value(part, "type") == "think"]
+    if not think_parts:
+        return message, 0, False
+    updated = [part for part in content if _value(part, "type") != "think"]
+    if any(_value(part, "encrypted") or _value(part, "signature") for part in think_parts):
+        if not trim_signed or _value(message, "tool_calls") or _value(message, "function_call"):
+            return message, 0, False
+        if not updated or any(_value(part, "type") != "text" for part in updated):
+            return message, 0, False
+        if not any(str(_value(part, "text") or "").strip() for part in updated):
+            return message, 0, False
+    if len(updated) == len(content):
+        return message, 0, False
+    removed_chars = sum(
+        len(text)
+        for part in think_parts
+        for field in ("think", "encrypted", "signature")
+        if isinstance((text := _value(part, field)), str)
+    )
+    # `None` is the normal assistant tool-call shape when no visible content
+    # remains. It also avoids serializing an empty reasoning-only message.
+    replacement = _copy_with(message, "content", updated or None)
+    return replacement, removed_chars, True
+
+
+def _trim_history_reasoning(messages, event, *, where, current_prompt=None, trim_signed=False):
     if not isinstance(messages, list):
         return
-    from astrbot.core.agent.message import Message, ThinkPart
+    current_turn_start = _current_turn_start(messages, current_prompt)
+    trimmed = saved_chars = 0
+    for index, message in enumerate(messages[:current_turn_start]):
+        updated, removed_chars, changed = _trim_assistant_reasoning(
+            message, trim_signed=trim_signed and current_turn_start < len(messages),
+        )
+        if changed:
+            messages[index] = updated
+            trimmed += 1
+            saved_chars += removed_chars
+    if trimmed:
+        logger.info(
+            "[CompanionV2] 已清理历史助手思考 where=%s messages=%s saved_chars=%s event_ref=%s",
+            where, trimmed, saved_chars, _event_ref(event),
+        )
 
-    trimmed = 0
+
+def _strip_legacy_room_labels(messages):
+    if not isinstance(messages, list):
+        return
     for index, message in enumerate(messages):
-        if not isinstance(message, (Mapping, Message)) or _value(message, "role") != "assistant":
-            continue
-        if _value(message, "tool_calls") or _value(message, "reasoning_signature"):
+        if _value(message, "role") != "assistant":
             continue
         content = _value(message, "content")
-        if not isinstance(content, list) or not any(
-                _value(part, "type") == "text" and str(_value(part, "text", "") or "").strip()
-                for part in content):
+        if isinstance(content, str):
+            cleaned = strip_legacy_room_label(content)
+            if cleaned != content:
+                messages[index] = _copy_with(message, "content", cleaned)
+        elif isinstance(content, list):
+            updated = content.copy()
+            changed = False
+            for pos, part in enumerate(content):
+                if _value(part, "type") != "text":
+                    continue
+                text = _value(part, "text")
+                if not isinstance(text, str):
+                    continue
+                cleaned = strip_legacy_room_label(text)
+                if cleaned != text:
+                    updated[pos] = _copy_with(part, "text", cleaned)
+                    changed = True
+                    break
+            if changed:
+                messages[index] = _copy_with(message, "content", updated)
+
+
+def _normalize_history_pc_instructions(messages, event, *, where):
+    """Rewrite Breeze performance notes in assistant history into the asked shape.
+
+    The conversation stores the model's raw output, so a <pc_instr> note -- and in
+    practice the broken shape that puts it inside <pc_tts> -- is replayed to the
+    model on the next turn.  History is normalised rather than blanked: a note the
+    extractor accepts is moved to its own line before the speech tags, so the
+    replayed example matches the rule; a stray note (mid/tail of a block, or
+    unterminated) is dropped.  <pc_tts> and every other character stay, no other
+    role is touched, and a text part holding a code fence is skipped whole -- a tag
+    there is sample code, not markup.
+    """
+    if not isinstance(messages, list):
+        return
+    stripped = 0
+    for index, message in enumerate(messages):
+        if _value(message, "role") != "assistant":
             continue
-        parts = [part for part in content if _value(part, "type") == "think"]
-        if any(_value(part, "encrypted") or _value(part, "signature") for part in parts):
+        content = _value(message, "content")
+        if not isinstance(content, list):
             continue
         updated = []
+        changed = False
         for part in content:
-            if isinstance(part, (Mapping, ThinkPart)) and _value(part, "type") == "think":
-                original = _value(part, "think")
-                text = _trim_replayed_reasoning(original)
-                if text != original:
-                    part = _copy_with(part, "think", text)
+            text = _value(part, "text") if _value(part, "type") == "text" else None
+            if isinstance(text, str) and "<pc_instr" in text and "```" not in text:
+                notes = extract_pc_instructions(text)
+                cleaned = strip_pc_instructions(text)
+                if len(notes) == 1:
+                    cleaned = f"<pc_instr>{notes[0]}</pc_instr>\n" + cleaned.lstrip("\n")
+                if cleaned != text:
+                    part = _copy_with(part, "text", cleaned)
+                    changed = True
             updated.append(part)
-        if updated != content:
+        if changed:
             messages[index] = _copy_with(message, "content", updated)
-            trimmed += 1
-    if trimmed:
-        logger.info("[CompanionV2] 已清理历史推理重演 where=%s messages=%s event_ref=%s",
-                    where, trimmed, _event_ref(event))
+            stripped += 1
+    if stripped:
+        logger.info("[CompanionV2] 已整理历史 Breeze 表演说明 where=%s messages=%s event_ref=%s",
+                    where, stripped, _event_ref(event))
 
 
 def canonicalize_request_tools(req: Any) -> bool:
@@ -174,14 +285,20 @@ def canonicalize_request_tools(req: Any) -> bool:
     tools = getattr(tool_set, "tools", None)
     if not isinstance(tools, (list, tuple)) or len(tools) < 2:
         return False
-    ordered = sorted(tools, key=lambda tool: str(getattr(tool, "name", "") or ""))
-    if list(tools) == ordered:
+    ordered = sorted(
+        tools,
+        key=lambda tool: (
+            str(getattr(tool, "name", "") or ""),
+            str(getattr(tool, "description", "") or ""),
+        ),
+    )
+    if isinstance(tools, list) and tools == ordered:
         return False
-    if isinstance(tools, list):
-        tools[:] = ordered
-    else:
-        from astrbot.core.agent.tool import ToolSet
-        req.func_tool = ToolSet(tools=ordered)
+    from copy import copy
+
+    scoped = copy(tool_set)
+    scoped.tools = ordered
+    req.func_tool = scoped
     return True
 
 
@@ -191,24 +308,38 @@ def repair_request_history(event: Any, req: Any) -> ToolPairingRepair:
         return ToolPairingRepair()
     canonicalize_request_tools(req)
     messages = getattr(req, "contexts", None)
-    _trim_history_reasoning(messages, event, where="request")
+    _trim_history_reasoning(
+        messages, event, where="request", current_prompt=getattr(req, "prompt", None),
+    )
+    _strip_legacy_room_labels(messages)
+    _normalize_history_pc_instructions(messages, event, where="request")
     report = _repair(messages, event, where="request")
     drop_undeclared_companion_history(messages, req, event, where="request")
     return report
 
 
-def repair_run_context_history(event: Any, run_context: Any) -> ToolPairingRepair:
+def repair_run_context_history(
+    event: Any, run_context: Any, *, trim_historical_reasoning: bool = True,
+    trim_signed_historical_reasoning: bool = False,
+) -> ToolPairingRepair:
     """Repair the messages the runner will actually send, if a hook got there first."""
     if not _is_companion_turn(event):
         return ToolPairingRepair()
     messages = getattr(run_context, "messages", None)
-    _trim_history_reasoning(messages, event, where="run_context")
-    report = _repair(messages, event, where="run_context")
     try:
         from .core_reply_tool_dispatch import active_core_runner
         runner = active_core_runner(event, run_context)
     except Exception:
         runner = None
+    request = getattr(runner, "req", None) if runner is not None else None
+    if trim_historical_reasoning:
+        _trim_history_reasoning(
+            messages, event, where="run_context", current_prompt=getattr(request, "prompt", None),
+            trim_signed=trim_signed_historical_reasoning,
+        )
+    _strip_legacy_room_labels(messages)
+    _normalize_history_pc_instructions(messages, event, where="run_context")
+    report = _repair(messages, event, where="run_context")
     if runner is not None:
         # The request the runner holds is the one that will be sent, so its tool
         # set -- not a re-derived one -- decides which example stays.

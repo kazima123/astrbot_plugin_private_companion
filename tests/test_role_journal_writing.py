@@ -153,8 +153,12 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         recent = [json.loads(m.payload) for m in context if m.purpose == "recent_journal"]
         self.assertEqual(len(recent), 1)
         self.assertEqual(recent[0]["body"], prior.body)
+        self.assertEqual(recent[0]["materials"][0]["id"], "scene")
         self.assertEqual(recent[0]["materials"][0]["kind"], "creative_text")
         self.assertEqual(recent[0]["materials"][0]["origin"], "story-1")
+        self.assertEqual(recent[0]["materials"][0]["text"], "")
+        writing = json.loads(next(m.payload for m in context if m.purpose == "writing_materials"))
+        self.assertEqual(writing[0]["text"], excerpt.text)
         self.assertEqual(self.journal.get(self.target().key).draft.journals, (JournalRef(target.key, 1),))
 
     async def test_recent_journals_never_cross_private_conversation_scope(self):
@@ -222,6 +226,11 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         parent = self.journal.get(self.target().key)
         async def derive(envelope):
             self.assertEqual(envelope.original.output_format, "journal_derivatives")
+            parent_document = json.loads(next(
+                item.payload for item in envelope.original.context.materials
+                if item.purpose == "parent_journal"
+            ))
+            self.assertEqual(parent_document["materials"][0]["text"], material.text)
             return answered(encode({"summary": "想到故事里的变化。", "continuity": "还没想好结尾。",
                 "dream_fragments": [{"text": "故事里变成糖的门。", "material_ids": ["scene"]}]}))
         self.model_behavior = derive
@@ -401,6 +410,35 @@ class JournalWritingTests(HostFixture, unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(result.unwrap().task.state, "succeeded")
         service = RoleJournalService(self.open_runtime(), now=self.clock.now)
         self.assertEqual(service.head(self.target().key).state, JournalState.ABSENT)
+
+    async def test_writing_recent_scan_and_commit_run_off_event_loop(self):
+        import threading
+        from unittest.mock import patch
+
+        await self.setup_writer()
+        # Seed a prior journal entry so _recent scans real archive rows.
+        (await self.write(target=self.target("2026-09-20"), request="seed-prior")).unwrap()
+        loop_thread = threading.get_ident()
+        observed_threads: list[tuple[str, int]] = []
+        orig_recent = self.writer._recent
+        orig_prepare = self.writer._prepare_generation
+        orig_commit = self.writer._commit_writing
+
+        def track(name, fn):
+            def wrapped(*args, **kwargs):
+                observed_threads.append((name, threading.get_ident()))
+                return fn(*args, **kwargs)
+            return wrapped
+
+        with (
+            patch.object(self.writer, "_recent", track("_recent", orig_recent)),
+            patch.object(self.writer, "_prepare_generation", track("_prepare_generation", orig_prepare)),
+            patch.object(self.writer, "_commit_writing", track("_commit_writing", orig_commit)),
+        ):
+            result = (await self.write(target=self.target("2026-09-21"), request="off-loop")).unwrap().task
+        self.assertEqual(result.state, "succeeded")
+        self.assertEqual([name for name, _ in observed_threads], ["_recent", "_prepare_generation", "_commit_writing"])
+        self.assertTrue(all(tid != loop_thread for _, tid in observed_threads))
 
 
 if __name__ == "__main__":

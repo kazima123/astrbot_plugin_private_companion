@@ -82,8 +82,18 @@ class QzoneWebAPI:
         command, failed = await self._parse_command()
         if failed is not None:
             return failed
+
+        def _configure_and_adopt(access, service, at, operator):
+            result = access.configure(operator, command, at)
+            adopt = getattr(service, "adopt_configuration", None)
+            if callable(adopt):
+                adopt(access.context, at)
+            return result
+
         return await self._run(
-            lambda access, service, at, operator: asyncio.to_thread(access.configure, operator, command, at),
+            lambda access, service, at, operator: asyncio.to_thread(
+                _configure_and_adopt, access, service, at, operator,
+            ),
             action="capability.consent.set",
             pass_operator=True,
         )
@@ -144,7 +154,6 @@ class QzoneWebAPI:
             uploads = command.get("images", [])
             if not isinstance(uploads, list) or len(uploads) > 9:
                 raise TaskError("qzone_image_invalid", "每条说说最多选择 9 张图片")
-            images = []
             app = (
                 access.application
                 if access is not None
@@ -152,25 +161,31 @@ class QzoneWebAPI:
             )
             planner_runtime = access.runtime if access is not None else getattr(app, "runtime", None)
             planner = self._planner(planner_runtime) if planner_runtime is not None else self._planner()
-            for upload in uploads:
-                if not isinstance(upload, dict) or set(upload) - {"data_url", "name", "image_id"}:
-                    raise TaskError("qzone_image_invalid", "图片参数无效")
-                if upload.get("image_id"):
-                    if upload.get("data_url"):
-                        raise TaskError("qzone_image_invalid", "单张图片不能同时指定相册与本地文件")
-                    selected, _ = album_images(app, context, at, [upload["image_id"]], planner=planner)
-                    images.extend(selected)
-                else:
-                    images.append(PublishImage.from_data_url(upload.get("data_url")))
-            if candidate_id:
-                images.append(candidate_image(app, context, at, candidate_id, planner))
-            elif image_id or image_ids:
-                selected, candidates = album_images(
-                    app, context, at, [image_id] if image_id else image_ids, planner=planner
-                )
-                images.extend(selected)
-                candidate_id = candidates[0] if len(candidates) == 1 else ""
-            images = image_batch(images)
+
+            def _prepare_publish_images():
+                prepared_images = []
+                resolved_candidate = candidate_id
+                for upload in uploads:
+                    if not isinstance(upload, dict) or set(upload) - {"data_url", "name", "image_id"}:
+                        raise TaskError("qzone_image_invalid", "图片参数无效")
+                    if upload.get("image_id"):
+                        if upload.get("data_url"):
+                            raise TaskError("qzone_image_invalid", "单张图片不能同时指定相册与本地文件")
+                        selected, _ = album_images(app, context, at, [upload["image_id"]], planner=planner)
+                        prepared_images.extend(selected)
+                    else:
+                        prepared_images.append(PublishImage.from_data_url(upload.get("data_url")))
+                if resolved_candidate:
+                    prepared_images.append(candidate_image(app, context, at, resolved_candidate, planner))
+                elif image_id or image_ids:
+                    selected, candidates = album_images(
+                        app, context, at, [image_id] if image_id else image_ids, planner=planner
+                    )
+                    prepared_images.extend(selected)
+                    resolved_candidate = candidates[0] if len(candidates) == 1 else ""
+                return image_batch(prepared_images), resolved_candidate
+
+            images, candidate_id = await asyncio.to_thread(_prepare_publish_images)
             refs.extend(image.source_id for image in images if image.source_id)
             receipt = await service.publish(
                 context, text=str(command.get("text") or ""),
@@ -186,16 +201,43 @@ class QzoneWebAPI:
     async def album(self):
         def read_album(session, runtime, access, service, at, username, cursor):
             from companion_v2.references.management import ReferenceMaterialManagement
+            operator = self._authorize_operator(runtime, access, username, at, action="capability.view")
             return ReferenceMaterialManagement(session.application).album(
-                self._operator_for(runtime, username, at), session.profile.target, at=at, cursor=cursor)
+                operator, session.profile.target, at=at, cursor=cursor)
         return await self._run_read(read_album, include_cursor=True)
 
     async def refresh(self):
         async def refresh_credentials(access, service, at, operator):
             # Authorization already succeeded inside ``_run`` before any credential refresh.
-            await service.transport.credential(refresh=True)
+            credential_fn = service.transport.credential
+            kwargs = {"refresh": True}
+            account_id = str(getattr(getattr(access.context, "scope", None), "account_id", "") or "").strip()
+            if account_id.isdigit() and self._accepts_kwarg(credential_fn, "self_id"):
+                kwargs["self_id"] = account_id
+            await credential_fn(**kwargs)
+            self._sync_credential_watch(service.transport)
             return await asyncio.to_thread(access.status, operator, at)
         return await self._run(refresh_credentials, pass_operator=True)
+
+    @staticmethod
+    def _accepts_kwarg(func, name: str) -> bool:
+        try:
+            params = inspect.signature(func).parameters
+        except (TypeError, ValueError):
+            return False
+        if name in params:
+            return True
+        return any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values())
+
+    def _sync_credential_watch(self, transport) -> None:
+        watch = (
+            getattr(self.controller, "_qzone_credential_watch", None)
+            or getattr(getattr(self.controller, "controller", None), "_qzone_credential_watch", None)
+        )
+        note_success = getattr(watch, "note_manual_refresh_success", None)
+        if callable(note_success):
+            stamp = getattr(transport, "last_success_monotonic", None)
+            note_success(at_monotonic=stamp if isinstance(stamp, (int, float)) and stamp > 0 else None)
 
     async def resolve_suggestion(self):
         """Close one pending agenda suggestion.
@@ -221,16 +263,24 @@ class QzoneWebAPI:
         return await self._run(resolve)
 
     async def scan_comments(self):
-        """评论收件箱这一轮该回哪几条——只读，不发送、不调模型。"""
+        """评论收件箱这一轮该回哪几条——只读，不发送公开动作。"""
         async def scan(access, service, at):
             context = access.context
-            scanner, owner = await self._scanner(service, context, runtime=access.runtime)
+            scanner, owner = await self._scanner(
+                service, context, runtime=access.runtime, application=access.application,
+            )
             plan = await scanner.scan(owner=owner, context=context, at=at)
             return {"due": plan.due, "reason": plan.reason,
                     "candidates": [{"post_ref": item.post_ref, "post_id": item.post_id,
                                     "author": item.author, "author_key": item.event.author,
-                                    "text": item.text, "operation_key": item.operation_key}
+                                    "text": item.text, "operation_key": item.operation_key,
+                                    "action": item.action, "triage_tier": item.triage_tier}
                                    for item in plan.candidates],
+                    "like_only": [{"post_ref": item.post_ref, "post_id": item.post_id,
+                                   "author": item.author, "author_key": item.event.author,
+                                   "text": item.text, "operation_key": item.operation_key,
+                                   "action": item.action, "triage_tier": item.triage_tier}
+                                  for item in plan.like_only],
                     "skipped": [{"reason": reason, "event_id": event_id}
                                 for reason, event_id in plan.skipped],
                     "next_scan_at": plan.cursor.next_scan_at.isoformat() if plan.cursor.next_scan_at else None,
@@ -295,21 +345,39 @@ class QzoneWebAPI:
         session = self.controller.session or self.controller.last_session
         return session.profile.target
 
-    async def _scanner(self, service, context, *, runtime=None):
+    async def _scanner(self, service, context, *, runtime=None, application=None):
         """扫描器要三样东西：缓存好的凭据（拿空间账号）、运行库、以及角色的账本归属。
 
         账号来自凭据本身（``uin``），不猜、也不允许页面指定——账本按账号分档，
         认错账号就会把别人的回复算到这个号头上。
         """
         from companion_v2.qzone.comment_scan import CommentScanner
+        from companion_v2.qzone.hybrid_gate import QzoneHybridGate, resolve_routed_light_provider
         from companion_v2.qzone.inbox import CommentInbox
         from companion_v2.qzone.service import owner_key
 
-        credential = await service.transport.credential()
+        credential_fn = service.transport.credential
+        account_id = str(getattr(getattr(context, "scope", None), "account_id", "") or "").strip()
+        if account_id.isdecimal() and self._accepts_kwarg(credential_fn, "self_id"):
+            credential = await credential_fn(self_id=account_id)
+        else:
+            credential = await credential_fn()
         target_runtime = runtime if runtime is not None else self.controller.runtime
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        app = application if application is not None else getattr(session, "application", None)
+        laya_resolver = getattr(app, "laya_decision_resolver", None)
+        from .persona_workshop_api import _session_provider_id
+
+        gate = QzoneHybridGate(
+            laya_resolver=laya_resolver,
+            llm_provider_resolver=lambda ctx, *, at=None, fallback_provider=None: resolve_routed_light_provider(
+                self.controller, session, app, ctx, at=at, fallback_provider=fallback_provider,
+                session_provider_id_resolver=_session_provider_id,
+            ),
+        )
         scanner = CommentScanner(service=service, inbox=CommentInbox(target_runtime, now=self.controller.now),
                                  runtime=target_runtime, platform=context.scope.platform,
-                                 login=str(credential.uin), now=self.controller.now)
+                                 login=str(credential.uin), now=self.controller.now, gate=gate)
         return scanner, owner_key(context)
 
     def _planner(self, runtime=None):

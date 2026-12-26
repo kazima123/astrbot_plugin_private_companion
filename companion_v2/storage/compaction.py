@@ -16,6 +16,7 @@ Combines:
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import shutil
@@ -34,6 +35,10 @@ from companion_v2.storage.native_dedup import (
 from companion_v2.storage.runtime import table_exists
 from companion_v2.storage.semantic import REACTION_FILE_MARKER, SemanticStore
 from companion_v2.storage.sqlite_tuning import active_sqlite_tuning_profile, apply_sidecar_pragmas
+from companion_v2.storage.history_archive import (
+    DEFAULT_HISTORY_ARCHIVE_DAYS,
+    archive_cold_history,
+)
 from companion_v2.storage.telemetry_archive import (
     ARCHIVE_FILENAME,
     DEFAULT_TELEMETRY_TTL_DAYS,
@@ -49,7 +54,15 @@ def _sqlite_database_bytes(connection) -> int:
     return pages * page_size
 
 
-_SIDECAR_VACUUM_NAMES = ("semantic_catalog", "native_image", "telemetry_archive", "memory_search")
+_SIDECAR_VACUUM_NAMES = (
+    "semantic_catalog",
+    "native_image",
+    "telemetry_archive",
+    "memory_search",
+    "screen_operations",
+    "dsh_bridge",
+    "content_works",
+)
 _DB_LABELS = {
     "main": "主数据库",
     "configuration": "配置数据库",
@@ -57,11 +70,28 @@ _DB_LABELS = {
     "native_image": "生图制品库",
     "telemetry_archive": "冷遥测归档库",
     "memory_search": "记忆检索索引",
+    "screen_operations": "桌面采集记录库",
+    "dsh_bridge": "外部任务桥接库",
+    "content_works": "原创作品内容库",
 }
 FULL_VACUUM_DISK_MULTIPLIER = 2.2
 FULL_VACUUM_DISK_MARGIN_BYTES = 64 * 1024 * 1024
 INCREMENTAL_VACUUM_CHUNK_PAGES = 2048
 INCREMENTAL_VACUUM_MAX_PAGES = 65536
+_NATIVE_IMAGE_MIGRATOR: Callable[[Path, int], dict[str, Any]] | None = None
+NATIVE_IMAGE_FILE_MARKER = b"\x00PCNIMG1/"
+
+
+def register_native_image_migrator(
+    migrator: Callable[[Path, int], dict[str, Any]] | None,
+    *,
+    file_marker: bytes | None = None,
+) -> None:
+    """Register the host-provided native image store migrator without reverse imports."""
+    global _NATIVE_IMAGE_MIGRATOR, NATIVE_IMAGE_FILE_MARKER
+    _NATIVE_IMAGE_MIGRATOR = migrator
+    if isinstance(file_marker, (bytes, bytearray)) and file_marker:
+        NATIVE_IMAGE_FILE_MARKER = bytes(file_marker)
 
 
 def _incremental_vacuum_on_connection(
@@ -228,6 +258,35 @@ def _discover_sidecar_paths(
             if candidate.is_file():
                 paths["native_image"] = candidate
                 break
+
+    for key, candidates in (
+        (
+            "screen_operations",
+            (
+                rt_root / "extensions" / "screen" / "operations.sqlite3",
+                rt_root.parent / "extensions" / "screen" / "operations.sqlite3",
+            ),
+        ),
+        (
+            "dsh_bridge",
+            (
+                rt_root / "dsh" / "bridge.sqlite3",
+                rt_root.parent / "dsh" / "bridge.sqlite3",
+            ),
+        ),
+        (
+            "content_works",
+            (
+                rt_root / "content_v2" / "works.sqlite3",
+                rt_root / "extensions" / "content" / "content_v2" / "works.sqlite3",
+                rt_root.parent / "extensions" / "content" / "content_v2" / "works.sqlite3",
+            ),
+        ),
+    ):
+        for candidate in candidates:
+            if candidate.is_file():
+                paths[key] = candidate
+                break
     return paths
 
 
@@ -344,13 +403,12 @@ def database_health_report(
 
     nimg_path = paths.get("native_image")
     if nimg_path is not None and nimg_path.is_file():
-        from astrbot_host.native_extensions.image_native.store import NATIVE_IMAGE_FILE_MARKER
-
+        marker = NATIVE_IMAGE_FILE_MARKER
         opportunities["inline_native_image_blobs"] = _count_inline_sidecar_blobs(
             nimg_path,
             f"SELECT COUNT(*) FROM artifacts WHERE length(data) > 0 "
-            f"AND substr(data, 1, {len(NATIVE_IMAGE_FILE_MARKER)}) <> ?",
-            NATIVE_IMAGE_FILE_MARKER,
+            f"AND substr(data, 1, {len(marker)}) <> ?",
+            marker,
         )
 
     total_sqlite_bytes = sum(item["total_bytes"] for item in databases.values())
@@ -501,6 +559,7 @@ def compact_and_slim_databases(
     dedup_native: bool = True,
     offload_media: bool = True,
     now: datetime | None = None,
+    native_image_migrator: Callable[[Path, int], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run lossless database slimming, archiving, media offload, and vacuuming."""
     started = time.perf_counter()
@@ -535,9 +594,15 @@ def compact_and_slim_databases(
     if dedup_native:
         steps["dedup"] = dedup_native_storage(runtime)
 
-    # 2. Cold telemetry archiving + pre-aggregated daily rollups.
+    # 2. Cold telemetry archiving + pre-aggregated daily rollups + 30d 6-table cold history archiving.
     if archive_telemetry:
         steps["archive"] = archive_cold_telemetry(runtime, ttl_days=effective_ttl_days, now=now)
+        steps["history_archive"] = archive_cold_history(
+            runtime,
+            ttl_days=max(DEFAULT_HISTORY_ARCHIVE_DAYS, effective_ttl_days),
+            now=now,
+            data_root=rt_root,
+        )
 
     # 2b. Safe TTL pruning of leaked/expired ephemeral runtime_metadata entries.
     if prune_metadata:
@@ -562,9 +627,11 @@ def compact_and_slim_databases(
             media_stats["reactions_gc"] = sem_store.gc_unreferenced_reaction_files()
         nimg_path = paths.get("native_image")
         if nimg_path is not None and nimg_path.is_file():
-            from astrbot_host.native_extensions.image_native.store import migrate_native_image_store_at
-
-            media_stats["native_images"] = migrate_native_image_store_at(nimg_path.parent, batch_size=64)
+            migrator = native_image_migrator or _NATIVE_IMAGE_MIGRATOR
+            if callable(migrator):
+                media_stats["native_images"] = migrator(nimg_path.parent, batch_size=64)
+            else:
+                media_stats["native_images"] = {"skipped": True, "reason": "migrator_unregistered"}
         steps["media_offload"] = media_stats
 
     # 4. Reclaim freelist space, checkpoint WAL, and refresh SQLite query planner stats.

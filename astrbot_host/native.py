@@ -23,8 +23,8 @@ from sqlmodel import select
 
 from companion_v2.adapters.astrbot.native import (
     NATIVE_LOOKUP_SLOW_SECONDS, HostPersona, NativePrivateBridge, account_number, bounded_native_lookup,
-    configured_default_persona_id, native_client_connected, persona_instruction, report_slow_native_lookup,
-    resolve_host_persona_selection, supported_platform_name,
+    configured_default_persona_id, native_client_connected, native_user_subject_id, persona_instruction,
+    report_slow_native_lookup, resolve_host_persona_selection, safe_platform_client, supported_platform_name,
 )
 from companion_v2.adapters.astrbot.provider import looks_like_text_provider, provider_fingerprint
 from companion_v2.adapters.astrbot.provider_catalog import TextProviderSettings, assemble_providers
@@ -33,6 +33,7 @@ from companion_v2.adapters.astrbot.staging_config import REQUIRED_CAPABILITIES, 
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, SubjectRef
 
+from .live_provider_catalog import get_live_provider
 from .settings import HostControlError, HostSettings, INSTALLATION_PREFIX
 from .media import load_native_image
 from .audio.loader import load_native_audio
@@ -178,14 +179,10 @@ def _start_event_loop_lag_probe(interval=1.0):
 
 
 async def _read_session_settings(umo, version):
+    from .astrbot_compat import SessionOverridesCompat
     task = asyncio.current_task()
     try:
-        services = await sp.get_async(scope="umo", scope_id=umo, key="session_service_config", default={})
-        if services is None:
-            services = {}
-        if not isinstance(services, dict):
-            raise ValueError("native session settings are not an object")
-        services = dict(services)
+        services = await SessionOverridesCompat.read(umo, sp_client=sp)
         if version != _session_settings_versions.get(umo, 0):
             cached = _session_settings_cache.get(umo)
             return dict(cached[1]) if cached is not None else services
@@ -233,9 +230,10 @@ def _report_session_settings_refresh(umo, task):
 
 async def warm_session_settings():
     """Load saved native-window settings while the host is starting."""
+    from .astrbot_compat import SessionOverridesCompat
     versions = dict(_session_settings_versions)
     try:
-        rows = await sp.range_get_async(scope="umo", scope_id=None, key="session_service_config")
+        entries = await SessionOverridesCompat.warm_all(sp_client=sp)
     except asyncio.CancelledError:
         raise
     except Exception as error:
@@ -244,12 +242,7 @@ async def warm_session_settings():
 
     expires_at = time.monotonic() + SESSION_SETTINGS_CACHE_SECONDS
     loaded = 0
-    for row in rows or ():
-        umo = getattr(row, "scope_id", None)
-        raw = getattr(row, "value", None)
-        services = raw.get("val") if isinstance(raw, dict) else None
-        if type(umo) is not str or not umo or not isinstance(services, dict):
-            continue
+    for umo, services in entries:
         if _session_settings_versions.get(umo, 0) != versions.get(umo, 0):
             continue
         _session_settings_cache[umo] = (expires_at, dict(services))
@@ -376,7 +369,7 @@ class NativeProbeService:
         metadata = platform.meta()
         if not supported_platform_name(metadata.name) or metadata.id != settings.platform_id:
             raise HostControlError("staging_platform_unsupported", "the configured platform is not a supported selected instance")
-        client = platform.get_client()
+        client, _ = safe_platform_client(platform)
         if metadata.name == "aiocqhttp":
             clients = getattr(client, "_wsr_api_clients", {})
             if not isinstance(clients, dict):
@@ -392,7 +385,7 @@ class NativeProbeService:
             connected_accounts = ([settings.account_id]
                                   if native_client_connected(platform, settings.account_id, client) else [])
 
-        provider = self.context.get_provider_by_id(settings.provider_id) if settings.provider_id else None
+        provider = get_live_provider(self.context, settings.provider_id, kind="text") if settings.provider_id else None
         if provider is None and not settings.provider_id:
             provider = self.context.get_using_provider()
         provider_id = ""
@@ -431,7 +424,7 @@ class NativeProbeService:
         platform = self.context.get_platform_inst(settings.platform_id)
         assert platform is not None
         metadata = platform.meta()
-        client = platform.get_client()
+        client, _ = safe_platform_client(platform)
         if not native_client_connected(platform, settings.account_id, client):
             raise HostControlError("staging_account_unavailable", "the configured native account is not connected")
 
@@ -468,14 +461,16 @@ class NativeProbeService:
             raise HostControlError("staging_persona_mismatch", "the configured persona does not match the target conversation")
         instruction = persona_instruction(persona)
 
-        provider = self.context.get_provider_by_id(settings.provider_id)
+        provider = get_live_provider(self.context, settings.provider_id, kind="text")
         if not native_text_provider(self.native_types, provider):
             raise HostControlError("staging_provider_unsupported", "the configured provider does not use the verified AstrBot adapter")
         assemble_providers(self.context, bridge=None, native_types=self.native_types,
                            primary_id=settings.provider_id, additional=settings.additional_providers,
                            defaults=TextProviderSettings(settings.provider_id, settings.tariff,
                                settings.max_output_tokens, settings.maximum_input_estimate,
-                               settings.output_parameter, settings.streaming))
+                               settings.output_parameter, settings.streaming,
+                               conversation_temperature=settings.conversation_temperature,
+                               background_temperature_locked=settings.background_temperature_locked))
 
         installation_id = settings.installation_id
         scope = ScopeRef(
@@ -493,7 +488,8 @@ class NativeProbeService:
             scope=scope,
             host_id=HOST_ID,
             ecosystem_id=ECOSYSTEM_ID,
-            subject=SubjectRef(installation_id, SubjectKind.HUMAN, "onebot-user:" + settings.participant_id),
+            subject=SubjectRef(installation_id, SubjectKind.HUMAN,
+                               native_user_subject_id(metadata.name, settings.participant_id)),
             persona=HostPersona(settings.bot_id, selected, role, digest(instruction)),
             authority_ref="astrbot-dashboard:" + settings.profile_id,
             valid_from=valid_from or self.now(),
@@ -510,6 +506,8 @@ class NativeProbeService:
             maximum_input_estimate=settings.maximum_input_estimate,
             output_parameter=settings.output_parameter,
             streaming=settings.streaming,
+            conversation_temperature=settings.conversation_temperature,
+            background_temperature_locked=settings.background_temperature_locked,
             segmentation=settings.segmentation,
             forward_intake=settings.forward_intake,
             policy=settings.policy,

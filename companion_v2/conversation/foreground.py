@@ -304,7 +304,7 @@ class PromptRequest:
     # Transport preference, fixed with the sealed reply; never model content.
     streaming: bool | None = None
     perception_options: tuple[bool, bool, bool] = (True, True, True)
-    streaming_mode: str = "buffered"
+    streaming_mode: str = "incremental"
     # The captured host persona survives a task-role reference substitution so
     # the native role guard still compares the host window, not the self page.
     role_guard_instruction: str | None = None
@@ -312,6 +312,10 @@ class PromptRequest:
     # Per-round guidance carried in the user message so the system prompt prefix
     # stays byte-identical across turns and maximizes provider prompt caching.
     user_instruction: str = ""
+    # Optional sanitized pure foreground role prefix + strictly alternating
+    # multi-turn dialogue for opt-in cache-sharing proactive tasks.
+    shared_system_prefix: str | None = None
+    multi_turn_history: tuple[tuple[str, str], ...] = ()
 
     @property
     def host_role_instruction(self) -> str:
@@ -323,6 +327,22 @@ class PromptRequest:
         if self.role_guard_instruction is not None and (
                 type(self.role_guard_instruction) is not str or len(self.role_guard_instruction) > 65536):
             raise ReferenceValidationError("host role guard instruction must be bounded text")
+        if self.shared_system_prefix is not None:
+            if (type(self.shared_system_prefix) is not str
+                    or not self.shared_system_prefix.strip()
+                    or len(self.shared_system_prefix) > 131072):
+                raise ReferenceValidationError("shared system prefix must be bounded nonempty text")
+            if self.output_format == "conversation":
+                raise ReferenceValidationError("shared system prefix is only supported for background tasks")
+        if (type(self.multi_turn_history) is not tuple
+                or len(self.multi_turn_history) > 32
+                or any(
+                    type(turn) is not tuple or len(turn) != 2
+                    or turn[0] not in ("user", "assistant")
+                    or type(turn[1]) is not str or not turn[1].strip() or len(turn[1]) > 16384
+                    for turn in self.multi_turn_history
+                )):
+            raise ReferenceValidationError("multi_turn_history must contain bounded user/assistant text turns")
         if (type(self.user_input_image_sources) is not tuple
                 or any(not isinstance(source, SourceRef) for source in self.user_input_image_sources)
                 or len(set(self.user_input_image_sources)) != len(self.user_input_image_sources)
@@ -373,7 +393,12 @@ class PromptRequest:
             raise ReferenceValidationError("native video input requires a captured original video")
         if self.response_format not in ("text", "json_object", "json_schema"):
             raise ReferenceValidationError("unsupported structured response mode")
-        if self.response_format != "text" and self.output_format not in ("memory_reflection", "content_authoring", "role_expression_learning", "role_expression_review", "role_state", "calendar_planning", "role_self_review", "phone_action"):
+        if self.response_format != "text" and self.output_format not in (
+            "memory_reflection", "content_authoring", "role_expression_learning",
+            "role_expression_review", "role_state", "calendar_planning",
+            "role_self_review", "phone_action", "proactive_contact",
+            "proactive_plan", "poke_reply",
+        ):
             raise ReferenceValidationError("structured response mode requires its task owner")
         if self.response_schema_json is not None:
             if not isinstance(self.response_schema_json, str) or len(self.response_schema_json) > 32768:
@@ -382,7 +407,14 @@ class PromptRequest:
                 raise ReferenceValidationError("response schema requires an object")
         if self.response_format == "json_schema" and self.response_schema_json is None:
             raise ReferenceValidationError("strict structured response requires a schema")
-        if self.output_format not in ("conversation", "journal", "journal_derivatives", "journal_selection", "role_reading", "role_state", "memory_reflection", "content_authoring", "proactive_plan", "proactive_contact", "calendar_planning", "role_growth_progress", "role_self_review", "image_review", "screen_interpretation", "role_expression_learning", "role_expression_review", "phone_action"):
+        if self.output_format not in (
+            "conversation", "poke_reply", "journal", "journal_derivatives",
+            "journal_selection", "role_reading", "role_state", "memory_reflection",
+            "content_authoring", "proactive_plan", "proactive_contact",
+            "calendar_planning", "role_growth_progress", "role_self_review",
+            "image_review", "screen_interpretation", "role_expression_learning",
+            "role_expression_review", "phone_action",
+        ):
 
             raise ReferenceValidationError("prompt output format must be host-selected")
         if self.role_binding.scope != self.event.scope:

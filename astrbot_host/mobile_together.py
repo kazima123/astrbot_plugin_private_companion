@@ -7,6 +7,8 @@ import asyncio
 import inspect
 import json
 import re
+import threading
+import weakref
 
 from companion_v2.conversation.external_tools import ExternalToolInvocation
 from companion_v2.execution.models import TaskError, digest, encode, require
@@ -72,8 +74,10 @@ class MobileTogetherBridge:
                     candidates.add(user_id)
             runtime = getattr(controller, "runtime", None)
             if runtime is not None:
-                for row in runtime.read_all("SELECT value FROM runtime_metadata WHERE key LIKE ?",
-                                            ("host.multi.active:%",)):
+                for row in runtime.read_all(
+                    "SELECT value FROM runtime_metadata WHERE key >= ? AND key < ?",
+                    ("host.multi.active:", "host.multi.active;"),
+                ):
                     try:
                         scope = ScopeRef.restore(json.loads(row["value"]))
                     except (ValueError, TypeError, KeyError):
@@ -266,7 +270,7 @@ class MobileTogetherBridge:
         if operation not in TOGETHER_ACTIONS or type(arguments) is not dict:
             raise TaskError("mobile_together_request_invalid", "the room operation is invalid")
         user_id = self._mobile_user(session_token)
-        resolved = self._target_context(user_id)
+        resolved = await asyncio.to_thread(self._target_context, user_id)
         if resolved is None:
             return {"matched": False}
         session, application, context = resolved
@@ -274,7 +278,7 @@ class MobileTogetherBridge:
         if registry is None or registry.application is not application:
             raise TaskError("mobile_v2_provider_unavailable", "the V2 Together provider is unavailable")
         action = TOGETHER_ACTIONS[operation]
-        declaration = self._admitted(registry, application, context, action)
+        declaration = await asyncio.to_thread(self._admitted, registry, application, context, action)
         if declaration is None:
             raise TaskError("mobile_together_not_authorized", "the current V2 target is not authorized for this room operation")
         if not self._together_status()["enabled"]:
@@ -337,16 +341,19 @@ class MobileTogetherBridge:
         finally:
             MOBILE_ROOM_CALL.reset(marker)
         if response.state != "succeeded":
+            code = await asyncio.to_thread(self._native_error, registry, response.operation_id)
+            if not code:
+                code = str(getattr(response, "error_code", "") or "")[:100]
             return {"matched": True, "state": response.state, "effect": response.effect,
                     "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
-                    "code": self._native_error(registry, response.operation_id)}
+                    "code": code}
         if response.source is None or response.source.state is not GovernanceState.ACTIVE:
             raise TaskError("mobile_together_result_unavailable", "the operation completed but its result is no longer authorized")
         metadata = json.loads(response.source.payload).get("native", {})
         result = metadata.get("result")
         if type(result) is not dict:
             raise TaskError("mobile_together_result_invalid", "the native room provider returned no usable result")
-        self._recheck(session_token, user_id, context, application, registry, declaration)
+        await asyncio.to_thread(self._recheck, session_token, user_id, context, application, registry, declaration)
         return {"matched": True, "state": "succeeded", "effect": response.effect,
                 "operation_id": response.operation_id, "receipt_ref": response.receipt_ref,
                 "result": result}
@@ -400,3 +407,33 @@ class MobileTogetherBridge:
         if registry.current_declaration(declaration.host_tool_id) != declaration:
             raise TaskError("mobile_v2_provider_changed", "the native Together provider changed")
         application.external.admit(declaration.descriptor, context, self.controller.now())
+
+
+_MOBILE_TOGETHER_BRIDGE_ATTR = "_shared_mobile_together_bridge"
+_SHARED_BRIDGE_LOCK = threading.Lock()
+_SHARED_BRIDGE_FALLBACK: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def shared_mobile_together_bridge(controller) -> MobileTogetherBridge:
+    """Return the single canonical MobileTogetherBridge bound to ``controller``."""
+    if controller is None:
+        return MobileTogetherBridge(controller)
+    with _SHARED_BRIDGE_LOCK:
+        existing = getattr(controller, _MOBILE_TOGETHER_BRIDGE_ATTR, None)
+        if type(existing) is MobileTogetherBridge and existing.controller is controller:
+            return existing
+        try:
+            fallback = _SHARED_BRIDGE_FALLBACK.get(controller)
+        except TypeError:
+            fallback = None
+        if type(fallback) is MobileTogetherBridge and fallback.controller is controller:
+            return fallback
+        bridge = MobileTogetherBridge(controller)
+        try:
+            setattr(controller, _MOBILE_TOGETHER_BRIDGE_ATTR, bridge)
+        except Exception:
+            try:
+                _SHARED_BRIDGE_FALLBACK[controller] = bridge
+            except TypeError:
+                pass
+        return bridge

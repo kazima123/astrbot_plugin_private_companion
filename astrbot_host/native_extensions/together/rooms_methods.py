@@ -131,7 +131,7 @@ class TogetherRoomsMethods:
             from companion_v2.execution.models import encode
             from companion_v2.together.provider import scope_key
             bridge = MobileTogetherBridge(controller)
-            resolved = bridge._target_context(target_user)
+            resolved = await asyncio.to_thread(bridge._target_context, target_user)
             if resolved is None:
                 return None
             _session, application, context = resolved
@@ -140,7 +140,8 @@ class TogetherRoomsMethods:
             scope = context.scope
             if getattr(scope.kind, 'value', '') != 'private':
                 return None
-            if bridge._admitted(registry, application, context, 'together.room.create') is None:
+            admitted = await asyncio.to_thread(bridge._admitted, registry, application, context, 'together.room.create')
+            if admitted is None:
                 return None
             persona_guard = getattr(registry, 'persona_guard', None)
             if not callable(persona_guard):
@@ -149,7 +150,8 @@ class TogetherRoomsMethods:
             if not isinstance(persona, dict):
                 return None
             now = controller.now() if callable(getattr(controller, 'now', None)) else None
-            base_execution = together_context_execution(
+            base_execution = await asyncio.to_thread(
+                together_context_execution,
                 getattr(registry, 'together_execution', None) or {},
                 application,
                 context,
@@ -182,8 +184,11 @@ class TogetherRoomsMethods:
 
     def issue_room_ticket(self, *, mode: str, user_id: str='', native_v2: dict[str, Any] | None=None) -> RoomTicket:
         resolved_user = _single_line(user_id, 80) or self._resolve_primary_user_id()
+        return self._issue_resolved_room_ticket(mode=mode, user_id=resolved_user, native_v2=native_v2)
+
+    def _issue_resolved_room_ticket(self, *, mode: str, user_id: str, native_v2: dict[str, Any] | None=None) -> RoomTicket:
         binding = NativeRoomBinding(**native_v2) if native_v2 is not None else None
-        return self.ticket_store.issue(mode=self.resolve_room_mode(mode), user_id=resolved_user, native_v2=binding)
+        return self.ticket_store.issue(mode=self.resolve_room_mode(mode), user_id=user_id, native_v2=binding)
 
     def resolve_room_mode(self, mode: str) -> str:
         """Return the mode this plugin can actually run for a new room."""
@@ -229,7 +234,10 @@ class TogetherRoomsMethods:
             if isinstance(close_task, asyncio.Task) and (not close_task.done()):
                 close_task.cancel()
             return room
+        await self._evict_detached_room_if_at_quota(ticket.user_id)
+        self._enforce_room_quota(ticket.user_id)
         room = RoomSession(room_id=uuid.uuid4().hex, ticket_token=ticket.token, mode=room_mode, user_id=ticket.user_id, websocket=websocket, native_v2=ticket.native_v2)
+        room.call_tts_language = self._normalize_call_tts_language(getattr(self, 'call_tts_language', CALL_TTS_LANGUAGE_FOLLOW))
         room.resume_token = uuid.uuid4().hex
         room.members[ticket.user_id] = RoomMember(user_id=ticket.user_id, role='owner', websocket=websocket, resume_token=room.resume_token)
         self.rooms[room.room_id] = room
@@ -237,6 +245,57 @@ class TogetherRoomsMethods:
         await self._prime_astrbot_room_history(room)
         await self._notify_shared_activity_started(room)
         return room
+
+    DEFAULT_MAX_ROOMS_PER_USER = 2
+    DEFAULT_MAX_TOTAL_ROOMS = 16
+
+    def _active_unique_rooms(self) -> list[RoomSession]:
+        seen: dict[str, RoomSession] = {}
+        for mapping in (getattr(self, 'rooms', None) or {}, getattr(self, 'detached_rooms', None) or {}):
+            for room in mapping.values():
+                if not getattr(room, 'integration_closed', False):
+                    seen[room.room_id] = room
+        return list(seen.values())
+
+    async def _evict_detached_room_if_at_quota(self, user_id: str) -> None:
+        """Close the oldest detached room when this user needs a new room slot."""
+        max_per_user = int(getattr(self, 'max_rooms_per_user', self.DEFAULT_MAX_ROOMS_PER_USER))
+        if max_per_user <= 0:
+            return
+        detached_rooms = getattr(self, 'detached_rooms', None) or {}
+        while True:
+            user_rooms = [room for room in self._active_unique_rooms() if room.user_id == user_id]
+            if len(user_rooms) < max_per_user:
+                return
+            detached_candidates = [
+                room for room in user_rooms
+                if room.resume_token and detached_rooms.get(room.resume_token) is room
+                and not any(
+                    getattr(member, 'websocket', None) is not None
+                    and not bool(getattr(member.websocket, 'closed', False))
+                    for member in (getattr(room, 'members', None) or {}).values()
+                )
+            ]
+            if not detached_candidates:
+                return
+            victim = min(
+                detached_candidates,
+                key=lambda room: float(getattr(room, 'created_at', 0.0) or 0.0),
+            )
+            logger.info(
+                '[TogetherCompanion] 释放已挂起旧房间以腾出新房间配额: room=%s mode=%s user=%s',
+                victim.room_id[:10], victim.mode, user_id or '未指定',
+            )
+            await self.close_room(victim)
+
+    def _enforce_room_quota(self, user_id: str) -> None:
+        max_total = int(getattr(self, 'max_total_rooms', self.DEFAULT_MAX_TOTAL_ROOMS))
+        max_per_user = int(getattr(self, 'max_rooms_per_user', self.DEFAULT_MAX_ROOMS_PER_USER))
+        active = self._active_unique_rooms()
+        if max_total > 0 and len(active) >= max_total:
+            raise RoomIdentityError('together_room_quota_exceeded')
+        if max_per_user > 0 and sum(1 for item in active if item.user_id == user_id) >= max_per_user:
+            raise RoomIdentityError('together_user_room_quota_exceeded')
 
     def _ensure_room_members(self, room: RoomSession) -> dict[str, RoomMember]:
         members = getattr(room, 'members', None)
@@ -346,6 +405,9 @@ class TogetherRoomsMethods:
                 return
             if self.detached_rooms.get(room.resume_token) is room and (not any((item.websocket is not None and (not bool(getattr(item.websocket, 'closed', False))) for item in self._ensure_room_members(room).values()))):
                 await self.close_room(room)
+        previous_task = getattr(room, 'detach_close_task', None)
+        if isinstance(previous_task, asyncio.Task) and not previous_task.done():
+            previous_task.cancel()
         room.detach_close_task = asyncio.create_task(close_after_grace())
 
     async def resume_room(self, token: str, websocket: Any) -> RoomSession | None:
@@ -451,11 +513,14 @@ class TogetherRoomsMethods:
         work_capability = capabilities.get('work')
         if not isinstance(work_capability, dict):
             work_capability = {'available': False, 'label': ''}
-        companion_tts = self._room_voice_config(room, policy=voice_policy)
+        call_tts_lang_setting = self._room_call_tts_language_setting(room)
+        plugin_tts_lang = self._plugin_tts_language(room, policy=voice_policy)
+        effective_tts_lang = self._effective_room_tts_language(room, policy=voice_policy)
+        companion_tts = self._room_voice_config(room, policy=voice_policy, target_language=effective_tts_lang)
         scene = {} if room.native_v2 is not None else self._companion_scene(room.user_id)
         relationship = scene.get('relationship') if isinstance(scene.get('relationship'), dict) else {}
         work_context = await self._work_collaboration_context(room, force=True) if is_owner and room.mode == 'work' and (work_capability.get('available') is True) else {}
-        return {'id': room.room_id, 'mode': room.mode, 'invite_available': room.native_v2 is None, 'bot_name': self._room_bot_name(room), 'user_name': _single_line(relationship.get('name'), 60) if is_owner else '', 'avatar_url': f'/avatar?bot_id={room.native_v2.account_id}' if room.native_v2 is not None else '/avatar', 'call': {'proactive_enabled': bool(getattr(self, 'call_proactive_enabled', True)), 'idle_seconds': int(getattr(self, 'call_idle_seconds', 120)), 'camera_available': True, 'camera_vision_available': capabilities['vision']['available'], 'camera_label': capabilities['vision']['label'], 'tts_enabled': bool(room.call_tts_enabled), 'realtime_duplex_enabled': bool(getattr(self, 'realtime_duplex_enabled', False)), 'model_hangup_enabled': bool(getattr(self, 'model_hangup_enabled', True))}, 'stt': {'mode': self.stt_mode, 'server_available': capabilities['stt']['available'], 'server_label': capabilities['stt']['label'], 'browser_language': self.browser_language}, 'tts': {'server_available': capabilities['tts']['available'], 'server_label': capabilities['tts']['label'], 'browser_fallback': self.browser_tts_fallback, 'browser_language': self._companion_tts_browser_language(companion_tts), 'timeout_seconds': room.native_v2.tts_timeout_seconds if room.native_v2 is not None else int(getattr(self, 'tts_timeout_seconds', 60)), 'volume_ratio': _clamp_float(getattr(self, 'tts_volume_ratio', 1.0), 1.0, 0.0, 1.0)}, 'chat': capabilities['chat'], 'vision': capabilities['vision'], 'watch': {'auto_comment': self.watch_auto_comment, 'tts_enabled': bool(room.watch_tts_enabled), 'comment_interval_seconds': self.watch_comment_interval_seconds, 'scene_min_interval_seconds': self.watch_scene_min_interval_seconds, 'duck_video_volume': self.watch_duck_video_volume, 'duck_volume_ratio': self.watch_duck_volume_ratio}, 'novel': {'enabled': bool(self.novel_library_enabled) if is_owner else False, 'books': await asyncio.to_thread(self._novel_library_for(room).list_books, user_id=room.user_id) if is_owner and self.novel_library_enabled else [], 'state': dict(room.novel_state) if is_owner else {}, 'max_upload_mb': int(self.novel_max_upload_mb) if is_owner else 0, 'allowed_formats': ['txt', 'md', 'epub'] if is_owner else [], 'answer_with_sources': bool(self.novel_answer_with_sources) if is_owner else False, 'spoiler_policy': self.novel_spoiler_policy if is_owner else ''}, 'work': {**(work_capability if is_owner else {'available': False, 'label': ''}), 'context': work_context, 'state': dict(room.work_state) if is_owner else {}}}
+        return {'id': room.room_id, 'mode': room.mode, 'invite_available': room.native_v2 is None, 'bot_name': self._room_bot_name(room), 'user_name': _single_line(relationship.get('name'), 60) if is_owner else '', 'avatar_url': f'/avatar?bot_id={room.native_v2.account_id}' if room.native_v2 is not None else '/avatar', 'call': {'proactive_enabled': bool(getattr(self, 'call_proactive_enabled', True)), 'idle_seconds': int(getattr(self, 'call_idle_seconds', 120)), 'camera_available': True, 'camera_vision_available': capabilities['vision']['available'], 'camera_label': capabilities['vision']['label'], 'tts_enabled': bool(room.call_tts_enabled), 'tts_language': call_tts_lang_setting, 'effective_tts_language': effective_tts_lang or 'auto', 'plugin_tts_language': plugin_tts_lang, 'realtime_duplex_enabled': bool(getattr(self, 'realtime_duplex_enabled', False)), 'model_hangup_enabled': bool(getattr(self, 'model_hangup_enabled', True))}, 'stt': {'mode': self.stt_mode, 'server_available': capabilities['stt']['available'], 'server_label': capabilities['stt']['label'], 'browser_language': self.browser_language}, 'tts': {'server_available': capabilities['tts']['available'], 'server_label': capabilities['tts']['label'], 'browser_fallback': self.browser_tts_fallback, 'browser_language': self._companion_tts_browser_language(companion_tts), 'timeout_seconds': room.native_v2.tts_timeout_seconds if room.native_v2 is not None else int(getattr(self, 'tts_timeout_seconds', 60)), 'volume_ratio': _clamp_float(getattr(self, 'tts_volume_ratio', 1.0), 1.0, 0.0, 1.0)}, 'chat': capabilities['chat'], 'vision': capabilities['vision'], 'watch': {'auto_comment': self.watch_auto_comment, 'tts_enabled': bool(room.watch_tts_enabled), 'comment_interval_seconds': self.watch_comment_interval_seconds, 'scene_min_interval_seconds': self.watch_scene_min_interval_seconds, 'duck_video_volume': self.watch_duck_video_volume, 'duck_volume_ratio': self.watch_duck_volume_ratio}, 'novel': {'enabled': bool(self.novel_library_enabled) if is_owner else False, 'books': await asyncio.to_thread(self._novel_library_for(room).list_books, user_id=room.user_id) if is_owner and self.novel_library_enabled else [], 'state': dict(room.novel_state) if is_owner else {}, 'max_upload_mb': int(self.novel_max_upload_mb) if is_owner else 0, 'allowed_formats': ['txt', 'md', 'epub'] if is_owner else [], 'answer_with_sources': bool(self.novel_answer_with_sources) if is_owner else False, 'spoiler_policy': self.novel_spoiler_policy if is_owner else ''}, 'work': {**(work_capability if is_owner else {'available': False, 'label': ''}), 'context': work_context, 'state': dict(room.work_state) if is_owner else {}}}
 
     @staticmethod
     def _room_umo(room: RoomSession) -> str:
@@ -491,10 +556,13 @@ class TogetherRoomsMethods:
         provider_id = str(getattr(self, 'vision_provider_id', '') or '').strip()
         if provider_id:
             provider = self._get_provider_by_id(provider_id)
-            return provider if (callable(getattr(provider, 'text_chat', None))
-                and self._provider_image_capability(provider) is not False) else None
+            if (provider is not None and callable(getattr(provider, 'text_chat', None))
+                    and self._provider_image_capability(provider) is not False):
+                return provider
         provider = self._room_chat_provider(room)
-        return provider if provider is not None and self._provider_image_capability(provider) is not False else None
+        if provider is not None and self._provider_image_capability(provider) is not False:
+            return provider
+        return self._get_vision_provider()
 
     async def handle_room_payload(self, room: RoomSession, payload: dict[str, Any], *, member: RoomMember | None=None) -> None:
         member = member or self._ensure_room_members(room).get(room.user_id)
@@ -517,6 +585,10 @@ class TogetherRoomsMethods:
                 room.update_call_camera('')
             if was_active and (not room.call_active):
                 room.call_last_proactive_at = 0.0
+                if room.mode == 'call':
+                    self._cancel_active_tts_pipeline(room)
+                    room.cancel_generation()
+                    await self.send_room_payload(room, {'type': 'stop_audio', 'interrupted': True})
                 await self._stop_live_mouth_sync(room)
             return
         if message_type == 'call_frame':
@@ -569,12 +641,25 @@ class TogetherRoomsMethods:
             room.call_tts_enabled = bool(payload.get('enabled'))
             await self.send_room_payload(room, {'type': 'call_tts', 'enabled': room.call_tts_enabled})
             return
+        if message_type == 'set_call_tts_language':
+            room.call_tts_language = self._normalize_call_tts_language(payload.get('language'))
+            voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
+            effective_lang = self._effective_room_tts_language(room, policy=voice_policy)
+            plugin_lang = self._plugin_tts_language(room, policy=voice_policy)
+            await self.send_room_payload(room, {
+                'type': 'call_tts_language',
+                'language': room.call_tts_language,
+                'effective_language': effective_lang or 'auto',
+                'plugin_language': plugin_lang,
+            })
+            return
         if message_type == 'create_invite':
             if room.native_v2 is not None:
                 await self.send_room_error(room, '请在 V2 陪伴对话中调用一起房间邀请，再把返回的邀请码发给受邀者。', code='v2_invitation_required')
                 return
             binding = asdict(room.native_v2) if room.native_v2 is not None else None
-            ticket = self.issue_room_ticket(mode=room.mode, user_id=room.user_id, native_v2=binding)
+            user_id = _single_line(room.user_id, 80) or await asyncio.to_thread(self._resolve_primary_user_id)
+            ticket = self._issue_resolved_room_ticket(mode=room.mode, user_id=user_id, native_v2=binding)
             await self.send_room_payload(room, {'type': 'invite_link', 'url': self._ticket_url(ticket), 'expires_at': ticket.expires_at})
             return
         if message_type == 'ping':
@@ -592,6 +677,7 @@ class TogetherRoomsMethods:
                 return
             changed = room.mode != next_mode
             if changed:
+                self._cancel_active_tts_pipeline(room)
                 room.cancel_generation()
                 if next_mode != 'call':
                     room.update_call_camera('')
@@ -666,7 +752,8 @@ class TogetherRoomsMethods:
                     self._schedule_shared_experience_record(room, delay_seconds=2.0)
             return
         if message_type == 'interrupt':
-            interrupted = room.cancel_generation()
+            pipeline_interrupted = self._cancel_active_tts_pipeline(room)
+            interrupted = room.cancel_generation() or pipeline_interrupted
             room.active_utterance_id = ''
             await self.send_room_payload(room, {'type': 'stop_audio', 'interrupted': interrupted})
             await self._stop_live_mouth_sync(room)
@@ -676,6 +763,7 @@ class TogetherRoomsMethods:
             excluded = bool(utterance_id and utterance_id == room.active_utterance_id)
             if excluded:
                 room.active_utterance_id = ''
+                self._cancel_active_tts_pipeline(room)
                 room.cancel_generation()
                 room.watch_events = [item for item in room.watch_events if str((item.get('metadata') or {}).get('utterance_id') or '') != utterance_id]
                 await self._stop_live_mouth_sync(room)
@@ -692,7 +780,7 @@ class TogetherRoomsMethods:
                     room.call_last_user_activity = time.monotonic()
                     room.call_idle_check_count = 0
                 input_source = _single_line(payload.get('source'), 40).lower()
-                speaker_label = member.display_name if member is not None and member.role == 'guest' else ''
+                speaker_label = (member.display_name or '访客') if member is not None and member.role == 'guest' else ''
                 utterance_id = _single_line(payload.get('utterance_id'), 80) if input_source == 'browser_stt' else ''
                 if input_source == 'browser_stt' and (not utterance_id):
                     utterance_id = uuid.uuid4().hex
@@ -754,7 +842,7 @@ class TogetherRoomsMethods:
             else:
                 frame = ''
             utterance_id = _single_line(payload.get('utterance_id'), 80) or uuid.uuid4().hex
-            self._start_utterance_task(room, utterance_id, self._transcribe_and_reply(room, audio_bytes, mime_type, image_data_url=frame, utterance_id=utterance_id, speaker_label=member.display_name if member is not None and member.role == 'guest' else ''))
+            self._start_utterance_task(room, utterance_id, self._transcribe_and_reply(room, audio_bytes, mime_type, image_data_url=frame, utterance_id=utterance_id, speaker_label=(member.display_name or '访客') if member is not None and member.role == 'guest' else ''))
             return
         if message_type == 'resolve_media':
             page_url = str(payload.get('url') or '').strip()[:2000]
@@ -794,7 +882,8 @@ class TogetherRoomsMethods:
     def _start_room_task(self, room: RoomSession, operation: Any, *, replace: bool=True) -> None:
         previous = room.generation_task if replace else None
         if replace:
-            if room.cancel_generation():
+            pipeline_cancelled = self._cancel_active_tts_pipeline(room)
+            if room.cancel_generation() or pipeline_cancelled:
                 logger.info('[TogetherCompanion] 新房间任务替换了上一条未完成任务: room=%s mode=%s', room.room_id[:10], room.mode)
         if not (isinstance(previous, asyncio.Task) and (not previous.done())):
             self._spawn_task(room, operation, attr='generation_task', label='房间任务失败', warn=True)
@@ -833,12 +922,18 @@ class TogetherRoomsMethods:
     async def send_room_error(self, room: RoomSession, message: str, *, code: str='room_error', websocket: Any=None) -> None:
         await self.send_room_payload(room, {'type': 'error', 'code': code, 'message': _single_line(message, 500)}, websocket=websocket)
 
-    async def _prime_astrbot_room_history(self, room: RoomSession) -> None:
+    async def _prime_astrbot_room_history(
+        self, room: RoomSession, *, host_conversation: tuple[Any, str, str] | None=None,
+    ) -> None:
         """Load recent user/assistant turns before the first room prompt."""
         if room.history or (not room.user_id) or (not getattr(self, 'sync_astrbot_conversation', True)):
             return
         try:
-            manager, unified_origin, conversation_id = await asyncio.wait_for(self._resolve_astrbot_conversation(room, create=False), timeout=3.0)
+            if host_conversation is None:
+                host_conversation = await asyncio.wait_for(
+                    self._resolve_astrbot_conversation(room, create=False), timeout=3.0,
+                )
+            manager, unified_origin, conversation_id = host_conversation
             if manager is None or not unified_origin or (not conversation_id):
                 return
             getter = getattr(manager, 'get_conversation', None)
@@ -871,5 +966,22 @@ class TogetherRoomsMethods:
 
     def _room_bot_name(self, room: RoomSession) -> str:
         if room.native_v2 is not None:
+            controller = getattr(self, 'controller', None)
+            if controller is not None:
+                try:
+                    from .native_context import current_room_context
+                    resolved = current_room_context(self, room)
+                    if resolved is not None and getattr(resolved, 'application', None) is not None:
+                        from companion_v2.role_profile.context import ConversationRoleProfileContext
+                        now_fn = getattr(controller, 'now', None)
+                        profile = ConversationRoleProfileContext(resolved.application.runtime).capture(
+                            resolved.context,
+                            now_fn() if callable(now_fn) else None,
+                        )
+                        display_name = _single_line((profile or {}).get('fields', {}).get('name'), 60)
+                        if display_name:
+                            return display_name
+                except Exception:
+                    pass
             return _single_line(room.native_v2.persona_id, 60) or 'Bot'
         return self._bot_name() or 'Bot'

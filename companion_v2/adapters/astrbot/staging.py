@@ -32,9 +32,10 @@ from companion_v2.execution.service import outcome
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import OperationRef, ScopeKind, VersionRef
 from companion_v2.identity_policy.personas import RuntimeIdentity
-from companion_v2.conversation.content.authoring_tasks import authoring_profiles
+from companion_v2.conversation.content.authoring_tasks import authoring_output_budget, authoring_profiles
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.model_gateway.budget import BudgetSoftPolicy
+from companion_v2.model_gateway.image_prompt_profile import image_prompt_authoring_profile
 from companion_v2.model_gateway.models import BudgetPolicy, MAX_MODEL_OUTPUT_TOKENS, ModelTaskProfile
 from companion_v2.model_gateway.output_defaults import with_thinking_margins
 from companion_v2.role_work.journal.writing import writing_profiles
@@ -64,7 +65,8 @@ from .tools import CompositeAstrBotToolPort
 from .native import HostAccount, HostPersona, NativePrivateBridge, check_version, persona_instruction, route_id
 from companion_v2.model_gateway.pricing import tariff_resolver_for
 from .provider import AstrBotTextProvider, REPLY_TASK_CAPABILITIES, UsageTariff, provider_fingerprint
-from .provider_catalog import TextProviderSettings, assemble_providers, attach_native_video, loaded_routing
+from .provider_catalog import (TextProviderSettings, apply_global_fallback_profiles,
+                               assemble_providers, attach_native_video, loaded_routing)
 from .staging_config import DELIVERY_CAPABILITY, DELIVERY_GRANT_ID
 from .staging_delivery import delivery_grants, require_delivery_access
 
@@ -247,10 +249,16 @@ class AstrBotStagingSession:
                  weather_alert_port=None, balance_port=None, news_port=None, solar_term_port=None, qzone_transport=None, additional_providers=(), fallback_provider_id="", replacement_rules="[]",
                  fallback_on_refusal=False, review_only=False, profile_field_shapes=None,
                  bootstrap_receipt_validated=False, default_provider_resolver=None,
-                 relay_tool_port_factory=None, search_port_factory=None):
+                 default_fallback_resolver=None, reasoning_policy_resolver=None,
+                 thinking_output_cap_resolver=None,
+                 streaming_policy_resolver=None,
+                 relay_tool_port_factory=None, search_port_factory=None,
+                 external_memory_reader=None):
         if runtime.installation_id != profile.target.scope.installation_id:
             raise ValueError("staging storage and target must have the same installation")
         self.runtime, self.profile, self.native_types = runtime, profile, native_types
+        self._context = context
+        self._additional_providers = tuple(additional_providers or ())
         # 上一次"因为没有对话权限而被拒"的对象；控制器据此在事务之外回一句。
         self.last_refusal = None
         self.review_only = bool(review_only)
@@ -295,14 +303,14 @@ class AstrBotStagingSession:
         if self.model.native is not native:
             raise TaskError("host_provider_changed", "native provider changed during staging assembly")
         self.model._current()
-        self.model = attach_native_video(context, bridge=self.bridge, native_types=native_types,
-            text=self.model, settings=TextProviderSettings(profile.provider_id, profile.tariff,
+        self._model_defaults = TextProviderSettings(profile.provider_id, profile.tariff,
                 max(profile.max_output_tokens, 8192), profile.maximum_input_estimate,
-                profile.output_parameter, profile.streaming))
+                profile.output_parameter, profile.streaming)
+        self.model = attach_native_video(context, bridge=self.bridge, native_types=native_types,
+            text=self.model, settings=self._model_defaults)
         self.models = (self.model,) + assemble_providers(context, bridge=self.bridge, native_types=native_types,
             primary_id=profile.provider_id, additional=additional_providers,
-            defaults=TextProviderSettings(profile.provider_id, profile.tariff, max(profile.max_output_tokens, 8192),
-                profile.maximum_input_estimate, profile.output_parameter, profile.streaming),
+            defaults=self._model_defaults,
             tariff_resolver=self._tariff_resolver)
         fallback_provider_id, replacement_rules = loaded_routing(fallback_provider_id, replacement_rules,
             (model.binding.provider for model in self.models))
@@ -339,8 +347,11 @@ class AstrBotStagingSession:
                     expression_review_profile(profile.provider_id, max_output_tokens=profile.max_output_tokens, contact=True),
                     screen_interpretation_profile(profile.provider_id), *narration_profiles,
                     phone_profile(profile.provider_id, max_output_tokens=min(1024, profile.max_output_tokens)),
+                    image_prompt_authoring_profile(profile.provider_id, max_output_tokens=min(4096, profile.max_output_tokens)),
                     *native_video_profiles) + self.writing_profiles + (self.reading_profile,) + authoring_profiles(
-                        profile.provider_id, draft_tokens=profile.max_output_tokens)
+                        profile.provider_id, draft_tokens=authoring_output_budget(profile.max_output_tokens, self.models))
+        local_providers = tuple((model.binding.provider, model.local_provider()) for model in self.models)
+        profiles = apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers)
         # The host budget is a reply budget; structural tasks register a larger default.
         profiles = with_thinking_margins(profiles)
         registry_fields = configuration_fields(profiles)
@@ -374,6 +385,10 @@ class AstrBotStagingSession:
             profiles=profiles, providers=tuple(model.local_provider() for model in self.models), budget=profile.budget,
             budget_soft=profile.budget_soft,
             default_provider_resolver=default_provider_resolver,
+            default_fallback_resolver=default_fallback_resolver,
+            reasoning_policy_resolver=reasoning_policy_resolver,
+            thinking_output_cap_resolver=thinking_output_cap_resolver,
+            streaming_policy_resolver=streaming_policy_resolver,
             sender=sender, policy=profile.policy, limits=profile.limits, now=now,
             tool_port=tool_port, segmentation=profile.segmentation, voice_policy=voice_policy,
             configuration_store=configuration_store,
@@ -383,6 +398,7 @@ class AstrBotStagingSession:
             # 完成后推给它，推送失败不影响已经完成的事（见 capabilities/memory_push.py）。
             memory_owner=memory_owner_provider(context),
             memory_push=memory_push_provider(context),
+            external_memory_reader=external_memory_reader,
             weather_port=weather_port, weather_alert_port=weather_alert_port, balance_port=balance_port,
             solar_term_port=solar_term_port,
             news_port=news_port,
@@ -430,8 +446,9 @@ class AstrBotStagingSession:
         policy = {key: policy[key] for key in shapes.get("policy", policy)}
         segmentation = {key: segmentation[key] for key in shapes.get("segmentation", segmentation)}
         legacy_model = asdict(replace(self.model_profile, default_fallback="", replacement_rules="[]"))
-        for name in ("replacement_rules", "fallback_on_refusal", "timeout_seconds", "replacement_scope", "prompt_sections"):
-            legacy_model.pop(name)
+        for name in ("replacement_rules", "fallback_on_refusal", "timeout_seconds", "replacement_scope",
+                     "prompt_sections", "reasoning_policy"):
+            legacy_model.pop(name, None)
         self._legacy_profile_hash = digest({"target": target.key, "host": profile.runtime_identity.host_id,
             "ecosystem": profile.runtime_identity.ecosystem_id, "persona": profile.persona,
             "model": binding, "model_profile": legacy_model, "tariff": profile.tariff,
@@ -456,7 +473,9 @@ class AstrBotStagingSession:
         snapshot = require(app.configuration.read(target.actor, target=self.config_target,
             group_id=self.model_profile.group, observed_at=app.now()))
         values = {name.rsplit(".", 1)[1]: item.value for name, item in snapshot.fields.items()}
-        selected = [values["provider"]] + ([values["fallback"]] if values["fallback"] else [])
+        from companion_v2.model_gateway.fallbacks import fallback_ids
+
+        selected = [values["provider"], *fallback_ids(values["fallback"])]
         if (any(item not in app.router.providers for item in selected)
                 or any(values["max_output_tokens"] > app.router.providers[item].maximum_output_tokens for item in selected)):
             raise TaskError("staging_model_configuration_mismatch", "current model selection exceeds the pinned staging profile")
@@ -467,6 +486,142 @@ class AstrBotStagingSession:
         if self.review_only:
             raise TaskError("staging_review_only", "this internal rehearsal session only records local drafts")
         return None
+
+    def rebind_global_model_defaults(
+        self,
+        new_settings=None,
+        *,
+        primary_id: str | None = None,
+        fallback_provider_id: str | tuple[str, ...] | None = None,
+        native_extensions=None,
+        preferred_target_id: str = "",
+        replace_from_id: str = "",
+    ) -> dict[str, object]:
+        """Hot-rebind single-host staging profile defaults, router, and together binding."""
+        source = getattr(new_settings, "common", new_settings) if new_settings is not None else None
+        resolved_primary = (
+            str(primary_id).strip()
+            if primary_id is not None
+            else str(getattr(source, "provider_id", "") or "").strip()
+        )
+        context = getattr(self, "_context", None)
+        if not resolved_primary and context is not None:
+            try:
+                from astrbot_host.bootstrap_provider import resolve_bootstrap_provider, text_provider_predicate
+
+                selection = resolve_bootstrap_provider(
+                    context, text_provider_predicate(self.native_types), ""
+                )
+                if selection.provider_id:
+                    resolved_primary = selection.provider_id
+            except Exception:
+                pass
+        if not resolved_primary:
+            resolved_primary = str(getattr(self.profile, "provider_id", "") or "").strip()
+        if fallback_provider_id is not None:
+            from companion_v2.model_gateway.fallbacks import fallback_ids
+
+            resolved_fallback = "\n".join(
+                pid for pid in fallback_ids(fallback_provider_id) if pid != resolved_primary
+            )
+        elif source is not None and hasattr(source, "fallback_provider_id"):
+            resolved_fallback = str(getattr(source, "fallback_provider_id", "") or "").strip()
+        else:
+            resolved_fallback = ""
+
+        if resolved_primary and getattr(self.profile, "provider_id", "") != resolved_primary:
+            try:
+                self.profile = replace(self.profile, provider_id=resolved_primary)
+            except Exception:
+                pass
+
+        rebuilt_local_providers = None
+        context = getattr(self, "_context", None)
+        if resolved_primary and context is not None:
+            try:
+                from astrbot_host.live_provider_catalog import get_live_provider
+
+                native = get_live_provider(context, resolved_primary, kind="text")
+                if native is not None:
+                    self._model_defaults = TextProviderSettings(
+                        resolved_primary,
+                        self.profile.tariff,
+                        max(self.profile.max_output_tokens, 8192),
+                        self.profile.maximum_input_estimate,
+                        self.profile.output_parameter,
+                        self.profile.streaming,
+                    )
+                    binding = ProviderBinding(
+                        "model.text", resolved_primary, self.native_types.version, provider_fingerprint(native)
+                    )
+                    rebuilt_model = AstrBotTextProvider(
+                        context,
+                        bridge=self.bridge,
+                        binding=binding,
+                        provider_id=resolved_primary,
+                        version=self.native_types.version,
+                        provider_type=self.native_types.provider_types,
+                        function_tool_type=self.native_types.function_tool,
+                        tool_set_type=self.native_types.tool_set,
+                        tariff=self.profile.tariff,
+                        maximum_output_tokens=max(self.profile.max_output_tokens, 8192),
+                        maximum_input_estimate=self.profile.maximum_input_estimate,
+                        output_parameter=self.profile.output_parameter,
+                        streaming=self.profile.streaming,
+                        tariff_resolver=self._tariff_resolver,
+                    )
+                    rebuilt_model._current()
+                    rebuilt_model = attach_native_video(
+                        context,
+                        bridge=self.bridge,
+                        native_types=self.native_types,
+                        text=rebuilt_model,
+                        settings=self._model_defaults,
+                    )
+                    assembled = assemble_providers(
+                        context,
+                        bridge=self.bridge,
+                        native_types=self.native_types,
+                        primary_id=resolved_primary,
+                        additional=getattr(self, "_additional_providers", ()),
+                        defaults=self._model_defaults,
+                        tariff_resolver=self._tariff_resolver,
+                    )
+                    self.model = rebuilt_model
+                    self.models = (self.model,) + assembled
+                    rebuilt_local_providers = tuple(model.local_provider() for model in self.models)
+            except Exception:
+                pass
+
+        profiles_updated = 0
+        router = getattr(getattr(self, "application", None), "router", None)
+        if router is not None and callable(getattr(router, "rebind_profile_defaults", None)):
+            profiles_updated = int(
+                router.rebind_profile_defaults(
+                    resolved_primary,
+                    resolved_fallback,
+                    providers=rebuilt_local_providers,
+                    preferred_target_id=preferred_target_id,
+                    replace_from_id=replace_from_id,
+                )
+                or 0
+            )
+
+        together_updated = False
+        for ext_holder in (native_extensions, getattr(self, "native_tool_port", None)):
+            binding = getattr(ext_holder, "together_execution", None)
+            if isinstance(binding, dict) and resolved_primary:
+                if binding.get("model_provider_id") != resolved_primary:
+                    binding["model_provider_id"] = resolved_primary
+                    together_updated = True
+
+        return {
+            "rebound": True,
+            "primary_id": resolved_primary,
+            "fallback_provider_id": resolved_fallback,
+            "profiles_updated": profiles_updated,
+            "together_updated": together_updated,
+        }
 
     def require_intake_authorization(self):
         if not self.review_only:
@@ -551,21 +706,50 @@ class AstrBotStagingSession:
         async with self._intake:
             return await self._receive(host_event)
 
+    async def _calendar_context(self, host_event):
+        self.application.require_running()
+        self.require_intake_authorization()
+        self._configuration()
+        captured = require(await self.bridge.capture(host_event))
+        target = self.profile.target
+        if (captured.principal != target.actor.principal or captured.route.scope != target.scope
+                or captured.recipients != target.audience or captured.role != target.role_binding.role):
+            raise TaskError("staging_target_mismatch", "event differs from the explicitly selected staging target")
+        return captured, target
+
     async def plan_calendar(self, host_event, *, mode, refresh=False):
         async with self._intake:
-            self.application.require_running()
-            self.require_intake_authorization()
-            self._configuration()
-            captured = require(await self.bridge.capture(host_event))
-            target = self.profile.target
-            if (captured.principal != target.actor.principal or captured.route.scope != target.scope
-                    or captured.recipients != target.audience or captured.role != target.role_binding.role):
-                raise TaskError("staging_target_mismatch", "event differs from the explicitly selected staging target")
+            captured, target = await self._calendar_context(host_event)
             binding = self.application.state_maintenance.bindings.get(target.key)
-            if binding is None:
-                raise TaskError("planning_role_changed", "original role binding is unavailable")
-            return await self.application.calendar_planning.run(target, binding[1], mode=mode,
-                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh)
+            needs_bind = (
+                binding is None
+                or not binding[0].same_window(target)
+                or binding[0].actor.policy_revision != target.actor.policy_revision
+                or binding[1] != captured.instruction
+            )
+            if needs_bind:
+                self.application.life_runtime.bind(target, captured.instruction, guard=self.bridge.verify_role)
+                self.application.state_maintenance.bind(target, captured.instruction, guard=self.bridge.verify_role)
+                self.application.contact_schedule.bind_context(target)
+                if self.application.presence is not None:
+                    self.application.presence.bind(target)
+            return await self.application.calendar_planning.run(
+                target, captured.instruction, mode=mode,
+                slot="manual:" + mode + ":" + captured.event_id, manual=True, refresh=refresh,
+            )
+
+    async def accept_calendar_commitment(self, host_event, *, identifier, expected_revision):
+        async with self._intake:
+            captured, target = await self._calendar_context(host_event)
+            result = await asyncio.to_thread(self.application.calendar.accept_private_commitment, target,
+                identifier=identifier, expected_revision=expected_revision, event_id=captured.event_id)
+            self.application.notify()
+            return result
+
+    async def pending_calendar_commitments(self, host_event):
+        async with self._intake:
+            _, target = await self._calendar_context(host_event)
+            return await asyncio.to_thread(self.application.calendar.pending_commitments, target)
 
     async def _receive(self, host_event):
         try:
@@ -588,8 +772,6 @@ class AstrBotStagingSession:
         # A persisted draft is useful rehearsal evidence, but is never sent history.
         if envelope.context.key != self.profile.target.key or envelope.before_dispatch is None:
             raise TaskError("staging_target_mismatch", "preview must retain its original owner")
-        if envelope.before_private_dispatch is not None:
-            await envelope.before_private_dispatch()
         envelope.before_dispatch()
         return DeliveryReceipt(envelope.part_id, envelope.operation_id, envelope.context.key,
             envelope.payload_hash, self.sender_binding, "not_sent", "staging-preview:" + envelope.part_id)

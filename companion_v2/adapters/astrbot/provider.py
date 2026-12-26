@@ -8,25 +8,32 @@ The V2 gateway alone owns tool execution, fallback and durable accounting.
 from copy import copy, deepcopy
 from dataclasses import dataclass, replace
 from inspect import isawaitable
-from logging import getLogger
+from logging import DEBUG, getLogger
 import json
 import re
 from types import SimpleNamespace
 from uuid import uuid4
 
+from companion_v2.decision.client import coerce_positive_timeout
 from companion_v2.execution.models import TaskError, digest, encode
 from companion_v2.model_gateway.cache_diagnostics import signature_for_payload
 from companion_v2.model_gateway.failures import ModelFailure
 from companion_v2.model_gateway.models import Amount, CapturedModelOutput, LocalProvider, ProviderResponse
 from companion_v2.model_gateway.pricing import UsageTariff
-from companion_v2.model_gateway.response_diagnostics import ResponseDiagnostics, ResponseTextSummary
+from companion_v2.model_gateway.response_diagnostics import (
+    ResponseDiagnostics, ResponseTextSummary, classify_wire_shape,
+)
 
-from .model_wire import build_wire, decode_response, decode_text_response, estimate_wire_tokens
+from .model_wire import (
+    build_wire, decode_response, decode_text_response, estimate_wire_tokens,
+    salvage_clean_plain_text,
+)
 from .native import check_version, native_id
 from .memory_output import capture, explicit_refusal, response_format, responses_text_format
-from .streaming import StreamTranscript
+from .streaming import NativeStreamAccumulator, StreamTranscript
 from .response_diagnostics import observe_completion
-from .provider_transport import definitely_not_sent, extract_error_status_code, rejected_before_generation
+from .provider_transport import (build_provider_timeout, definitely_not_sent,
+                                 extract_error_status_code, rejected_before_generation)
 
 
 # Reasoning models count hidden thinking tokens against the same completion budget.
@@ -66,6 +73,31 @@ def _developer_payload(payload):
     if not isinstance(payload, dict):
         return payload
     return _developer_content(payload)
+
+
+def _developer_messages_summary(messages):
+    """Compact metadata summary for intermediate DEBUG traces (avoids duplicate full-prompt dumps)."""
+    if not isinstance(messages, (list, tuple)):
+        return {"count": 0, "chars": 0, "roles": []}
+    chars = 0
+    roles = []
+    for item in messages:
+        if isinstance(item, dict):
+            role = item.get("role")
+            if isinstance(role, str):
+                roles.append(role)
+            content = item.get("content")
+            if isinstance(content, str):
+                chars += len(content)
+            elif isinstance(content, (list, tuple)):
+                for part in content:
+                    if isinstance(part, dict):
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            chars += len(text)
+            elif isinstance(item.get("text"), str):
+                chars += len(item["text"])
+    return {"count": len(messages), "chars": chars, "roles": roles}
 
 
 def _gemini_audio_part(item):
@@ -175,6 +207,11 @@ def _unsupported_media(messages):
     return tuple(sorted(found))
 
 
+def _is_empty_model_output_error(error) -> bool:
+    """Return True when *error* is an AstrBot/SDK ``EmptyModelOutputError``."""
+    return "EmptyModelOutputError" in {item.__name__ for item in type(error).__mro__}
+
+
 def _responses_failure(error):
     """Classify the host Responses parser's fixed exceptions without importing AstrBot.
 
@@ -183,7 +220,7 @@ def _responses_failure(error):
     content-filter rejection. These are response-stage failures, never transport
     failures; a content filter is a refusal with its own fallback semantics.
     """
-    if "EmptyModelOutputError" in {item.__name__ for item in type(error).__mro__}:
+    if _is_empty_model_output_error(error):
         return ModelFailure.NATIVE_PARSE
     if type(error).__name__ == "RuntimeError":
         message = str(error)
@@ -267,8 +304,9 @@ class _DeveloperRequestTrace:
         self.client, self.provider_id, self.event_id = client, provider_id, event_id
 
     def _log(self, kwargs):
-        logger.debug("[CompanionV2][开发者追踪] 最终模型请求 event_id=%s provider=%s payload=%s",
-                     self.event_id, self.provider_id, _developer_payload(kwargs))
+        if logger.isEnabledFor(DEBUG):
+            logger.debug("[CompanionV2][开发者追踪] 最终模型请求 event_id=%s provider=%s payload=%s",
+                         self.event_id, self.provider_id, _developer_payload(kwargs))
 
     async def create(self, **kwargs):
         self._log(kwargs)
@@ -423,11 +461,55 @@ def host_capabilities(provider_config):
         ("tool_use", "tools"), ("image", "image"), ("audio", "audio")) if modality in declared)
 
 
+def _wire_parse_state(response, wire, draft, calls, *, salvaged_plain_text: bool = False):
+    if calls:
+        return "tools"
+    if salvaged_plain_text:
+        return "salvaged"
+    if (wire.output_format in ("proactive_contact", "calendar_planning", "role_state")
+            and draft is not None and draft.text != response.completion_text):
+        return "salvaged"
+    return "validated"
+
+
+def _decode_with_controlled_fallback(response, wire, envelope, diagnostics, *, verified_refusal: bool):
+    """Decode wire response, allowing controlled clean plain-text fallback strictly on post-retry rounds."""
+    try:
+        draft, calls = decode_response(response, wire)
+        return draft, calls, False
+    except ValueError:
+        mode = getattr(envelope, "plain_text_fallback_mode", "") or ""
+        if (
+            not mode
+            or verified_refusal
+            or diagnostics.finish_reason != "stop"
+            or envelope.tools
+            or getattr(response, "tools_call_ids", None)
+            or getattr(response, "tools_call_name", None)
+            or getattr(response, "tools_call_args", None)
+        ):
+            raise
+        raw_text = getattr(response, "completion_text", None)
+        salvaged = salvage_clean_plain_text(
+            raw_text,
+            mode=mode,
+            refusal_terms=getattr(envelope, "refusal_terms", ()) or (),
+        )
+        if salvaged is None:
+            raise
+        logger.warning(
+            "[CompanionV2] 后台重试后仍返回纯正文，启用受控纯正文兜底 output_format=%s mode=%s raw_chars=%d",
+            wire.output_format, mode, len(raw_text) if isinstance(raw_text, str) else 0,
+        )
+        return salvaged, (), True
+
+
 class AstrBotTextProvider:
     def __init__(self, context, *, bridge, binding, provider_id, version, provider_type,
                  function_tool_type, tool_set_type, tariff: UsageTariff, maximum_output_tokens=4096,
                  maximum_input_estimate=131072, output_parameter="max_tokens", streaming=False,
-                 tariff_resolver=None):
+                 tariff_resolver=None, conversation_temperature=None,
+                 background_temperature_locked=False):
         check_version(version)
         if output_parameter not in ("max_tokens", "max_completion_tokens"):
             raise ValueError("output token parameter must be selected explicitly")
@@ -496,15 +578,33 @@ class AstrBotTextProvider:
         self._tariff_resolver = tariff_resolver if callable(tariff_resolver) else None
         if type(streaming) is not bool:
             raise ValueError("streaming must be an explicit boolean")
-        # 只有 Chat Completions 的 chunk 协议与 StreamTranscript 兼容。Responses
-        # 的 _query_stream 产出 LLMResponse 事件，Gemini 同样是另一套协议：没有
-        # 完整验证过的 transcript 前一律降级为一次性返回，不能假装支持流式。
-        self.streaming_supported = self.kind == "openai"
+        # OpenAI Chat Completions 使用 StreamTranscript 校验 chunk；原生 Gemini /
+        # OpenAI Responses / Compat / Native 使用 NativeStreamAccumulator 走 SSE
+        # _query_stream / text_chat_stream 保活并累积完整响应，缺省流式方法时自动降级非流式。
+        has_native_stream = (
+            self.kind in ("gemini", "openai_responses", "native")
+            and (callable(getattr(self.native, "_query_stream", None))
+                 or callable(getattr(self.native, "text_chat_stream", None)))
+        )
+        has_compat_stream = (
+            self.kind == "compat"
+            and callable(getattr(self.native, "text_chat_stream", None))
+        )
+        self.streaming_supported = self.kind == "openai" or has_native_stream or has_compat_stream
         if streaming and not self.streaming_supported:
             streaming = False
-        if streaming and not callable(getattr(self.native, "_query_stream", None)):
+        if streaming and self.kind == "openai" and not callable(getattr(self.native, "_query_stream", None)):
             raise ValueError("the verified native provider has no streaming transport")
         self.streaming = streaming
+        if conversation_temperature is not None and (
+                type(conversation_temperature) not in (int, float)
+                or isinstance(conversation_temperature, bool)
+                or not 0.0 <= float(conversation_temperature) <= 2.0):
+            raise ValueError("conversation temperature is outside 0..2")
+        if type(background_temperature_locked) is not bool:
+            raise ValueError("background temperature switch must be an explicit boolean")
+        self.conversation_temperature = None if conversation_temperature is None else float(conversation_temperature)
+        self.background_temperature_locked = background_temperature_locked
         self.maximum_output_tokens, self.maximum_input_estimate = maximum_output_tokens, maximum_input_estimate
         extra = self.config.get("custom_extra_body", {})
         if not isinstance(extra, dict) or RESERVED_EXTRA & extra.keys():
@@ -576,8 +676,32 @@ class AstrBotTextProvider:
         actual = str(getattr(provider, "provider_config", {}).get("type") or "")
         return bool(expected) and actual == expected
 
+    def _lookup_live_native(self):
+        """Look up ``self.provider_id`` without triggering Core ``was not found`` warnings."""
+        all_getter = getattr(self.context, "get_all_providers", None)
+        if callable(all_getter):
+            try:
+                inventory = tuple(all_getter() or ())
+            except Exception:
+                inventory = ()
+            if not inventory:
+                return None
+            for item in inventory:
+                if item is None:
+                    continue
+                meta_fn = getattr(item, "meta", None)
+                meta = meta_fn() if callable(meta_fn) else None
+                pid = getattr(meta, "id", None) if meta is not None else None
+                if not isinstance(pid, str) or not pid.strip():
+                    cfg = getattr(item, "provider_config", None)
+                    pid = cfg.get("id") if isinstance(cfg, dict) else None
+                if isinstance(pid, str) and pid.strip() == self.provider_id:
+                    return item
+            return None
+        return self.context.get_provider_by_id(self.provider_id)
+
     def _current(self):
-        current = self.context.get_provider_by_id(self.provider_id)
+        current = self._lookup_live_native()
         if current is None:
             raise TaskError(
                 "host_provider_changed",
@@ -731,6 +855,21 @@ class AstrBotTextProvider:
         self._current()
         native = copy(self.native)
         native.provider_config = deepcopy(self.config)
+        from companion_v2.model_gateway.aux_dispatch import (
+            adapt_aux_llm_output_tokens,
+            is_thinking_model_provider,
+        )
+
+        probe_tokens = (
+            adapt_aux_llm_output_tokens(
+                PROBE_OUTPUT_TOKENS,
+                self,
+                model_name=self.model,
+                reasoning_policy="inherit",
+            )
+            if is_thinking_model_provider(self, self.model)
+            else PROBE_OUTPUT_TOKENS
+        )
         if self.kind == "compat":
             result = await native.text_chat(prompt="Reply OK.", request_max_retries=1)
             self._current()
@@ -743,12 +882,12 @@ class AstrBotTextProvider:
                 raise ValueError("native probe retries could not be disabled")
             payload, _ = await native._prepare_chat_payload(
                 prompt="Reply OK.", contexts=[], model=self.model)
-            payload["max_output_tokens"] = PROBE_OUTPUT_TOKENS
+            payload["max_output_tokens"] = probe_tokens
             result = await native._query(payload, None, request_max_retries=1)
         elif self.kind != "openai":
             # Gemini 客户端没有 OpenAI 的 with_options；重试次数由 request_max_retries 控制。
             payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
-                       "max_tokens": PROBE_OUTPUT_TOKENS}
+                       "max_tokens": probe_tokens}
             result = await native._query(payload, None, request_max_retries=1)
         else:
             native.client = self.client.with_options(max_retries=0)
@@ -757,7 +896,7 @@ class AstrBotTextProvider:
             # AstrBot 的 `_query` 固定以 stream=False 调用原生 client；payload 里
             # 再带 stream 会触发 `multiple values for keyword argument 'stream'`。
             payload = {"model": self.model, "messages": [{"role": "user", "content": "Reply OK."}],
-                       self.output_parameter: PROBE_OUTPUT_TOKENS}
+                       self.output_parameter: probe_tokens}
             result = await native._query(payload, None, request_max_retries=1)
         self._current()
         if result is None:
@@ -797,83 +936,414 @@ class AstrBotTextProvider:
             return False
         return extract_error_status_code(error) in (400, 404, 422)
 
+    _REASONING_CUSTOM_KEYS = frozenset({
+        "thinking", "enable_thinking", "thinking_budget", "thinking_config",
+        "reasoning_effort", "reasoning",
+    })
+    _GEMINI_MODEL_ID_RE = re.compile(r"(?<![a-z0-9])gemini-\d.*")
+    _GEMINI_25_THINKING_RE = re.compile(
+        r"gemini-2\.5-(?:flash-lite|flash|pro)(?:[-._a-z0-9]*)$"
+    )
+    _GEMINI_25_NON_THINKING_TOKENS = ("image", "tts", "audio", "computer-use")
+
+    def _can_stream_native(self, native):
+        """Whether ``native`` actually exposes a streaming method for this transport."""
+        if self.kind == "openai":
+            return callable(getattr(native, "_query_stream", None))
+        if self.kind in ("gemini", "openai_responses", "native"):
+            return (callable(getattr(native, "_query_stream", None))
+                    or callable(getattr(native, "text_chat_stream", None)))
+        if self.kind == "compat":
+            return callable(getattr(native, "text_chat_stream", None))
+        return False
+
+    def _effective_provider_timeout(self, requested_timeout):
+        """Resolve per-call provider timeout so explicit child timeouts are never clamped."""
+        parent = coerce_positive_timeout(self.config.get("timeout"))
+        if parent is None:
+            parent = coerce_positive_timeout(getattr(self.native, "timeout", None))
+        explicit = coerce_positive_timeout(requested_timeout)
+        if explicit is not None:
+            return explicit
+        return parent
+
+    def _align_native_timeout(self, native, requested_timeout):
+        """Ensure per-call native provider copies never clamp an explicit child timeout."""
+        effective = self._effective_provider_timeout(requested_timeout)
+        if effective is None:
+            return None
+        explicit = coerce_positive_timeout(requested_timeout)
+        if isinstance(getattr(native, "provider_config", None), dict):
+            if explicit is not None or "timeout" in native.provider_config:
+                native.provider_config["timeout"] = effective
+        current_attr = getattr(native, "timeout", None)
+        if isinstance(current_attr, (int, float)) and not isinstance(current_attr, bool):
+            native.timeout = effective
+        if self.kind not in ("openai", "openai_responses") and explicit is not None:
+            inner_client = getattr(native, "client", None)
+            with_options = getattr(inner_client, "with_options", None)
+            if callable(with_options):
+                try:
+                    native.client = with_options(timeout=build_provider_timeout(effective))
+                except TypeError:
+                    pass
+        return effective
+
+    def _configure_openai_client(self, provider_timeout):
+        """Disable SDK retries and align inner httpx timeout with the gateway budget."""
+        options = {"max_retries": 0}
+        effective = self._effective_provider_timeout(provider_timeout)
+        if effective is not None:
+            options["timeout"] = build_provider_timeout(effective)
+        try:
+            client = self.client.with_options(**options)
+        except TypeError:
+            if "timeout" not in options:
+                raise
+            client = self.client.with_options(max_retries=0)
+        if client.max_retries != 0:
+            raise ValueError("client retry layer could not be disabled")
+        return client
+
+    @classmethod
+    def _normalize_gemini_model(cls, model_name):
+        raw = str(model_name or "").strip().casefold()
+        tail = raw.rsplit("/", 1)[-1]
+        match = cls._GEMINI_MODEL_ID_RE.search(tail)
+        return match.group(0) if match else tail
+
+    def _has_explicit_provider_thinking_config(self):
+        """Whether the AstrBot Model Provider page explicitly configured thinking/reasoning."""
+        effort = str(self.config.get("reasoning_effort") or "").strip()
+        if effort:
+            return True
+        if self.config.get("ollama_disable_thinking") is True:
+            return True
+        custom_extra = self.config.get("custom_extra_body")
+        if isinstance(custom_extra, dict):
+            for key in self._REASONING_CUSTOM_KEYS:
+                if key in custom_extra and custom_extra[key] not in (None, ""):
+                    return True
+        gm_thinking = self.config.get("gm_thinking_config")
+        if isinstance(gm_thinking, dict) and any(v not in (None, "") for v in gm_thinking.values()):
+            return True
+        anth_thinking = self.config.get("anth_thinking_config")
+        if isinstance(anth_thinking, dict) and any(v not in (None, "") for v in anth_thinking.values()):
+            return True
+        return False
+
+    def _gemini_reasoning_override(self, model_name, effective_policy, *, allow_custom_fallback=True):
+        gemini_id = self._normalize_gemini_model(model_name or self.model)
+        if gemini_id.startswith("gemini-2.5"):
+            if (any(tok in gemini_id for tok in self._GEMINI_25_NON_THINKING_TOKENS)
+                    or not self._GEMINI_25_THINKING_RE.fullmatch(gemini_id)):
+                return {}
+            if effective_policy == "off":
+                budget = 128 if "gemini-2.5-pro" in gemini_id else 0
+            else:
+                budget = 256
+            return {"thinking_budget": budget}
+        if gemini_id.startswith("gemini-4"):
+            return {"reasoning_effort": "LOW"}
+        if gemini_id.startswith("gemini-3"):
+            supports_minimal = (
+                "flash" in gemini_id
+                and not gemini_id.startswith("gemini-3.8-flash")
+            )
+            level = "MINIMAL" if (effective_policy == "off" and supports_minimal) else "LOW"
+            return {"reasoning_effort": level}
+        if allow_custom_fallback and self._has_explicit_provider_thinking_config():
+            return {"reasoning_effort": "LOW"}
+        return {}
+
+    def _reasoning_overrides(self, model_name, policy, *, max_output_tokens=None):
+        """Map background ``reasoning_policy`` to safe protocol/model-family parameters.
+
+        - ``inherit`` (default): returns ``{}`` and NEVER modifies provider-page settings.
+        - ``smart``: returns ``{}`` whenever the provider page explicitly configured
+          any thinking/reasoning parameter; otherwise applies a light ``low`` override.
+        - ``low`` (and legacy ``minimal``): unified low thinking across protocols.
+        - ``off``: minimizes or disables thinking for structured background tasks.
+        """
+        normalized = policy.strip().lower() if isinstance(policy, str) else "inherit"
+        if normalized == "inherit" or normalized not in ("smart", "low", "minimal", "off"):
+            return {}
+        if normalized == "smart":
+            if self._has_explicit_provider_thinking_config():
+                return {}
+            effective_policy = "low"
+            allow_custom_fallback = False
+        else:
+            effective_policy = "off" if normalized == "off" else "low"
+            allow_custom_fallback = True
+        if self.kind == "gemini":
+            return self._gemini_reasoning_override(
+                model_name,
+                effective_policy,
+                allow_custom_fallback=allow_custom_fallback,
+            )
+        if self.is_anthropic:
+            if effective_policy == "low" and (max_output_tokens is None or max_output_tokens > 1536):
+                return {"thinking": {"type": "enabled", "budget_tokens": 1024}}
+            return {"thinking": {"type": "disabled"}}
+        if self.kind not in ("openai", "openai_responses"):
+            return {}
+        raw_name = str(model_name or self.model or "").strip().casefold()
+        base_name = raw_name.rsplit("/", 1)[-1]
+        gemini_id = self._normalize_gemini_model(base_name)
+        api_base = str(self.config.get("api_base") or "").casefold()
+        if (base_name.startswith(("glm-4.5", "glm-4.6", "glm-4.7", "glm-5", "glm-z"))
+                or (base_name.startswith("glm") and any(host in api_base for host in ("bigmodel.cn", "z.ai", "zhipu")))):
+            return {"thinking": {"type": "disabled"}}
+        if base_name.startswith(("qwen3", "qwq")) or (base_name.startswith("qwen") and "dashscope" in api_base):
+            return {"enable_thinking": False}
+        if gemini_id.startswith(("gemini-3", "gemini-4", "gemini-2.5")):
+            supports_minimal = (
+                gemini_id.startswith("gemini-3")
+                and "flash" in gemini_id
+                and not gemini_id.startswith("gemini-3.8-flash")
+            )
+            effort = "minimal" if (effective_policy == "off" and supports_minimal) else "low"
+            if self.kind == "openai_responses":
+                return {"reasoning": {"effort": effort}}
+            return {"reasoning_effort": effort}
+        if base_name.startswith(("o1", "o3", "o4", "gpt-5", "gpt-6")):
+            if self.kind == "openai_responses":
+                return {"reasoning": {"effort": "low"}}
+            return {"reasoning_effort": "low"}
+        if allow_custom_fallback:
+            custom_extra = self.config.get("custom_extra_body")
+            if isinstance(custom_extra, dict):
+                if "reasoning_effort" in custom_extra:
+                    if self.kind == "openai_responses":
+                        return {"reasoning": {"effort": "low"}}
+                    return {"reasoning_effort": "low"}
+                if "enable_thinking" in custom_extra:
+                    return {"enable_thinking": False}
+                if "thinking" in custom_extra:
+                    return {"thinking": {"type": "disabled"}}
+        return {}
+
+    def _apply_native_reasoning_config(self, native, reasoning_overrides):
+        """Apply explicit background reasoning overrides strictly on the per-call copied ``native``."""
+        if not reasoning_overrides or not isinstance(getattr(native, "provider_config", None), dict):
+            return
+        cfg = native.provider_config
+        raw_extra = cfg.get("custom_extra_body")
+        custom_extra = dict(raw_extra) if isinstance(raw_extra, dict) else {}
+        for key in self._REASONING_CUSTOM_KEYS:
+            custom_extra.pop(key, None)
+        if self.kind == "gemini":
+            if "reasoning_effort" in reasoning_overrides:
+                custom_extra["reasoning_effort"] = reasoning_overrides["reasoning_effort"]
+                cfg["custom_extra_body"] = custom_extra
+                cfg.pop("gm_thinking_config", None)
+                return
+            if "thinking_budget" in reasoning_overrides:
+                cfg["gm_thinking_config"] = {"budget": int(reasoning_overrides["thinking_budget"])}
+                if custom_extra:
+                    cfg["custom_extra_body"] = custom_extra
+                else:
+                    cfg.pop("custom_extra_body", None)
+                return
+        if self.is_anthropic and "thinking" in reasoning_overrides:
+            thinking_val = reasoning_overrides["thinking"]
+            if isinstance(thinking_val, dict) and thinking_val.get("type") == "disabled":
+                cfg.pop("anth_thinking_config", None)
+                if hasattr(native, "thinking_config"):
+                    native.thinking_config = {}
+            elif isinstance(thinking_val, dict):
+                cfg["anth_thinking_config"] = dict(thinking_val)
+                if hasattr(native, "thinking_config"):
+                    native.thinking_config = dict(thinking_val)
+        if custom_extra:
+            cfg["custom_extra_body"] = custom_extra
+        else:
+            cfg.pop("custom_extra_body", None)
+
+    @staticmethod
+    def _reasoning_param_unsupported(error, keys):
+        """Whether an upstream relay rejected only the injected reasoning control field."""
+        if not keys:
+            return False
+        message = str(error).casefold()
+        tokens = tuple(key.casefold() for key in keys) + (
+            "thinking", "enable_thinking", "reasoning_effort", "reasoning",
+            "thinking_config", "thinking_level", "thinking_budget", "budget_tokens",
+            "extra_body", "unknown parameter", "unrecognized request argument",
+            "additional properties", "unexpected keyword", "unexpected argument",
+        )
+        if isinstance(error, TypeError):
+            return any(token in message for token in tokens)
+        if not any(token in message for token in tokens):
+            return False
+        return extract_error_status_code(error) in (400, 404, 422)
+
+    def _request_temperature(self, output_format):
+        """这一轮实际写进 payload 的 temperature；None 表示不写这个键。
+
+        后台结构化任务默认**不写**（模型页的「温度锁 0」默认关闭）；开启后锁 0。
+        对话按模型页的设置值来，留空则完全沿用 provider 默认——插件的 provider
+        配置 ``custom_extra_body`` 仍然可以覆盖同键，那个旋钮始终留给人。
+        """
+        if output_format != "conversation":
+            return 0.0 if self.background_temperature_locked else None
+        return self.conversation_temperature
+
     async def generate(self, envelope):
         receipt = "astrbot-model-" + uuid4().hex
         observed = []
         parse_failed = False
         verified_refusal = False
         transcript = None
+        native_stream = None
+        base_client = None
         response = None
+        response_format_downgraded = False
+        reasoning_keys = ()
         diagnostics = ResponseDiagnostics()
         try:
             wire = build_wire(envelope, model_name=envelope.model_override or self.model)
-            logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%s",
-                         self.provider_id, wire.output_format, _developer_content(wire.messages),
-                         _developer_content(wire.tools))
+            if logger.isEnabledFor(DEBUG):
+                if self.kind == "compat":
+                    logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%s",
+                                 self.provider_id, wire.output_format, _developer_content(wire.messages),
+                                 _developer_content(wire.tools))
+                else:
+                    logger.debug("[CompanionV2][开发者追踪] 模型提示词组装 provider=%s output_format=%s messages=%s tools=%d",
+                                 self.provider_id, wire.output_format, _developer_messages_summary(wire.messages),
+                                 len(wire.tools))
             self._estimate(envelope, wire)
             await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
                                           envelope.original.host_role_instruction)
             self._current()
             native = copy(self.native)
             native.provider_config = deepcopy(self.config)
+            self._align_native_timeout(native, envelope.provider_timeout_seconds)
+            has_orig_anth_thinking = self.is_anthropic and hasattr(native, "thinking_config")
+            orig_anth_thinking = deepcopy(getattr(native, "thinking_config", None)) if has_orig_anth_thinking else None
+            if envelope.original.streaming is not None:
+                streaming = envelope.original.streaming
+            elif envelope.keepalive_streaming is False and envelope.original.output_format != "conversation":
+                streaming = False
+            elif envelope.keepalive_streaming is True and not self.streaming:
+                streaming = self._can_stream_native(native)
+            else:
+                streaming = self.streaming
+
+            def _build_incremental_prefix_handler():
+                if not (envelope.on_reply_prefix is not None
+                        and envelope.original.output_format == "conversation"
+                        and envelope.original.streaming_mode == "incremental"):
+                    return None
+                from .reply_stream import OrderedReplyStream
+                reply_stream = OrderedReplyStream(wire)
+
+                async def on_content(fragment):
+                    draft = reply_stream.feed(fragment)
+                    if draft is not None and (envelope.reply_prefix_ready is None or envelope.reply_prefix_ready(draft)):
+                        self._current()
+                        await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
+                                                      envelope.original.host_role_instruction)
+                        await envelope.on_reply_prefix(draft)
+                return on_content
+
             if self.kind == "compat":
-                # Providers that expose only AstrBot's public text_chat surface
-                # (for example plugin-provided MiMo/relay classes) still work
-                # for one-shot tasks.  V2 cannot own their tool loop, so the
-                # local capability set omits tools; the prompt and decoder are
-                # the same as every other transport.
-                response = await native.text_chat(prompt=None,
-                    contexts=deepcopy(wire.messages),
-                    model=envelope.model_override or self.model,
-                    request_max_retries=1)
+                response_format_downgraded = envelope.original.response_format != "text"
+                # Providers that expose only AstrBot's public text_chat /
+                # text_chat_stream surface (for example plugin-provided
+                # MiMo/relay classes) still work for one-shot tasks.  V2 cannot
+                # own their tool loop, so the local capability set omits tools;
+                # the prompt and decoder are the same as every other transport.
+                compat_model = envelope.model_override or self.model
+                if streaming and callable(getattr(native, "text_chat_stream", None)):
+                    native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
+                    try:
+                        response = await native_stream.query(
+                            native,
+                            {"model": compat_model, "messages": deepcopy(wire.messages)},
+                            None,
+                            fallback_contexts=deepcopy(wire.messages),
+                            compat=True,
+                        )
+                    except NotImplementedError:
+                        if native_stream.emitted:
+                            raise
+                        logger.info("[CompanionV2] Compat 模型不支持流式接口，自动回退非流式 provider=%s",
+                                    self.provider_id)
+                        native_stream = None
+                        response = await native.text_chat(prompt=None,
+                            contexts=deepcopy(wire.messages),
+                            model=compat_model,
+                            request_max_retries=1)
+                    except Exception as error:
+                        if (not _is_empty_model_output_error(error)
+                                or native_stream.visible_chars > 0
+                                or native_stream.on_content_called):
+                            raise
+                        logger.warning(
+                            "[CompanionV2] Compat 流式触发 EmptyModelOutputError（零可见输出），执行单次非流式重试 "
+                            "provider=%s output_format=%s",
+                            self.provider_id, wire.output_format,
+                        )
+                        native_stream = None
+                        response = await native.text_chat(prompt=None,
+                            contexts=deepcopy(wire.messages),
+                            model=compat_model,
+                            request_max_retries=1)
+                else:
+                    response = await native.text_chat(prompt=None,
+                        contexts=deepcopy(wire.messages),
+                        model=compat_model,
+                        request_max_retries=1)
                 if response is None:
                     raise ValueError("compat provider returned no result")
                 observed.append(response)
                 diagnostics = observe_completion(response)
                 verified_refusal = explicit_refusal(response)
-                usage = self._usage(response)
-                receipt = self._receipt(response, receipt)
+                raw_compat = (
+                    native_stream.usage_receipt
+                    if (native_stream is not None and native_stream.usage_receipt
+                        and getattr(response, "usage", None) is None)
+                    else response
+                )
+                usage = self._usage(raw_compat)
+                receipt = self._receipt(raw_compat, receipt)
                 self._current()
                 await self.bridge.verify_role(envelope.original.event.scope,
                     envelope.original.role_binding, envelope.original.host_role_instruction)
                 if wire.output_format == "memory_reflection":
                     return ProviderResponse("generated", captured_output=capture(response),
                         usage=usage, receipt_ref=receipt,
-                        diagnostics=replace(diagnostics, parse_state="captured"))
+                        diagnostics=replace(diagnostics, parse_state="captured"),
+                        response_format_downgraded=response_format_downgraded)
                 if verified_refusal:
                     return ProviderResponse("generated",
                         captured_output=CapturedModelOutput("", "refusal"), usage=usage,
-                        receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"))
-                draft, calls = decode_response(response, wire)
+                        receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="refusal"),
+                        response_format_downgraded=response_format_downgraded)
+                draft, calls, salvaged_plain = _decode_with_controlled_fallback(
+                    response, wire, envelope, diagnostics, verified_refusal=verified_refusal,
+                )
                 return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
-                    receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
-                        visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                    receipt_ref=receipt, diagnostics=replace(diagnostics,
+                        parse_state=_wire_parse_state(response, wire, draft, calls, salvaged_plain_text=salvaged_plain),
+                        visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                    response_format_downgraded=response_format_downgraded)
             if self.kind in ("openai", "openai_responses"):
-                native.client = self.client.with_options(max_retries=0)
-                if native.client.max_retries != 0:
-                    raise ValueError("client retry layer could not be disabled")
+                native.client = self._configure_openai_client(envelope.provider_timeout_seconds)
                 native.client = _DeveloperRequestTrace(native.client, self.provider_id,
                     getattr(envelope.original.event, "event_id",
                             getattr(envelope.original.event, "request_id", "unknown"))).client_view()
-            streaming = self.streaming if envelope.original.streaming is None else envelope.original.streaming
-            if self.kind != "openai":
-                streaming = False
-            if streaming and envelope.original.output_format == "conversation":
+                base_client = native.client
+            if streaming and self.kind == "openai":
                 if not callable(getattr(native, "_query_stream", None)):
                     raise ValueError("native streaming transport is unavailable")
-                on_content = None
-                if envelope.on_reply_prefix is not None and envelope.original.streaming_mode == "incremental":
-                    from .reply_stream import OrderedReplyStream
-                    reply_stream = OrderedReplyStream(wire)
-
-                    async def on_content(fragment):
-                        draft = reply_stream.feed(fragment)
-                        if draft is not None and (envelope.reply_prefix_ready is None or envelope.reply_prefix_ready(draft)):
-                            self._current()
-                            await self.bridge.verify_role(envelope.original.event.scope, envelope.original.role_binding,
-                                                          envelope.original.host_role_instruction)
-                            await envelope.on_reply_prefix(draft)
-                transcript = StreamTranscript(native.client, on_content)
+                transcript = StreamTranscript(native.client, _build_incremental_prefix_handler())
+            elif streaming and self.kind in ("gemini", "openai_responses", "native"):
+                if (callable(getattr(native, "_query_stream", None))
+                        or callable(getattr(native, "text_chat_stream", None))):
+                    native_stream = NativeStreamAccumulator(_build_incremental_prefix_handler())
             tool_specs = [self.function_tool_type(**t, handler=None) for t in wire.tools]
             structured_tool = None
             if (self.is_anthropic and wire.output_format not in ("conversation", "memory_reflection")
@@ -891,8 +1361,9 @@ class AstrBotTextProvider:
                 # Retain actual usage even if the host parser rejects an empty/filtered result.
                 nonlocal parse_failed, verified_refusal, diagnostics
                 observed.append(completion)
-                logger.debug("[CompanionV2][开发者追踪] 原生解析输入 provider=%s response=%s",
-                             self.provider_id, _developer_completion(completion))
+                if logger.isEnabledFor(DEBUG):
+                    logger.debug("[CompanionV2][开发者追踪] 原生解析输入 provider=%s response=%s",
+                                 self.provider_id, _developer_completion(completion))
                 diagnostics = observe_completion(completion)
                 if transcript is not None:
                     try:
@@ -908,10 +1379,13 @@ class AstrBotTextProvider:
                     return completion
                 try:
                     parsed = await self.provider_type._parse_openai_completion(native, completion, offered)
+                    parsed_text = getattr(parsed, "completion_text", None)
                     diagnostics = replace(diagnostics, parse_state="native_parsed",
-                        parsed=ResponseTextSummary.from_text(getattr(parsed, "completion_text", None)))
-                    logger.debug("[CompanionV2][开发者追踪] 原生解析结果 provider=%s completion_text=%r diagnostics=%s",
-                                 self.provider_id, getattr(parsed, "completion_text", None), diagnostics.to_record())
+                        parsed=ResponseTextSummary.from_text(parsed_text),
+                        wire_shape=classify_wire_shape(parsed_text) or diagnostics.wire_shape)
+                    if logger.isEnabledFor(DEBUG):
+                        logger.debug("[CompanionV2][开发者追踪] 原生解析结果 provider=%s completion_text=%r diagnostics=%s",
+                                     self.provider_id, getattr(parsed, "completion_text", None), diagnostics.to_record())
                     return parsed
                 except Exception as error:
                     parse_failed = True
@@ -929,8 +1403,18 @@ class AstrBotTextProvider:
                     async def keep_original_images(contexts):
                         return deepcopy(contexts)
                     native._materialize_context_image_parts = keep_original_images
+                from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+                target_model = envelope.model_override or self.model
+                effective_output_tokens = adapt_aux_llm_output_tokens(
+                    envelope.max_output_tokens,
+                    self,
+                    model_name=target_model,
+                    reasoning_policy=envelope.reasoning_policy,
+                    thinking_output_cap=envelope.thinking_output_cap,
+                )
                 payload, _ = await native._prepare_chat_payload(prompt=None, contexts=deepcopy(wire.messages),
-                                                              model=envelope.model_override or self.model)
+                                                              model=target_model)
                 if self.kind == "openai_responses":
                     lossy = _unsupported_media(wire.messages)
                     if lossy:
@@ -943,20 +1427,39 @@ class AstrBotTextProvider:
                         raise ValueError("native Responses preparation returned no input")
                     if _responses_image_urls(input_items) != _chat_image_urls(wire.messages):
                         raise ValueError("native preparation changed original images or their coverage and attribution")
-                    payload["max_output_tokens"] = envelope.max_output_tokens
+                    payload["max_output_tokens"] = effective_output_tokens
                 else:
                     if envelope.original.images or envelope.original.audios or envelope.original.videos:
                         def image_materials(messages):
                             return [message for message in messages if isinstance(message.get("content"), list)]
                         if image_materials(payload["messages"]) != image_materials(wire.messages):
                             raise ValueError("native preparation changed original images or their coverage and attribution")
-                    payload[self.output_key] = envelope.max_output_tokens
+                    payload[self.output_key] = effective_output_tokens
+                # 后台结构化任务锁 0 换取解析稳定性；对话用模型页设置的温度，
+                # 留空则不写这个键（沿用 provider 默认）。
+                temperature = self._request_temperature(envelope.original.output_format)
+                if temperature is not None:
+                    payload["temperature"] = temperature
             else:
+                from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+                target_model = envelope.model_override or self.model
+                effective_output_tokens = adapt_aux_llm_output_tokens(
+                    envelope.max_output_tokens,
+                    self,
+                    model_name=target_model,
+                    reasoning_policy=envelope.reasoning_policy,
+                    thinking_output_cap=envelope.thinking_output_cap,
+                )
                 # 原生 Gemini 接受 OpenAI 形状的 messages，由宿主转换为 generate_content；
                 # 输出上限使用 Gemini 认得的 max_tokens。
-                payload = {"model": envelope.model_override or self.model,
+                payload = {"model": target_model,
                            "messages": deepcopy(_gemini_messages(wire.messages)),
-                           "max_tokens": envelope.max_output_tokens}
+                           "max_tokens": effective_output_tokens}
+                # 同上：后台结构化任务锁 0，对话不写这个键时沿用 provider 默认。
+                temperature = self._request_temperature(envelope.original.output_format)
+                if temperature is not None:
+                    payload["temperature"] = temperature
             gemini_json_mime = None
             if self.kind == "openai_responses":
                 text_format = responses_text_format(envelope.original)
@@ -972,6 +1475,10 @@ class AstrBotTextProvider:
                     # tools are attached to this turn.
                     gemini_json_mime = "application/json"
                     payload["response_mime_type"] = gemini_json_mime
+                    if envelope.original.response_format == "json_schema":
+                        response_format_downgraded = True
+                elif structured is not None and structured_tool is None:
+                    response_format_downgraded = True
             if gemini_json_mime is not None:
                 prepare_config = getattr(native, "_prepare_query_config", None)
                 if callable(prepare_config):
@@ -988,8 +1495,70 @@ class AstrBotTextProvider:
                     native._prepare_query_config = _prepare_query_config_with_json_mime
             if structured_tool is not None:
                 payload["tool_choice"] = {"type": "tool", "name": structured_tool}
-            logger.debug("[CompanionV2][开发者追踪] 实际模型请求 provider=%s model=%s payload=%s",
-                         self.provider_id, payload.get("model", self.model), _developer_payload(payload))
+            reasoning_overrides = self._reasoning_overrides(
+                payload.get("model", envelope.model_override or self.model),
+                envelope.reasoning_policy,
+                max_output_tokens=envelope.max_output_tokens,
+            )
+            reasoning_state = {"active": False}
+            if reasoning_overrides:
+                self._apply_native_reasoning_config(native, reasoning_overrides)
+                injected = []
+                for key, value in reasoning_overrides.items():
+                    if key not in payload:
+                        payload[key] = value
+                        injected.append(key)
+                reasoning_keys = tuple(injected)
+                reasoning_state["active"] = True
+                if self.kind == "gemini":
+                    prepare_config = getattr(native, "_prepare_query_config", None)
+                    if callable(prepare_config):
+                        async def _prepare_query_config_with_reasoning(
+                            *args,
+                            _orig=prepare_config,
+                            _overrides=dict(reasoning_overrides),
+                            _state=reasoning_state,
+                            **kwargs,
+                        ):
+                            config = _orig(*args, **kwargs)
+                            if isawaitable(config):
+                                config = await config
+                            if not _state["active"] or config is None or not hasattr(config, "thinking_config"):
+                                return config
+                            try:
+                                from google.genai import types as genai_types
+                            except Exception:
+                                genai_types = None
+                            if "reasoning_effort" in _overrides:
+                                level = str(_overrides["reasoning_effort"]).strip().upper()
+                                if genai_types is not None and hasattr(genai_types, "ThinkingConfig"):
+                                    lvl_val = (
+                                        genai_types.ThinkingLevel(level)
+                                        if hasattr(genai_types, "ThinkingLevel")
+                                        else level
+                                    )
+                                    config.thinking_config = genai_types.ThinkingConfig(thinking_level=lvl_val)
+                                else:
+                                    config.thinking_config = {"thinking_level": level}
+                            elif "thinking_budget" in _overrides:
+                                budget = int(_overrides["thinking_budget"])
+                                if genai_types is not None and hasattr(genai_types, "ThinkingConfig"):
+                                    config.thinking_config = genai_types.ThinkingConfig(thinking_budget=budget)
+                                else:
+                                    config.thinking_config = {"thinking_budget": budget}
+                            return config
+                        native._prepare_query_config = _prepare_query_config_with_reasoning
+            if logger.isEnabledFor(DEBUG):
+                if self.kind in ("openai", "openai_responses"):
+                    req_items = payload.get("input") if self.kind == "openai_responses" else payload.get("messages")
+                    logger.debug(
+                        "[CompanionV2][开发者追踪] 实际模型请求 provider=%s kind=%s model=%s summary=%s keys=%s reasoning_keys=%s",
+                        self.provider_id, self.kind, payload.get("model", self.model),
+                        _developer_messages_summary(req_items), sorted(payload.keys()), reasoning_keys,
+                    )
+                else:
+                    logger.debug("[CompanionV2][开发者追踪] 实际模型请求 provider=%s model=%s payload=%s",
+                                 self.provider_id, payload.get("model", self.model), _developer_payload(payload))
             self._current()
             if envelope.before_dispatch is None:
                 raise ValueError("native model dispatch requires the live owner's fence")
@@ -1018,38 +1587,141 @@ class AstrBotTextProvider:
                                     diagnostics=diagnostics)
         failure = ModelFailure.TRANSPORT
         async def dispatch_once():
-            return (await transcript.query(native, payload, tools) if transcript is not None
-                    else await native._query(payload, tools, request_max_retries=1))
+            nonlocal transcript, native_stream
+            # Pass a shallow copy of top-level keys because stock AstrBot _query/_query_stream
+            # pops non-default keys out of ``payloads`` into ``extra_body`` in place.
+            request_payload = dict(payload)
+            if transcript is not None:
+                try:
+                    return await transcript.query(native, request_payload, tools)
+                except NotImplementedError:
+                    if transcript.stream is not None or transcript.chunks > 0:
+                        raise
+                    logger.info("[CompanionV2] OpenAI 模型不支持流式接口，自动回退非流式 provider=%s",
+                                self.provider_id)
+                    transcript = None
+                    if base_client is not None:
+                        native.client = base_client
+                    return await native._query(dict(payload), tools, request_max_retries=1)
+            if native_stream is not None:
+                try:
+                    return await native_stream.query(
+                        native, request_payload, tools,
+                        fallback_contexts=deepcopy(wire.messages),
+                    )
+                except NotImplementedError:
+                    if native_stream.emitted:
+                        raise
+                    logger.info("[CompanionV2] 模型不支持流式接口，自动回退非流式 provider=%s kind=%s",
+                                self.provider_id, self.kind)
+                    native_stream = None
+                    return await native._query(dict(payload), tools, request_max_retries=1)
+            return await native._query(request_payload, tools, request_max_retries=1)
         try:
-            try:
-                response = await dispatch_once()
-            except Exception as error:
-                # A relay or native SDK may reject the OpenAI-only field even
-                # when its provider class looks OpenAI-compatible.  The error
-                # happens before generation, so one retry without the field is
-                # safe; the prompt still requires JSON and the decoder accepts
-                # a fenced object.
-                if "response_format" in payload and self._response_format_unsupported(error):
-                    logger.info("[CompanionV2] 模型协议不接受 response_format，降级重试 provider=%s error_type=%s",
-                                self.provider_id, type(error).__name__)
-                    payload.pop("response_format", None)
+            reasoning_downgraded = False
+            format_downgraded_retry = False
+            empty_stream_nonstream_retried = False
+            while True:
+                try:
                     response = await dispatch_once()
-                elif "response_mime_type" in payload and self._response_format_unsupported(error):
-                    logger.info("[CompanionV2] 模型协议不接受 response_mime_type，降级重试 provider=%s error_type=%s",
-                                self.provider_id, type(error).__name__)
-                    payload.pop("response_mime_type", None)
-                    response = await dispatch_once()
-                else:
+                    break
+                except Exception as error:
+                    is_empty_stream_error = _is_empty_model_output_error(error)
+                    stream_visible_sent = bool(
+                        (transcript is not None and (
+                            transcript.visible_chars > 0
+                            or transcript.on_content_called
+                            or bool(transcript.calls)
+                        ))
+                        or (native_stream is not None and (
+                            native_stream.visible_chars > 0
+                            or native_stream.on_content_called
+                        ))
+                    )
+                    if (is_empty_stream_error
+                            and not empty_stream_nonstream_retried
+                            and not stream_visible_sent
+                            and (transcript is not None or native_stream is not None)):
+                        logger.warning(
+                            "[CompanionV2] 流式请求触发 EmptyModelOutputError（零可见输出），执行单次非流式重试 "
+                            "provider=%s kind=%s output_format=%s",
+                            self.provider_id, self.kind, wire.output_format,
+                        )
+                        empty_stream_nonstream_retried = True
+                        transcript = None
+                        native_stream = None
+                        if base_client is not None:
+                            native.client = base_client
+                        observed.clear()
+                        continue
+                    stream_active = bool(
+                        (transcript is not None and (transcript.stream is not None or transcript.chunks > 0))
+                        or (native_stream is not None and native_stream.emitted)
+                    )
+                    if stream_active:
+                        raise
+                    # A relay or native SDK may reject optional structured-output or
+                    # reasoning-control fields before generation begins. Allow at most
+                    # one downgrade retry per field class so requests remain bounded.
+                    if (not format_downgraded_retry and "response_format" in payload
+                            and self._response_format_unsupported(error)):
+                        logger.info("[CompanionV2] 模型协议不接受 response_format，降级重试 provider=%s error_type=%s",
+                                    self.provider_id, type(error).__name__)
+                        payload.pop("response_format", None)
+                        response_format_downgraded = True
+                        format_downgraded_retry = True
+                        if transcript is not None and transcript.stream is None:
+                            transcript = StreamTranscript(transcript.client, transcript.on_content)
+                        if native_stream is not None and not native_stream.emitted:
+                            native_stream = NativeStreamAccumulator(native_stream.on_content)
+                        continue
+                    if (not format_downgraded_retry and "response_mime_type" in payload
+                            and self._response_format_unsupported(error)):
+                        logger.info("[CompanionV2] 模型协议不接受 response_mime_type，降级重试 provider=%s error_type=%s",
+                                    self.provider_id, type(error).__name__)
+                        payload.pop("response_mime_type", None)
+                        response_format_downgraded = True
+                        format_downgraded_retry = True
+                        if native_stream is not None and not native_stream.emitted:
+                            native_stream = NativeStreamAccumulator(native_stream.on_content)
+                        continue
+                    if (not reasoning_downgraded and reasoning_keys
+                            and self._reasoning_param_unsupported(error, reasoning_keys)):
+                        logger.info("[CompanionV2] 模型协议不接受思考预算参数，降级重试 provider=%s keys=%s error_type=%s",
+                                    self.provider_id, ",".join(reasoning_keys), type(error).__name__)
+                        for key in reasoning_keys:
+                            payload.pop(key, None)
+                        reasoning_keys = ()
+                        reasoning_state["active"] = False
+                        native.provider_config = deepcopy(self.config)
+                        self._align_native_timeout(native, envelope.provider_timeout_seconds)
+                        if has_orig_anth_thinking:
+                            native.thinking_config = deepcopy(orig_anth_thinking)
+                        reasoning_downgraded = True
+                        if transcript is not None and transcript.stream is None:
+                            transcript = StreamTranscript(transcript.client, transcript.on_content)
+                        if native_stream is not None and not native_stream.emitted:
+                            native_stream = NativeStreamAccumulator(native_stream.on_content)
+                        continue
                     raise
+            if transcript is not None and transcript.first_chunk_ms is not None:
+                logger.debug("[CompanionV2][开发者追踪] SSE 首包到达 provider=%s chunks=%d first_chunk_ms=%.1f",
+                             self.provider_id, transcript.chunks, transcript.first_chunk_ms)
+            elif native_stream is not None and native_stream.first_chunk_ms is not None:
+                logger.debug("[CompanionV2][开发者追踪] SSE 首包到达 provider=%s chunks=%d first_chunk_ms=%.1f",
+                             self.provider_id, native_stream.chunks, native_stream.first_chunk_ms)
             if self.kind != "openai":
-                # Gemini 与 Responses 的 _query 都返回宿主归一化的 LLMResponse；
+                # Gemini 与 Responses 的 _query / _query_stream 都返回宿主归一化的 LLMResponse；
                 # 没有 ChatCompletion 解析钩子，直接观察该结果。
                 observed.append(response)
                 diagnostics = observe_completion(response)
                 verified_refusal = explicit_refusal(response)
-            logger.debug("[CompanionV2][开发者追踪] 模型原始回复 provider=%s response=%s",
-                         self.provider_id, _developer_completion(response))
-            raw = transcript.usage_receipt if transcript is not None and transcript.usage_receipt else (observed[-1] if observed else None)
+            if logger.isEnabledFor(DEBUG):
+                logger.debug("[CompanionV2][开发者追踪] 模型原始回复 provider=%s response=%s",
+                             self.provider_id, _developer_completion(response))
+            raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
+                   else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
+                   else (observed[-1] if observed else None))
             usage = self._usage(raw)
             receipt = self._receipt(raw, receipt)
             failure = ModelFailure.PROVIDER_RECHECK
@@ -1059,8 +1731,9 @@ class AstrBotTextProvider:
                                           envelope.original.host_role_instruction)
             failure = ModelFailure.WIRE_DECODE
             if wire.output_format == "memory_reflection":
-                logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=captured body=%s",
-                             self.provider_id, _developer_completion(observed[-1]))
+                if logger.isEnabledFor(DEBUG):
+                    logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=captured body=%s",
+                                 self.provider_id, _developer_completion(observed[-1]))
                 return ProviderResponse("generated", captured_output=capture(observed[-1]), usage=usage, receipt_ref=receipt,
                                         diagnostics=replace(diagnostics, parse_state="captured"))
             if verified_refusal:
@@ -1085,24 +1758,39 @@ class AstrBotTextProvider:
                         json.dumps(arguments[0], ensure_ascii=False, separators=(",", ":")), wire)
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
                         receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
-                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                        response_format_downgraded=response_format_downgraded)
                 if not names and isinstance(response.completion_text, str):
                     draft, calls = decode_text_response(response.completion_text, wire)
                     return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage,
-                        receipt_ref=receipt, diagnostics=replace(diagnostics, parse_state="validated",
-                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
-            draft, calls = decode_response(response, wire)
+                        receipt_ref=receipt, diagnostics=replace(diagnostics,
+                            parse_state=_wire_parse_state(response, wire, draft, calls),
+                            visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                        response_format_downgraded=response_format_downgraded)
+            draft, calls, salvaged_plain = _decode_with_controlled_fallback(
+                response, wire, envelope, diagnostics, verified_refusal=verified_refusal,
+            )
             logger.debug("[CompanionV2][开发者追踪] 模型正文处理 provider=%s stage=decoded body=%r claims=%r tool_calls=%r",
                          self.provider_id, draft.text if draft is not None else None,
                          draft.claims if draft is not None else None, calls)
             return ProviderResponse("generated", draft=draft, tool_calls=calls, usage=usage, receipt_ref=receipt,
-                diagnostics=replace(diagnostics, parse_state="tools" if calls else "validated",
-                                    visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None))
+                 diagnostics=replace(diagnostics,
+                                    parse_state=_wire_parse_state(
+                                        response, wire, draft, calls, salvaged_plain_text=salvaged_plain
+                                    ),
+                                    visible=ResponseTextSummary.from_text(draft.text) if draft is not None else None),
+                 response_format_downgraded=response_format_downgraded)
         except Exception as error:
             logger.debug("[CompanionV2][开发者追踪] 模型回复处理失败 provider=%s stage=%s error_type=%s",
                          self.provider_id, failure.value, type(error).__name__, exc_info=True)
-            raw = transcript.usage_receipt if transcript is not None and transcript.usage_receipt else (observed[-1] if observed else None)
-            native_failure = _responses_failure(error) if self.kind == "openai_responses" else None
+            raw = (transcript.usage_receipt if transcript is not None and transcript.usage_receipt
+                   else native_stream.usage_receipt if native_stream is not None and native_stream.usage_receipt
+                   else (observed[-1] if observed else None))
+            native_failure = (
+                _responses_failure(error)
+                if self.kind == "openai_responses"
+                else (ModelFailure.NATIVE_PARSE if _is_empty_model_output_error(error) else None)
+            )
             if native_failure is ModelFailure.REFUSAL:
                 try:
                     self._current()
@@ -1147,7 +1835,11 @@ class AstrBotTextProvider:
             diagnostics = replace(diagnostics, error_type=error_type,
                 error_code=task_error_code, status_code=status_code)
             status_label = status_code if status_code is not None else "unavailable"
-            if (raw is None and transcript is None
+            stream_started = bool(
+                (transcript is not None and (transcript.stream is not None or transcript.chunks > 0))
+                or (native_stream is not None and native_stream.emitted)
+            )
+            if (raw is None and not stream_started
                     and (definitely_not_sent(error) or rejected_before_generation(error))):
                 logger.warning(
                     "[CompanionV2] 模型请求确认未生成，标记为未开始 provider=%s model=%s failure=%s "
@@ -1159,12 +1851,14 @@ class AstrBotTextProvider:
             logger.warning(
                 "[CompanionV2] 模型适配器结果未知 provider=%s phase=%s failure=%s "
                 "error_type=%s task_error_code=%s status_code=%s completion_present=%s "
-                "finish_reason=%s parse_state=%s raw_chars=%s parsed_chars=%s",
+                "finish_reason=%s parse_state=%s wire_shape=%s raw_chars=%s parsed_chars=%s",
                 self.provider_id, final_failure.document()["phase"], final_failure.value,
                 type(error).__name__, task_error_code or "unavailable", status_label,
                 diagnostics.completion_present,
                 diagnostics.finish_reason, diagnostics.parse_state,
+                diagnostics.wire_shape or "unavailable",
                 diagnostics.raw.chars if diagnostics.raw is not None else "unavailable",
                 diagnostics.parsed.chars if diagnostics.parsed is not None else "unavailable")
             return ProviderResponse("unknown", usage=self._usage(raw), receipt_ref=self._receipt(raw, receipt),
-                                    failure=final_failure, diagnostics=diagnostics)
+                                    failure=final_failure, diagnostics=diagnostics,
+                                    response_format_downgraded=response_format_downgraded)

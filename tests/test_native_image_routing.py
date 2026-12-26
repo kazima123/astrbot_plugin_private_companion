@@ -53,6 +53,23 @@ class NativeImageRoutingTests(unittest.TestCase):
                 "platform": "openai", "model": model, "width": 1024, "height": 1024,
                 "base_url": "https://api.example.test/v1", "timeout_seconds": 60}
 
+    def test_postprocess_defaults_strict_save_public_and_partial_save_preservation(self):
+        current = self.api.output_configuration()
+        self.assertEqual(current["settings"]["postprocess"]["mode"], "off")
+        self.assertEqual(current["settings"]["postprocess"]["target_long_edge"], 2048)
+        saved = self.api.save_output_configuration(current["revision"], {
+            "postprocess": {"mode": "lanczos", "target_long_edge": 3072}})
+        self.assertEqual(saved["settings"]["postprocess"]["mode"], "lanczos")
+        saved = self.api.save_output_configuration(saved["revision"], {"enabled": False})
+        self.assertEqual(saved["settings"]["postprocess"]["target_long_edge"], 3072)
+        projected = self.api.save_output_configuration(saved["revision"], saved["settings"])
+        self.assertEqual(projected["revision"], saved["revision"])
+        self.assertEqual(self.api.companion_v2_native().owner.backend.config["postprocess"]["mode"], "lanczos")
+        for invalid in ({"mode": "AI"}, {"target_long_edge": 4097}, {"timeout_seconds": True},
+                        {"argv": ["bad"]}, {"model": "custom"}, {"mode": "ncnn"}):
+            with self.subTest(invalid=invalid), self.assertRaises(NativeImageError):
+                self.api.save_output_configuration(projected["revision"], {"postprocess": invalid})
+
     def test_legacy_image_configuration_gets_independent_default_queues(self):
         plugin = NS(config={"native_v2": {"output": {
             "enabled": True, "backend": "auto", "endpoints": [{"id": "legacy"}],
@@ -98,12 +115,12 @@ class NativeImageRoutingTests(unittest.TestCase):
             })
 
     def test_unadapted_platform_can_be_saved_but_cannot_claim_an_active_route(self):
-        endpoint = {**self.endpoint("primary", "image-v1"), "platform": "modelscope"}
+        endpoint = {**self.endpoint("primary", "image-v1"), "platform": "gemini"}
         current = self.api.output_configuration()
         saved = self.api.save_output_configuration(current["revision"], {
             "enabled": False, "backend": "online_api", "endpoints": [endpoint],
         })
-        self.assertEqual(saved["settings"]["endpoints"][0]["platform"], "modelscope")
+        self.assertEqual(saved["settings"]["endpoints"][0]["platform"], "gemini")
         with self.assertRaises(NativeImageError) as error:
             self.api.save_output_configuration(saved["revision"], {"enabled": True})
         self.assertEqual(error.exception.code, "native_endpoint_unconfigured")
@@ -180,6 +197,21 @@ class NativeImageRoutingTests(unittest.TestCase):
         self.assertEqual(backend._request_options("https://images.example.test/result.png"),
                          {"proxy": "http://127.0.0.1:7890"})
 
+    def test_gateway_proxy_preference_survives_partial_configuration_updates(self):
+        current = self.api.output_configuration()
+        saved = self.api.save_output_configuration(current["revision"], {
+            "network": {"proxy_api_requests": True, "use_environment_proxy": True},
+        })
+        self.assertTrue(saved["settings"]["network"]["proxy_api_requests"])
+        updated = self.api.save_output_configuration(saved["revision"], {
+            "network": {"use_environment_proxy": False},
+        })
+        self.assertTrue(updated["settings"]["network"]["proxy_api_requests"])
+        reset = self.api.save_output_configuration(updated["revision"], {
+            "network": {"proxy_api_requests": False},
+        })
+        self.assertFalse(reset["settings"]["network"].get("proxy_api_requests", False))
+
     def test_comfyui_http_timeout_uses_saved_configuration(self):
         import asyncio
 
@@ -225,8 +257,38 @@ class NativeImageRoutingTests(unittest.TestCase):
         self.assertEqual(failure.exception.code, "native_workflow_mapping_invalid")
         self.assertIn("height 指向不存在或不影响输出的输入", failure.exception.diagnostics[0]["detail"])
         self.assertFalse(failure.exception.unconfirmed)
-        http.assert_awaited_once_with("GET", "/object_info")
+        requested_paths = sorted(call.args[1] for call in http.await_args_list)
+        self.assertEqual(requested_paths, ["/object_info/Prompt", "/object_info/RandomNoise", "/object_info/Save"])
         dispatch.assert_not_awaited()
+
+    def test_comfyui_fills_mapped_seeds_and_honors_fixed_values(self):
+        config = self.comfyui_config()
+        definitions = {"Prompt": {"input": {"required": {"text": ["STRING"]}}},
+                       "RandomNoise": {}, "Save": {"output_node": True}}
+        output = OutputRoutingBackend({"enabled": True, "backend": "comfyui", "comfyui": config},
+                                      Path(self.temporary.name))
+
+        async def submit(workflow, _output_node):
+            return str(workflow["2"]["inputs"]["noise_seed"])
+
+        with (patch.object(GuardedClient, "request", AsyncMock(return_value=definitions)),
+              patch.object(GuardedClient, "submit_comfy", AsyncMock(side_effect=submit)),
+              patch("astrbot_host.native_extensions.image_native.image_native_client.getrandbits",
+                    side_effect=[675, 676]) as random_seed):
+            for index, (parameters, expected) in enumerate((({}, "675"), ({"seed": -1}, "676"),
+                                                           ({"seed": 777}, "777"))):
+                key = f"seed-test-{index}"
+                request = ImageInvocation("scope", key, key, "origin", "generate", "测试",
+                                          parameters=parameters)
+                result = asyncio.run(output.execute(request, (), AsyncMock()))
+                self.assertEqual(result.locator["task_id"], expected)
+            self.assertEqual(random_seed.call_count, 2)
+            config["workflows"]["generate"]["mapping"]["fields"]["seed_stage"]["mode"] = "preserve"
+            preserve = OutputRoutingBackend({"enabled": True, "backend": "comfyui", "comfyui": config},
+                                            Path(self.temporary.name))
+            request = ImageInvocation("scope", "preserve", "preserve", "origin", "generate", "测试")
+            result = asyncio.run(preserve.execute(request, (), AsyncMock()))
+            self.assertEqual(result.locator["task_id"], "231")
 
     def test_sd_webui_uses_generate_and_edit_parameter_overrides(self):
         backend = NativeTransportBackend("sd_webui", {
@@ -320,13 +382,19 @@ class NativeImageRoutingTests(unittest.TestCase):
 
         for url, expected, operations in (
             ("https://dashscope.aliyuncs.com/api/v1", "bailian", ("generate",)),
-            ("https://api-inference.modelscope.cn/v1", "modelscope", ()),
+            ("https://api-inference.modelscope.cn/v1", "modelscope", ("generate",)),
             ("https://generativelanguage.googleapis.com/v1beta", "gemini", ()),
         ):
             with self.subTest(url=url):
                 endpoint = {**self.endpoint("primary", "image-v1"), "platform": "auto", "base_url": url}
                 self.assertEqual(resolve_platform(endpoint), expected)
                 self.assertEqual(OnlineImageBackend(endpoint).operations, operations)
+
+    def test_openai_images_exclusions_are_merged_into_supported_prompt(self):
+        from astrbot_host.native_extensions.image_native.output_routing import _prompt_with_exclusions
+        final = _prompt_with_exclusions("portrait", "watermark, extra fingers")
+        self.assertEqual(final, "portrait\nAvoid: watermark, extra fingers")
+        self.assertNotIn("negative_prompt", {"prompt": final})
 
     def test_dashscope_root_routes_to_native_multimodal_and_compatible_path_stays_openai(self):
         from astrbot_host.native_extensions.image_native.output_routing import (

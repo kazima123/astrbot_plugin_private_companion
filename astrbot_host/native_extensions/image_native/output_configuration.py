@@ -5,10 +5,12 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import re
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .types import MAX_REFERENCE_IMAGES, NativeImageError, fingerprint
+from .local_upscale import configuration as postprocess_configuration
 
 LOGGER = logging.getLogger(__name__)
 
@@ -51,6 +53,39 @@ LOCAL_ROUTES = {"comfyui", "sd_webui", "nai"}
 # budget and 1800s is the documented maximum an endpoint may configure.
 DEFAULT_TASK_TIMEOUT_SECONDS = 300
 MAX_TASK_TIMEOUT_SECONDS = 1800
+COMFYUI_IDLE_UNLOAD_DEFAULT = 0
+COMFYUI_IDLE_UNLOAD_MIN = 60
+COMFYUI_IDLE_UNLOAD_MAX = 3600
+MINIMAX_H3_MODELS = ("MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed")
+MINIMAX_H3_TIMEOUT_SECONDS = 600
+
+
+def normalize_comfyui_idle_unload_seconds(value, *, strict: bool = True) -> int:
+    """Validate ``native_v2.output.comfyui.idle_unload_seconds``.
+
+    ``0`` disables idle VRAM release (100% backward compatible).  When enabled,
+    only integer waits within ``[60, 3600]`` seconds are accepted.
+    """
+    if value is None:
+        return COMFYUI_IDLE_UNLOAD_DEFAULT
+    if type(value) is int and (
+        value == COMFYUI_IDLE_UNLOAD_DEFAULT
+        or COMFYUI_IDLE_UNLOAD_MIN <= value <= COMFYUI_IDLE_UNLOAD_MAX
+    ):
+        return value
+    if strict:
+        raise NativeImageError("comfyui_idle_unload_invalid")
+    return COMFYUI_IDLE_UNLOAD_DEFAULT
+
+
+def uses_minimax_h3(endpoint) -> bool:
+    return (endpoint.get("platform", "auto") in ("auto", "minimax")
+            and endpoint.get("model") in MINIMAX_H3_MODELS)
+
+
+def endpoint_timeout_seconds(endpoint, default=180) -> int:
+    seconds = _configured_timeout(endpoint.get("timeout_seconds")) or default
+    return max(seconds, MINIMAX_H3_TIMEOUT_SECONDS) if uses_minimax_h3(endpoint) else seconds
 
 
 def task_timeout_seconds(config) -> int:
@@ -67,7 +102,7 @@ def task_timeout_seconds(config) -> int:
     budget = DEFAULT_TASK_TIMEOUT_SECONDS
     for endpoint in config.get("endpoints") or ():
         if isinstance(endpoint, dict) and endpoint.get("enabled") is True:
-            budget = max(budget, _configured_timeout(endpoint.get("timeout_seconds")))
+            budget = max(budget, endpoint_timeout_seconds(endpoint, default=0))
     for name in ("sd_webui", "comfyui"):
         connection = config.get(name)
         if isinstance(connection, dict) and connection.get("base_url"):
@@ -111,6 +146,15 @@ def is_xai_image_host(base) -> bool:
     return host == "x.ai" or host.endswith(".x.ai")
 
 
+def is_official_openai_image_host(base) -> bool:
+    """Whether GPT Image's server-owned response-format contract is authoritative here."""
+    try:
+        host = (urlsplit(base).hostname or "").lower()
+    except (TypeError, ValueError):
+        return False
+    return host == "api.openai.com"
+
+
 def xai_quality_capable(model) -> bool:
     """Grok Imagine accepts ``quality`` only on the 2.0 family (auto/low/medium)."""
     name = model.strip().lower() if isinstance(model, str) else ""
@@ -118,7 +162,7 @@ def xai_quality_capable(model) -> bool:
     return any(part == XAI_QUALITY_MODEL for part in segments)
 
 
-def accepted_request_fields(platform, model, *, quality="", response_format=""):
+def accepted_request_fields(platform, model, *, quality="", response_format="", base_url=""):
     """The optional request fields this exact backend/model can accept.
 
     An empty value means "omit the field and use the service default".  This is
@@ -140,18 +184,21 @@ def accepted_request_fields(platform, model, *, quality="", response_format=""):
         allowed = quality if (xai_quality_capable(model) and quality in XAI_QUALITIES) else ""
         return {"quality": allowed, "response_format": response_format}
     if image_model_family(model) == "gpt-image":
+        # Quality follows the model family, while omission of response_format
+        # is specific to OpenAI's own host. A compatible gateway can use a
+        # different default for the same model alias.
         return {"quality": quality if quality in GPT_IMAGE_QUALITIES else "",
-                "response_format": ""}
+                "response_format": "" if is_official_openai_image_host(base_url) else response_format}
     return {"quality": quality, "response_format": response_format}
 
 
 def project_endpoint_fields(endpoint) -> tuple[str, str]:
     """The effective ``(quality, response_format)`` for one saved endpoint.
 
-    Only the GPT Image family is normalized: 7.0.7's ``standard`` default and
-    its forced ``b64_json`` are rejected by that protocol.  A dall-e endpoint
-    (or any model this release cannot classify) keeps the saved choice exactly,
-    so a deliberate legacy ``standard`` is never rewritten for the wrong model.
+    GPT Image quality normalization follows the model. Its official OpenAI
+    endpoint also omits ``response_format``. Compatible gateways retain an
+    explicitly selected format because they can use different wire defaults.
+    A dall-e endpoint or unclassified model keeps its saved choices.
     """
     if not isinstance(endpoint, dict):
         return "", ""
@@ -162,7 +209,8 @@ def project_endpoint_fields(endpoint) -> tuple[str, str]:
                        and response_format in RESPONSE_FORMATS else "")
     if image_model_family(endpoint.get("model")) == "gpt-image":
         accepted = accepted_request_fields(endpoint.get("platform"), endpoint.get("model"),
-                                           quality=quality, response_format=response_format)
+                                           quality=quality, response_format=response_format,
+                                           base_url=endpoint.get("base_url", ""))
         return accepted["quality"], accepted["response_format"]
     return quality, response_format
 
@@ -174,7 +222,9 @@ def has_legacy_protocol_defaults(endpoint) -> bool:
     ``standard``/``b64_json`` is not sent; it is never persisted (the next save
     stores the normalized values).
     """
-    if not isinstance(endpoint, dict) or image_model_family(endpoint.get("model")) != "gpt-image":
+    if (not isinstance(endpoint, dict)
+            or image_model_family(endpoint.get("model")) != "gpt-image"
+            or not is_official_openai_image_host(endpoint.get("base_url", ""))):
         return False
     quality, response_format = project_endpoint_fields(endpoint)
     return (quality != endpoint.get("quality", "")
@@ -264,6 +314,12 @@ def settings(plugin):
         result.setdefault("legacy_backend", "")
         result.setdefault("legacy_options", {})
         result.setdefault("network", {})
+        result["postprocess"] = postprocess_configuration(result.get("postprocess"))
+        comfyui = result.get("comfyui")
+        if isinstance(comfyui, dict):
+            comfyui["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                comfyui.get("idle_unload_seconds"), strict=False,
+            )
         for endpoint in result.get("endpoints", []):
             if isinstance(endpoint, dict):
                 # 7.1.x saved xAI as an ordinary OpenAI-compatible endpoint.
@@ -282,14 +338,19 @@ def settings(plugin):
                 endpoint.setdefault("max_reference_images", MAX_REFERENCE_IMAGES)
                 endpoint.setdefault("size_label", f"{endpoint.get('width', 1024)}x{endpoint.get('height', 1024)}")
         result["operation_routes"] = _stored_operation_routes(result)
+        result["content_policy_fallback"] = result.get("content_policy_fallback") is True
         return result
     connection = copy.deepcopy(native.get("connection", {}))
     result = {"enabled": native.get("enabled") is True,
               "backend": native.get("backend", "sd_webui"), "endpoints": [],
               "legacy_backend": "",
-              "legacy_options": {}, "network": {},
+              "legacy_options": {}, "network": {}, "postprocess": postprocess_configuration(),
+              "content_policy_fallback": False,
               "sd_webui": connection if native.get("backend") != "comfyui" else {},
-              "comfyui": connection if native.get("backend") == "comfyui" else {}}
+              "comfyui": ({**connection, "idle_unload_seconds": normalize_comfyui_idle_unload_seconds(
+                  connection.get("idle_unload_seconds"), strict=False)}
+                  if native.get("backend") == "comfyui"
+                  else {"idle_unload_seconds": COMFYUI_IDLE_UNLOAD_DEFAULT})}
     result["operation_routes"] = _default_operation_routes(result)
     return result
 
@@ -301,6 +362,24 @@ def _revision_source(value):
     return source
 
 
+def _mask_api_key(value):
+    """Return a non-reversible masked key hint (never plaintext)."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    if len(raw) < 4:
+        return "••••"
+    if len(raw) < 8:
+        return f"••••{raw[-2:]}"
+    tail = raw[-4:]
+    if len(raw) >= 12:
+        for sep in ("-", "_"):
+            idx = raw.find(sep)
+            if 2 <= idx <= 4 and raw[:idx].isalpha():
+                return f"{raw[:idx + 1]}••••{tail}"
+    return f"••••{tail}"
+
+
 def public_configuration(plugin):
     source = settings(plugin)
     result = copy.deepcopy(source)
@@ -308,12 +387,16 @@ def public_configuration(plugin):
         headers = item.pop("custom_headers", None)
         item["custom_headers_set"] = bool(headers)
         item["custom_header_names"] = sorted(headers) if isinstance(headers, dict) else []
-        item["api_key_set"] = bool(item.pop("api_key", ""))
+        raw_key = item.pop("api_key", "")
+        item["api_key_set"] = bool(raw_key)
+        item["api_key_hint"] = _mask_api_key(raw_key)
     # Local backends do not have endpoint-level custom headers.  Projecting
     # those display-only endpoint fields here makes an unmodified public
     # configuration fail its own save validation when the page sends it back.
     for item in (result.get("sd_webui", {}), result.get("comfyui", {})):
-        item["api_key_set"] = bool(item.pop("api_key", ""))
+        raw_key = item.pop("api_key", "")
+        item["api_key_set"] = bool(raw_key)
+        item["api_key_hint"] = _mask_api_key(raw_key)
     network = result.setdefault("network", {})
     network["download_proxy_set"] = bool(network.pop("download_proxy", ""))
     provider = getattr(plugin, "_native_v2_provider", None)
@@ -321,21 +404,25 @@ def public_configuration(plugin):
     nai = NAIImageBackend(getattr(plugin, "context", None), Path(plugin.data_dir) / "nai").status()
     return {"revision": fingerprint(_revision_source(source)), "settings": result, "nai": nai,
             "live": bool(provider and not provider._closed),
-            "limits": {"max_endpoints": 24, "timeout_min": 1, "timeout_max": MAX_TASK_TIMEOUT_SECONDS},
+            "limits": {"max_endpoints": 24, "timeout_min": 1, "timeout_max": MAX_TASK_TIMEOUT_SECONDS,
+                       "comfyui_idle_unload_min": COMFYUI_IDLE_UNLOAD_MIN,
+                       "comfyui_idle_unload_max": COMFYUI_IDLE_UNLOAD_MAX},
             "supported_backends": sorted(BACKENDS), "supported_platforms": sorted(PLATFORMS)}
 
 
 def _network(value, previous):
     if not isinstance(value, dict) or value.keys() - {"download_proxy", "download_proxy_set",
-                                                       "use_environment_proxy", "clear_download_proxy"}:
+                                                       "use_environment_proxy", "clear_download_proxy",
+                                                       "proxy_api_requests"}:
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
     proxy = result.get("download_proxy", previous.get("download_proxy", ""))
     use_environment_proxy = result.get("use_environment_proxy", previous.get("use_environment_proxy", False))
+    proxy_api_requests = result.get("proxy_api_requests", previous.get("proxy_api_requests", False))
     result.pop("download_proxy_set", None)
     clear = result.pop("clear_download_proxy", False)
     if (not isinstance(proxy, str) or len(proxy) > 2048 or type(use_environment_proxy) is not bool
-            or type(clear) is not bool):
+            or type(clear) is not bool or type(proxy_api_requests) is not bool):
         raise NativeImageError("invalid_configuration")
     if clear:
         proxy = ""
@@ -349,7 +436,10 @@ def _network(value, previous):
         if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password \
         or parsed.fragment:
             raise NativeImageError("invalid_configuration")
-    return {"download_proxy": proxy.rstrip("/"), "use_environment_proxy": use_environment_proxy}
+    network = {"download_proxy": proxy.rstrip("/"), "use_environment_proxy": use_environment_proxy}
+    if proxy_api_requests:
+        network["proxy_api_requests"] = True
+    return network
 
 
 def _legacy_options(value, previous):
@@ -364,12 +454,32 @@ def _legacy_options(value, previous):
     return encoded
 
 
-def _connection(value, previous):
-    if not isinstance(value, dict) or value.keys() - {"base_url", "api_key", "api_key_set", "clear_api_key",
-            "timeout_seconds", "parameters", "workflows", "custom_headers_set", "custom_header_names"}:
+_BEARER_PREFIX_RE = re.compile(r"^(?:bearer\s+)+", re.IGNORECASE)
+
+
+def _normalize_api_key(value: str) -> str:
+    cleaned = value.lstrip()
+    if cleaned:
+        cleaned = _BEARER_PREFIX_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _connection(value, previous, *, allow_idle_unload: bool = False):
+    from companion_v2.references.prompt_adapter import MODEL_FAMILY_SET, normalize_model_family
+
+    allowed = {
+        "base_url", "api_key", "api_key_set", "api_key_hint", "clear_api_key",
+        "timeout_seconds", "parameters", "workflows",
+        "custom_headers_set", "custom_header_names",
+        "model_family", "apply_quality_preset",
+    }
+    if allow_idle_unload:
+        allowed.update({"idle_unload_seconds", "auto_free_on_oom", "use_websocket"})
+    if not isinstance(value, dict) or value.keys() - allowed:
         raise NativeImageError("invalid_configuration")
     result = copy.deepcopy(value)
     result.pop("api_key_set", None)
+    result.pop("api_key_hint", None)
     # Accept the endpoint projection fields for compatibility with older page
     # builds, but never persist them on a local backend.
     result.pop("custom_headers_set", None)
@@ -378,10 +488,16 @@ def _connection(value, previous):
     key = result.get("api_key", "")
     if not isinstance(key, str) or type(clear) is not bool:
         raise NativeImageError("invalid_configuration")
-    result["api_key"] = "" if clear else key or previous.get("api_key", "")
+    cleaned_key = _normalize_api_key(key)
+    previous_key = previous.get("api_key", "")
+    fallback_key = _normalize_api_key(previous_key) if isinstance(previous_key, str) else ""
+    result["api_key"] = "" if clear else cleaned_key or fallback_key
     raw = result.get("base_url", "")
     if not isinstance(raw, str):
         raise NativeImageError("invalid_configuration")
+    raw = raw.strip()
+    if "base_url" in result:
+        result["base_url"] = raw
     if raw:
         try:
             url = urlsplit(raw)
@@ -393,6 +509,25 @@ def _connection(value, previous):
     if type(timeout) is not int or not 1 <= timeout <= MAX_TASK_TIMEOUT_SECONDS:
         raise NativeImageError("invalid_configuration")
     result["timeout_seconds"] = timeout
+    if "model_family" in result:
+        raw_family = result["model_family"]
+        if not isinstance(raw_family, str) or normalize_model_family(raw_family, default="") not in MODEL_FAMILY_SET:
+            raise NativeImageError("invalid_configuration")
+        result["model_family"] = normalize_model_family(raw_family, default="auto")
+    if "apply_quality_preset" in result and type(result["apply_quality_preset"]) is not bool:
+        raise NativeImageError("invalid_configuration")
+    if allow_idle_unload:
+        if "idle_unload_seconds" in result:
+            result["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                result["idle_unload_seconds"], strict=True,
+            )
+        else:
+            result["idle_unload_seconds"] = normalize_comfyui_idle_unload_seconds(
+                previous.get("idle_unload_seconds"), strict=False,
+            )
+        for flag in ("auto_free_on_oom", "use_websocket"):
+            if flag in result and type(result[flag]) is not bool:
+                raise NativeImageError("invalid_configuration")
     for key in ("parameters", "workflows"):
         if key in result:
             raw_value = result[key]
@@ -413,17 +548,24 @@ def save_configuration(plugin, revision, changes):
         raise NativeImageError("configuration_conflict")
     if not isinstance(changes, dict) or changes.keys() - {
             "enabled", "backend", "legacy_backend", "legacy_options", "network", "endpoints", "sd_webui",
-            "comfyui", "operation_routes"}:
+            "comfyui", "operation_routes", "postprocess", "content_policy_fallback"}:
         raise NativeImageError("invalid_configuration")
     candidate = {**before, **copy.deepcopy(changes)}
     if (type(candidate.get("enabled")) is not bool or candidate.get("backend") not in BACKENDS
+            or type(candidate.get("content_policy_fallback", False)) is not bool
             or not isinstance(candidate.get("legacy_backend", ""), str)
             or len(candidate.get("legacy_backend", "")) > 64):
         raise NativeImageError("invalid_configuration")
+    candidate["content_policy_fallback"] = candidate.get("content_policy_fallback", False) is True
     candidate["legacy_options"] = _legacy_options(candidate.get("legacy_options"), before.get("legacy_options", {}))
+    candidate["postprocess"] = postprocess_configuration(candidate.get("postprocess"))
     candidate["network"] = _network(candidate.get("network", {}), before.get("network", {}))
     for name in ("sd_webui", "comfyui"):
-        candidate[name] = _connection(candidate.get(name, {}), before.get(name, {}))
+        candidate[name] = _connection(
+            candidate.get(name, {}),
+            before.get(name, {}),
+            allow_idle_unload=(name == "comfyui"),
+        )
     endpoints = candidate.get("endpoints")
     if not isinstance(endpoints, list) or len(endpoints) > 24:
         raise NativeImageError("invalid_configuration")
@@ -433,10 +575,16 @@ def save_configuration(plugin, revision, changes):
     for item in endpoints:
         if not isinstance(item, dict) or item.keys() - {"id", "name", "enabled", "platform", "model",
                 "width", "height", "size_label", "quality", "response_format", "max_reference_images",
-                "base_url", "api_key", "api_key_set", "legacy_protocol_defaults",
-                "clear_api_key", "clear_custom_headers", "timeout_seconds", "custom_headers", "custom_headers_set",
-                "custom_header_names", "ratio"}:
+                "base_url", "api_key", "api_key_set", "api_key_hint", "legacy_protocol_defaults",
+                "clear_api_key", "clear_custom_headers", "timeout_seconds", "poll_interval_seconds", "custom_headers", "custom_headers_set",
+                "custom_header_names", "ratio", "supports_mask_edit"}:
             raise NativeImageError("invalid_configuration")
+        if "poll_interval_seconds" in item:
+            poll_interval = item.get("poll_interval_seconds")
+            if (isinstance(poll_interval, bool)
+                    or not isinstance(poll_interval, (int, float))
+                    or not 0.5 <= float(poll_interval) <= 60.0):
+                raise NativeImageError("invalid_configuration")
         identifier = item.get("id")
         if not isinstance(identifier, str) or not identifier or len(identifier) > 128 or identifier in ids:
             raise NativeImageError("invalid_configuration")
@@ -452,13 +600,19 @@ def save_configuration(plugin, revision, changes):
                 or quality not in IMAGE_QUALITIES or response_format not in RESPONSE_FORMATS
                 or type(max_reference_images) is not int or not 0 <= max_reference_images <= MAX_REFERENCE_IMAGES):
             raise NativeImageError("invalid_configuration")
+        if "supports_mask_edit" in item and type(item["supports_mask_edit"]) is not bool:
+            raise NativeImageError("invalid_configuration")
         clear_headers = item.get("clear_custom_headers", False)
         if type(clear_headers) is not bool:
             raise NativeImageError("invalid_configuration")
         # An old page can still post the 7.0.7 default ``standard`` for a GPT
         # Image endpoint.  It is not a protocol value there, so it is migrated to
         # "server default" instead of rejecting the save; dall-e keeps it.
-        quality, response_format = project_endpoint_fields(item)
+        cleaned_model = item["model"].strip()
+        cleaned_base_url = item["base_url"].strip() if isinstance(item.get("base_url"), str) else item.get("base_url", "")
+        quality, response_format = project_endpoint_fields(
+            {**item, "model": cleaned_model, "base_url": cleaned_base_url}
+        )
         headers = {} if clear_headers else item.get("custom_headers", previous.get(identifier, {}).get("custom_headers", {}))
         if headers in (None, ""):
             headers = {}
@@ -476,13 +630,14 @@ def save_configuration(plugin, revision, changes):
         if not isinstance(ratio, str) or len(ratio) > 20:
             raise NativeImageError("invalid_configuration")
         connection = _connection({key:value for key,value in item.items() if key in
-            {"base_url", "api_key", "api_key_set", "clear_api_key", "timeout_seconds"}}, previous.get(identifier, {}))
-        normalized.append({**item, "name": item["name"].strip(),
+            {"base_url", "api_key", "api_key_set", "api_key_hint", "clear_api_key", "timeout_seconds"}}, previous.get(identifier, {}))
+        normalized.append({**item, "name": item["name"].strip(), "model": cleaned_model,
                            "size_label": item.get("size_label", f"{item.get('width')}x{item.get('height')}"),
                            **connection, "custom_headers": headers, "ratio": ratio, "quality": quality,
                            "response_format": response_format,
                            "max_reference_images": max_reference_images})
         normalized[-1].pop("api_key_set", None)
+        normalized[-1].pop("api_key_hint", None)
         normalized[-1].pop("legacy_protocol_defaults", None)
         normalized[-1].pop("clear_api_key", None)
         normalized[-1].pop("clear_custom_headers", None)
@@ -539,7 +694,11 @@ def save_configuration(plugin, revision, changes):
         plugin.config["native_v2"] = original
         raise NativeImageError("configuration_save_failed") from exc
     if provider:
+        previous_backend = provider.owner.backend
         provider.owner.backend = backend
+        canceller = getattr(previous_backend, "cancel_idle_unload", None)
+        if callable(canceller):
+            canceller()
         # The tool declaration keeps the documented ceiling (an immutable
         # catalog identity); the effective per-task budget is derived live from
         # this saved configuration, so the next task uses it without a
@@ -557,4 +716,14 @@ def save_configuration(plugin, revision, changes):
         if provider is None:
             raise NativeImageError("image_provider_unavailable")
     plugin._native_v2_mode = candidate["enabled"]
+    try:
+        from ...model_route_material import clear_image_configuration_cache
+        clear_image_configuration_cache()
+    except Exception:
+        pass
+    try:
+        from ...image_access import clear_image_access_cache
+        clear_image_access_cache()
+    except Exception:
+        pass
     return public_configuration(plugin)

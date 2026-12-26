@@ -248,7 +248,9 @@ class GroupReplyWebAPI:
                     status.update(target_id=self.target_id, role_id=self.role_id, session_id=session_id,
                                   scope_kind="group")
                     if action in ("status", "configure", "reset_window"):
+                        from .reply_api import ReplyWebAPI
                         from .video.compressor import video_capabilities_status
+                        status["tts"] = ReplyWebAPI(controller)._tts_catalog()
                         status["video"] = video_capabilities_status()
                         try:
                             from .private_semantic_debounce import semantic_debounce_status
@@ -260,6 +262,17 @@ class GroupReplyWebAPI:
                             status["private_debounce_semantic_status"] = {
                                 "onnx": {"ready": False, "reason": "unavailable"},
                                 "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
+                            }
+                        try:
+                            from .core_reply_cadence import passive_cadence_status
+                            status["passive_cadence_status"] = passive_cadence_status(
+                                data_root=getattr(controller, "data_root", None),
+                                router=getattr(session.application, "router", None),
+                            )
+                        except Exception:
+                            status["passive_cadence_status"] = {
+                                "laya": {"ready": False, "mode": "", "model": "", "reason": "unavailable"},
+                                "llm": {"ready": False, "task_kind": "", "task_label": ""},
                             }
                 return outcome_response(result)
             except TaskError as error:

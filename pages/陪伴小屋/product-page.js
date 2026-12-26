@@ -20,7 +20,7 @@
 })();
 window.CompanionProduct = (() => {
   const HOST = "astrbot_plugin_private_companion", PREFIX = "/" + HOST + "/";
-  const bundledExtensions = {content:"content", reality:"reality", together:"together", game:"game", live:"live", image:"image", screen:"companion.screen.native"};
+  const bundledExtensions = {content:"content", reality:"reality", together:"together", live:"live", image:"image", screen:"companion.screen.native"};
   const e = value => String(value ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
   const labels = {connected:"已连接", installed:"已安装 · 未上报状态", missing:"未安装", disabled:"已停用",
     waiting:"已安装 · 尚未就绪", degraded:"状态读取失败 · 可重新检查", conflict:"重复安装", stopped:"插件已停止", unknown:"状态未知",
@@ -28,6 +28,7 @@ window.CompanionProduct = (() => {
   const states = {planned:"待开始", active:"进行中", paused:"已暂停", completed:"已完成", cancelled:"已取消",
     written:"已保存", proposed:"待确认", achieved:"已达成", retired:"已归档", running:"运行中", new:"尚未启动", stopped:"已停止"};
   const errors = {staging_not_initialized:"角色数据尚未就绪，请在「账号与会话」保存角色映射；首次设置已保留，已保存可重新读取状态。", staging_host_terminated:"角色已停止，重新打开插件页面即可恢复。",
+    route_not_found:"AstrBot 尚未加载此接口，请在插件管理中重载陪伴插件。",
     dashboard_identity_required:"请从已登录的 AstrBot 管理界面打开陪伴小屋。", core_access_required:"当前账号没有管理权限。",
     perception_request_invalid:"感知设置内容无效，请核对当前设置后再保存。",
     perception_provider_unavailable:"感知服务尚未就绪，请核对模块运行状态。",
@@ -57,8 +58,8 @@ window.CompanionProduct = (() => {
        后者要做的才是去确认已经发出去的那条。少了这一行，新码会落进
        fail() 的兜底「暂不可读取，请刷新核对。」——用户会以为页面读不到数据。 */
     setup_steps_incomplete:"还有引导步骤没有完成，请先完成（或跳过）剩下的步骤，再做这次测试。",
-    staging_delivery_not_enabled:"这个运行实例没有可用的 OneBot 私聊通道。请核对绑定的 Bot 账号、私聊对象和人格。",
-    staging_delivery_window_invalid:"当前 OneBot 投递通道配置无效，请核对账号与目标。",
+    staging_delivery_not_enabled:"这个运行实例没有可用的私聊投递通道。请核对绑定的平台、Bot 账号、私聊对象和人格。",
+    staging_delivery_window_invalid:"当前私聊投递通道配置无效，请核对平台、账号与目标。",
     staging_delivery_profile_required:"这个窗口的角色配置尚未就绪，请重新读取账号与会话。",
     staging_delivery_session_active:"当前运行实例正在接收消息，请先停止再修改目标。",
     staging_delivery_expiry_invalid:"角色配置无效，请重新读取连接状态。",
@@ -79,9 +80,16 @@ window.CompanionProduct = (() => {
     capability_not_active:"这件拓展当前不能暂停，请刷新后核对状态。",
     capability_not_paused:"这件拓展当前不能恢复，请刷新后核对状态。",
     capability_not_discardable:"这件拓展当前不能卸载，请刷新后核对状态。",
-    integration_extension_unavailable:"V2 内置拓展暂不可用，请重新读取家具状态。",
+    integration_extension_unavailable:"内置拓展暂不可用，请重新读取家具状态。",
     integration_lifecycle_request_invalid:"拓展操作无效，请刷新后重试。",
     host_not_running:"角色还没开始接收消息，请先点「开始连接」。",
+    host_account_offline:"当前绑定的 Bot 账号离线。请在 AstrBot 中检查对应账号的登录和适配器连接，恢复后重试。",
+    host_platform_unavailable:"当前绑定的平台实例不可用。请在 AstrBot 中启用对应适配器，并在「账号与会话」核对平台和账号。",
+    host_platform_changed:"绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致。请确认该平台已启用且未改名，并在「账号与会话」核对后重试。",
+    host_account_changed:"当前绑定的 Bot 账号身份发生变化。请回到「账号与会话」核对平台与 Bot 账号后重试。",
+    host_account_identity_unavailable:"暂时无法核验当前 Bot 账号身份。请确认该消息平台适配器已就绪后重新读取。",
+    host_context_unavailable:"私聊会话尚未就绪。请确认 Bot 在线，用已绑定的管理员账号发送一条私聊消息后重试。",
+    host_poke_settings_invalid:"戳一戳设置有误。请更新并重载陪伴插件，核对回复短句、概率和连戳间隔后重新确认窗口。",
     staging_preview_disabled:"当前运行实例只保留正式投递确认，没有可查看的草稿。",
     staging_draft_unavailable:"那一条回复已经失效，请再发一条消息。",
     staging_profile_conflict:"固定运行实例的绑定发生变化。请检查账号、私聊对象或人格；模型参数变化不会阻止连接。",
@@ -105,9 +113,165 @@ window.CompanionProduct = (() => {
     /* 配置保存的回绝也要有中文落点：这些码会经 product.request 出现在
        角色档案草稿、模型页等工作区里，不能只剩一句英文机器码。 */
     role_profile_configuration_invalid:"角色档案没有通过校验：头像需为 24 KB 以内的 JPEG，单个字段与整份档案都有字数上限。草稿已保留，请调整后再保存。",
-    configuration_request_invalid:"请求格式有误或内容过大（角色头像上限 24 KB）。草稿已保留，请调整后再试。",
+    configuration_payload_too_large:"提交内容过大（角色头像上限 24 KB）。草稿已保留，请压缩图片或精简内容后再试。",
+    configuration_request_invalid:"配置请求未通过校验，请重新读取后重试。",
     configuration_revision_conflict:"配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。"};
+    configuration_storage_unavailable:"配置存储暂时不可用，这次没有写入；请稍后重新保存。",
+    /* 投递状态审计账本错误码中文化。 */
+    delivery_audit_request_invalid:"投递审计筛选参数无效，请重置条件后再试。",
+    delivery_audit_unavailable:"投递审计账本暂不可用，请稍后刷新重试。",
+    /* 灵性提示词对比沙盒错误码中文化。 */
+    soul_sandbox_request_invalid:"提示词沙盒对比参数无效，请核对所选场景或候选文本后重试。",
+    soul_sandbox_history_unavailable:"请从插件已管理的窗口里选择一条对话。",
+    soul_sandbox_compare_failed:"提示词对比组装失败，请稍后重试。",
+    /* 上下文编辑器错误码全中文化，避免裸露英文机器码。 */
+    context_editor_umo_required:"请先选择要查看的对话会话。",
+    context_editor_conflict:"该会话历史刚才已有新变化，已阻止覆盖；请刷新会话后再操作。",
+    context_editor_index_out_of_range:"所选消息序号已变化，请刷新会话后重试。",
+    context_editor_invalid_role:"消息角色无效，仅支持用户、角色、系统或工具。",
+    context_editor_invalid_content:"消息内容格式无效或超过长度限制，请调整后再保存。",
+    context_editor_request_invalid:"上下文编辑请求无效，请刷新页面后重试。",
+    context_history_corrupt:"该会话原始历史记录格式损坏，无法安全解析。",
+    context_history_too_large:"会话历史超过安全大小上限，无法继续写入。",
+    context_snapshot_not_found:"所选回滚快照不存在或已被新快照轮替，请刷新快照列表。",
+    context_snapshot_storage_unavailable:"快照存储目录暂不可用，请检查插件数据目录权限。",
+    conversation_manager_unavailable:"当前宿主会话管理器暂不可用，请确认 AstrBot 正在运行。",
+    conversation_not_found:"未找到所选会话，请刷新会话列表。",
+    conversation_update_unavailable:"当前宿主不支持写回会话历史。",
+    soul_context_unavailable:"请先选择已初始化的私聊角色后再配置灵魂画像与预设。",
+    soul_scope_unsupported:"当前选中的是群聊专属角色，灵魂画像与主动联系预设仅对私聊角色生效。",
+    soul_target_changed:"当前角色路由已切换，为避免误写其他角色已拦截本次操作，请刷新核对。",
+    soul_profile_unavailable:"暂时读不到角色灵魂画像，请确认角色已就绪后刷新重试。",
+    soul_profile_request_invalid:"灵魂画像读取请求无效，请刷新页面后重试。",
+    soul_profile_update_invalid:"灵魂画像参数未通过校验，请核对滑块与称呼内容后再保存。",
+    soul_profile_refresh_invalid:"灵魂画像重新识别请求无效，请刷新页面后重试。",
+    soul_preset_not_found:"找不到所选的灵魂预设档位，请刷新页面后重试。",
+    soul_preset_invalid:"所选灵魂预设参数无效，原有设置未被修改。",
+    soul_preset_request_invalid:"灵魂预设读取请求无效，请刷新页面后重试。",
+    soul_preset_preview_invalid:"灵魂预设差异预览请求无效，请刷新页面后重试。",
+    soul_preset_apply_invalid:"灵魂预设应用请求无效，原有设置未被修改。",
+    soul_preset_unknown_fields:"灵魂预设包含当前版本未注册的配置项，原有设置未被修改。",
+    /* 补齐高频与域内后端错误码中文映射，避免写操作失败落入误导性读取兜底。 */
+    browser_preferences_not_saved:"页面显示偏好未能确认保存，请稍后重试。",
+    browser_preferences_invalid:"页面显示偏好参数无效，请刷新页面后重试。",
+    display_preferences_invalid:"显示偏好设置无效，请核对选项后再试。",
+    display_preferences_unavailable:"显示偏好存储暂不可用，请稍后重试。",
+    hint_preferences_invalid:"引导提示偏好参数无效，请刷新页面后重试。",
+    persona_designer_unavailable:"「新的她」对话模块尚未就绪，请刷新页面后重试。",
+    account_link_command_invalid:"账号关联操作参数无效，请核对后重试。",
+    account_link_cursor_invalid:"账号关联分页游标无效，请刷新列表后重试。",
+    acquaintance_directory_read_failed:"无法读取成员与关系目录，请稍后刷新重试。",
+    authorization_command_invalid:"权限修改请求无效，请核对后重试。",
+    brand_icon_invalid:"自定义图标格式或裁剪内容无效，请重新选择图片。",
+    brand_icon_not_found:"当前尚未配置自定义品牌图标。",
+    brand_icon_request_invalid:"品牌图标上传请求无效，请刷新后重试。",
+    brand_icon_too_large:"品牌图标体积超出上限，请缩小尺寸后重试。",
+    brand_icon_type_invalid:"暂不支持该图片格式，请使用 PNG、JPEG、WebP 或 GIF。",
+    brand_icon_unavailable:"品牌图标存储暂不可用，请检查数据目录权限后重试。",
+    device_phone_connection_invalid:"手机设备连接参数无效，请核对地址与令牌后重试。",
+    diagnostic_command_reply_not_sent:"诊断指令已执行，但未发出聊天回复。",
+    expression_command_invalid:"表达规则操作参数无效，请刷新页面后重试。",
+    group_llm_command_reply_not_sent:"群聊指令已处理，但未发出聊天回复。",
+    group_memory_request_invalid:"群聊记忆请求参数无效，请刷新后重试。",
+    group_model_request_invalid:"群聊模型请求参数无效，请核对配置后重试。",
+    group_model_unavailable:"群聊模型配置暂不可用，请先确认已选定具体群聊窗口。",
+    group_repeat_failed:"群聊复读处理未能完成，请稍后重试。",
+    group_reply_request_invalid:"群聊回复配置请求无效，请刷新页面后重试。",
+    host_busy:"当前正在执行另一项宿主操作，请稍后再试。",
+    host_calendar_command_route:"日历指令需要通过已绑定的角色会话执行。",
+    host_core_command_failed:"核心指令执行失败，请查看日志后重试。",
+    host_core_reply_authorize_failed:"本轮回复授权校验未通过，未发送消息。",
+    host_core_reply_capture_failed:"本轮消息上下文采集未完成，请稍后重试。",
+    host_core_reply_prepare_failed:"回复上下文准备失败，请检查角色与模型配置。",
+    host_group_preflight_failed:"群聊前置检查未通过，请核对群聊绑定与权限。",
+    host_group_receive_failed:"群聊消息接收处理异常，请检查运行日志。",
+    host_manually_stopped:"角色当前已被手动暂停接收消息，点「开始连接」即可恢复。",
+    host_poke_invalid:"戳一戳参数无效，请核对次数与间隔后再试。",
+    host_recall_invalid:"撤回记录请求参数无效，请刷新后重试。",
+    host_scene_unsupported:"当前平台或会话暂不支持该场景能力。",
+    host_target_unavailable:"当前会话目标不可用，请在「账号与会话」核对绑定。",
+    identity_command_invalid:"成员身份资料操作参数无效，请核对后重试。",
+    image_material_storage_unavailable:"图片素材存储暂不可用，请检查磁盘空间与权限。",
+    image_prompt_capture_clear_failed:"清空生图提示词记录失败，请稍后重试。",
+    image_prompt_capture_invalid:"生图提示词记录参数无效，请刷新后重试。",
+    image_prompt_capture_missing:"找不到对应的生图提示词记录，可能已被清理。",
+    image_prompt_capture_unavailable:"生图提示词记录服务暂不可用，请稍后重试。",
+    invalid_permissions:"权限配置项无效，请核对后再保存。",
+    journal_trigger_too_old:"该日期已超出最近 30 天补写范围，无法补写。",
+    journal_trigger_in_future:"不能为未来的日期补写日记，请选择今天或更早的日期。",
+    journal_date_invalid:"日期格式无效，请选择正确的年-月-日。",
+    legacy_archive_query_invalid:"旧版归档查询参数无效，请刷新后重试。",
+    legacy_configuration_not_imported:"所选旧版配置尚未导入，请先确认迁移计划。",
+    legacy_configuration_unavailable:"旧版配置文件暂不可读，请核对目录路径。",
+    legacy_contacts_private_target_required:"迁入旧版联系人前，请先选择具体的私聊目标窗口。",
+    legacy_expression_mapping_confirmation_required:"请先确认旧版表达习惯的目标角色映射。",
+    legacy_expression_mapping_required:"请为旧版表达习惯指定目标角色后再继续。",
+    legacy_group_mapping_confirmation_required:"请先确认旧版群聊资料的目标群映射。",
+    legacy_group_target_required:"迁入旧版群聊资料前，请先选择目标群聊。",
+    legacy_group_worldbook_empty:"所选旧版群世界书没有可导入的内容。",
+    legacy_journal_nothing_to_import:"所选旧版目录中没有可导入的日记或生活记录。",
+    legacy_journal_private_target_required:"迁入旧版日记前，请先选择目标私聊窗口。",
+    legacy_member_mapping_confirmation_required:"请先确认旧版成员档案的映射关系。",
+    legacy_memory_mapping_confirmation_required:"请先确认旧版记忆资料的归属映射。",
+    legacy_persona_mapping_confirmation_required:"请先确认旧版人设资料的目标角色映射。",
+    legacy_private_memory_identity_unmatched:"旧版私聊记忆身份与当前窗口不匹配，请核对后重试。",
+    legacy_private_memory_private_target_required:"迁入旧版私聊记忆前，请先选择目标私聊窗口。",
+    legacy_reference_mapping_confirmation_required:"请先确认旧版参考图的目标角色映射。",
+    legacy_reference_private_target_required:"迁入旧版参考图前，请先选择目标私聊窗口。",
+    legacy_reference_service_unavailable:"参考图存储服务暂不可用，请稍后重试。",
+    legacy_relationship_private_target_required:"迁入旧版关系资料前，请先选择目标私聊窗口。",
+    legacy_restart_required:"旧版数据迁移已完成，请重载或重启 AstrBot 使变更生效。",
+    legacy_upgrade_status_unavailable:"暂时无法读取旧版升级状态，请刷新后重试。",
+    legacy_worldbook_target_conflict:"世界书目标存在冲突，请重新试算并确认归属。",
+    life_command_invalid:"日记与生活操作参数无效，请刷新页面后重试。",
+    life_query_invalid:"日记与生活查询条件无效，请刷新后重试。",
+    life_storage_unavailable:"日记与生活数据暂不可用，请检查数据目录权限。",
+    logs_unavailable:"当前无法读取运行日志，请稍后重试。",
+    model_image_free_vram_failed:"释放显存请求未能完成，请检查本地生图服务状态。",
+    model_image_local_probe_failed:"本地生图服务连通性探测失败，请核对地址与端口。",
+    model_image_observability_unavailable:"生图运行观测数据暂不可用，请稍后刷新。",
+    model_image_studio_failed:"生图工坊请求未能完成，请检查模型配置后重试。",
+    model_image_studio_unavailable:"生图工坊暂未就绪，请先启用并配置生图后端。",
+    model_image_templates_unavailable:"生图模板目录暂不可用，请刷新后重试。",
+    model_image_workflow_import_failed:"工作流 JSON 导入失败，请检查文件格式是否完整。",
+    model_memory_diagnostic_unavailable:"记忆与模型诊断暂不可用，请稍后重试。",
+    model_stale_replace_failed:"批量替换失效模型未能完成，请刷新后重试。",
+    model_stale_report_unavailable:"暂时无法读取失效模型扫描报告，请刷新后重试。",
+    native_registry_unattached:"拓展注册中心尚未就绪，请重载插件后重试。",
+    open_loop_request_invalid:"待跟进事项请求参数无效，请刷新后重试。",
+    page_entry_unavailable:"页面入口授权暂不可用，请刷新控制台后重试。",
+    page_storage_unavailable:"页面配置存储暂不可用，请检查插件数据目录权限。",
+    person_nickname_command_invalid:"称呼设置内容无效，请检查长度与格式后再保存。",
+    persona_standardization_invalid:"人设整理请求参数无效，请核对正文后重试。",
+    persona_workshop_request_invalid:"人设工坊请求参数无效，请刷新后重试。",
+    persona_workshop_storage_unavailable:"人设工坊存储暂不可用，请稍后重试。",
+    phone_checkout_reply_not_sent:"手机查岗已执行，但未发出聊天回复。",
+    phone_checkout_unavailable:"手机查岗功能暂不可用，请确认已开启相关权限。",
+    phone_task_request_invalid:"手机任务请求参数无效，请核对后重试。",
+    private_member_command_invalid:"私聊成员操作参数无效，请刷新后重试。",
+    qzone_storage_unavailable:"空间动态数据暂不可用，请检查插件数据目录权限。",
+    reality_request_invalid:"现实触及设置请求无效，请核对参数后重试。",
+    relationship_command_invalid:"关系操作请求无效，请核对后重试。",
+    relationship_query_invalid:"关系查询参数无效，请刷新页面后重试。",
+    reply_storage_unavailable:"回复设置存储暂不可用，请稍后重试。",
+    reset_command_reply_not_sent:"会话重置已完成，但未发出聊天回复。",
+    role_profile_export_invalid:"角色档案导出请求无效，请刷新页面后重试。",
+    role_profile_import_invalid:"角色档案导入文件内容无效，请核对 JSON 格式。",
+    role_profile_migration_invalid:"角色档案迁移参数无效，请核对目标后重试。",
+    role_profile_storage_unavailable:"角色档案存储暂不可用，请稍后重试。",
+    room_animation_conflict:"角色动画模板已被其他操作更新，请刷新后重试。",
+    room_animation_export_invalid:"角色动画导出参数无效，请刷新后重试。",
+    room_animation_unavailable:"角色动画模板服务暂不可用，请稍后重试。",
+    room_layout_invalid:"房间布置数据无效，请复位或重新调整后保存。",
+    room_layout_unavailable:"房间布置存储暂不可用，请稍后重试。",
+    screen_access_request_invalid:"屏幕感知权限设置无效，请核对后重试。",
+    staging_not_claimed:"当前运行实例尚未完成会话认领，请在「账号与会话」核对绑定。",
+    state_query_invalid:"状态查询参数无效，请刷新页面后重试。",
+    storage_location_unavailable:"存储目录暂不可用，请检查磁盘挂载与读写权限。",
+    stranger_remove_request_invalid:"移除陌生人记录参数无效，请刷新列表后重试。",
+    stranger_target_request_invalid:"陌生人目标操作参数无效，请刷新列表后重试。",
+    tts_provider_failed:"语音合成服务返回失败，请检查 TTS 提供方配置与余额。",
+    work_cover_unavailable:"作品封面暂不可用，请稍后重试。"};
   /* 主题六套，按明暗分两组，每套对应小屋的一个时段或陈设风格。
      色值不在这里写——tokens.css 是唯一色源，这里只有名字与分组。
      色卡预览靠给元素套上 data-theme 真实渲染，而不是各写一份色值副本
@@ -283,7 +447,24 @@ window.CompanionProduct = (() => {
       tick();
     });
   }
-  const fail = (code, confirmed = false) => Object.assign(new Error(errors[code] || "暂不可读取，请刷新核对。"),
+  function resolveFallbackErrorMessage(code, write = false) {
+    if (errors[code]) return errors[code];
+    if (typeof code === "string" && code) {
+      if (/_(?:revision_)?conflict$/.test(code)) return "数据已被其他操作更新，草稿已保留，请刷新核对最新状态后再试。";
+      if (/_changed$/.test(code)) return "当前对象或配置已发生变化，请刷新页面后重新操作。";
+      if (/_too_large$/.test(code)) return "提交的内容体积超过上限，请精简或压缩后再试。";
+      if (/_not_found$|_missing$|_unknown$/.test(code)) return "找不到对应的记录或项目，可能已被移除，请刷新核对。";
+      if (/_denied$|_unauthorized$/.test(code)) return "当前权限不允许执行此操作，请检查账号与关系权限。";
+      if (/_timeout$/.test(code)) return "请求等待超时，请稍后刷新核对结果。";
+      if (/_disabled$/.test(code)) return "对应功能当前未开启，请先启用相关开关后再试。";
+      if (/_limit$|_limit_reached$/.test(code)) return "已达到数量或频率上限，请整理已有条目或稍后再试。";
+      if (/_unavailable$/.test(code)) return write ? "对应服务暂不可用，本次修改未写入，请稍后重试。" : "对应服务暂不可用，请稍后刷新重试。";
+      if (/_invalid$|_required$/.test(code)) return write ? "填写的内容或参数未通过校验，草稿已保留，请检查后重试。" : "请求参数无效，请刷新页面后重试。";
+      if (/_failed$/.test(code)) return write ? "操作未能完成，请检查配置与运行日志后重试。" : "读取操作失败，请稍后重试。";
+    }
+    return write ? "操作未能完成，请刷新核对后重试。" : "暂不可读取，请刷新核对。";
+  }
+  const fail = (code, confirmed = false, write = false) => Object.assign(new Error(resolveFallbackErrorMessage(code, write)),
     {code, ...(confirmed ? {confirmed:true} : {})});
   /* 结果未知的码：请求可能已经送到服务端并落库，也可能根本没发出去。
      这些不能按「明确回绝」清掉待核对请求，只能继续沿用原操作核对。
@@ -297,46 +478,116 @@ window.CompanionProduct = (() => {
   let bridge, catalog, manifest, data = {}, failures = {}, failureCodes = {}, selected = {target_id:null,role_id:null,bot_id:null};
   let selectionGuard = () => true, selectionIntent = 0, selectionNotice = "";
   let browserPreferenceIdentity = null, browserPreferenceNotice = "";
-  let browserPreferenceValues = {selection:null, room_card_position:null};
+  let browserPreferenceValues = {selection:null, room_card_position:null, room_card_collapsed:null};
   const loadedBrowserPreferences = new Set();
   let browserPreferenceWrites = Promise.resolve();
   let browserPreferenceRevision = 0;
   const unsavedBrowserPreferences = new Map();
   let bridgeReady = false;
   let releaseAppearanceContext = null;
-  let generation = 0, changed = () => {}, loading = false, notice = "";
+  let generation = 0, changed = () => {}, loading = false, summaryLoading = false, summaryLoadingToken = 0, notice = "";
   const workspaceFrames = new Map();
   const pendingWorkspaceFocus = new Map();
   const workspaceDraftRequests = new Map();
   let workspaceDraftSequence = 0;
+  const WORKSPACE_DRAFT_TITLES = {host:"账号与会话", identity:"成员资料", life:"日记与生活", relationships:"人物与关系", persona:"人格问卷", designer:"新的她"};
   function workspaceDirtyDrafts() {
     return [...workspaceFrames].filter(([owner,context])=>owner.isConnected && context.draft?.dirty)
-      .map(([owner,context])=>({id:"workspace-"+context.kind,title:context.draft.title||"成员资料",
+      .map(([owner,context])=>({id:"workspace-"+context.kind,title:context.draft.title||WORKSPACE_DRAFT_TITLES[context.kind]||"当前工作区",
         fields:context.draft.fields||[],save:()=>workspaceDraftAction(owner,context,"save"),
         discard:()=>workspaceDraftAction(owner,context,"discard")}));
   }
   function workspaceDraftAction(owner,context,action) {
+    const label = context?.draft?.title || WORKSPACE_DRAFT_TITLES[context?.kind] || "当前工作区";
     return new Promise(resolve=>{
       const requestId="draft-"+(++workspaceDraftSequence);
-      const timer=setTimeout(()=>{workspaceDraftRequests.delete(requestId);resolve({error:"操作回执未收到，请回到成员详情核对。"});},65000);
+      const timer=setTimeout(()=>{workspaceDraftRequests.delete(requestId);resolve({error:`操作回执未收到，请回到「${label}」核对。`});},65000);
       workspaceDraftRequests.set(requestId,{owner,context,resolve,timer});
       owner.contentWindow.postMessage({channel:"companion-workspace",kind:"draft-action",requestId,action},"*");
     });
   }
   const workspaceBundleLoads = new Map();
   let growthPage = null, growthCursor = null, growthBusy = false;
+  let extensionCards = [];
+  let worldGlobe = null;
   const pendingGrowth = new Map();
+  function readWebStorage(kind, key) {
+    try {
+      const store = kind === "session"
+        ? (typeof sessionStorage !== "undefined" ? sessionStorage : window.sessionStorage)
+        : (typeof localStorage !== "undefined" ? localStorage : window.localStorage);
+      return store && typeof store.getItem === "function" ? store.getItem(key) : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  function writeWebStorage(kind, key, value) {
+    try {
+      const store = kind === "session"
+        ? (typeof sessionStorage !== "undefined" ? sessionStorage : window.sessionStorage)
+        : (typeof localStorage !== "undefined" ? localStorage : window.localStorage);
+      if (!store) return false;
+      if (value === null || value === undefined) {
+        if (typeof store.removeItem === "function") store.removeItem(key);
+      } else if (typeof store.setItem === "function") {
+        store.setItem(key, String(value));
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
   const appearance = {};
+  let hasLocalThemePreference = false;
   for (const [name, spec] of Object.entries(dimensions)) {
     let value = spec.fallback;
-    try { const saved = localStorage.getItem(spec.key); if (spec.values.includes(saved)) value = saved; } catch (_) {}
+    const saved = readWebStorage("local", spec.key);
+    if (spec.values.includes(saved)) {
+      value = saved;
+      if (name === "theme") hasLocalThemePreference = true;
+    }
     appearance[name] = value;
   }
   const currentTheme = () => appearance.theme;
   /* 「跟随时段」默认关。开了之后界面主题跟着小屋当前光照走，
      但只在时段真的变了才切——每次渲染都切会把用户手选的主题冲掉。 */
-  let followLight = false;
-  try { followLight = localStorage.getItem(themeLightKey) === "on"; } catch (_) {}
+  let followLight = readWebStorage("local", themeLightKey) === "on";
+  const viewModeKey = "companion-v2-view-mode";
+  let viewMode = readWebStorage("local", viewModeKey) === "simple_private" ? "simple_private" : "full";
+  let viewModeSelected = viewMode === "simple_private";
+  const simplePrivateGroupKey = "companion-v2-simple-private-group";
+  let simplePrivateShowGroup = readWebStorage("local", simplePrivateGroupKey) === "on";
+  let simplePrivateGroupSelected = simplePrivateShowGroup;
+  function applyViewMode(mode) {
+    const next = mode === "simple_private" ? "simple_private" : "full";
+    viewModeSelected = true;
+    if (viewMode === next) return false;
+    viewMode = next;
+    writeWebStorage("local", viewModeKey, next);
+    if (typeof window.CustomEvent === "function") {
+      window.dispatchEvent?.(new window.CustomEvent("companion:view-mode-changed"));
+    }
+    return true;
+  }
+  function setViewMode(mode) {
+    if (applyViewMode(mode)) displayPreferencesChanged();
+    return viewMode;
+  }
+  function applySimplePrivateShowGroup(enabled) {
+    const next = Boolean(enabled);
+    simplePrivateGroupSelected = true;
+    if (simplePrivateShowGroup === next) return false;
+    simplePrivateShowGroup = next;
+    writeWebStorage("local", simplePrivateGroupKey, next ? "on" : "off");
+    if (typeof window.CustomEvent === "function") {
+      window.dispatchEvent?.(new window.CustomEvent("companion:view-mode-changed"));
+    }
+    return true;
+  }
+  function setSimplePrivateShowGroup(enabled) {
+    if (applySimplePrivateShowGroup(enabled)) displayPreferencesChanged();
+    return simplePrivateShowGroup;
+  }
   let lastSceneLight = "";
   /* AstrBot 把插件页放在 sandbox="allow-scripts" 的 iframe 里，没有
      allow-same-origin。这个 iframe 是 opaque origin，localStorage 会直接抛
@@ -345,13 +596,44 @@ window.CompanionProduct = (() => {
      localStorage 仍然保留：页面直接打开、或未来宿主放开 same-origin 时它仍是
      零延迟的首屏缓存。 */
   let preferencesTouched = 0, preferencesApplying = false, preferenceSaveTimer = null;
-  const displayPreferencesSnapshot = () => ({
-    appearance:{...appearance},
-    followLight:Boolean(followLight),
-    largeText:Boolean(window.CompanionDisplayPreferences?.largeText?.()),
-  });
+  /* 左栏布局（隐藏项 + 组内顺序）由外壳的 CompanionDisplayPreferences 持有，
+     这里只负责透传：读当前值快照、写回一次恢复。走可选链，页面直接打开
+     或旧版外壳没有这个 API 时不抛错、也不写这两键。 */
+  const railLayoutOf = () => {
+    const shell = window.CompanionDisplayPreferences;
+    return typeof shell?.railLayout === "function" ? (shell.railLayout() || null) : null;
+  };
+  const railLayoutIsDefault = () => {
+    const layout = railLayoutOf();
+    if (!layout) return true;
+    const hidden = Array.isArray(layout.hidden) ? layout.hidden : [];
+    const order = layout.order && typeof layout.order === "object" ? layout.order : {};
+    return hidden.length === 0
+      && Object.values(order).every(items => !Array.isArray(items) || items.length === 0);
+  };
+  const displayPreferencesSnapshot = () => {
+    const snapshot = {
+      appearance:{...appearance},
+      followLight:Boolean(followLight),
+      largeText:Boolean(window.CompanionDisplayPreferences?.largeText?.()),
+    };
+    if (typeof window.CompanionDisplayPreferences?.liteRoom3D === "function") {
+      snapshot.liteRoom3D = Boolean(window.CompanionDisplayPreferences.liteRoom3D());
+    }
+    if (viewModeSelected) snapshot.simplePrivate = viewMode === "simple_private";
+    if (simplePrivateGroupSelected) snapshot.simplePrivateShowGroup = Boolean(simplePrivateShowGroup);
+    const layout = railLayoutOf();
+    if (layout) {
+      snapshot.railHidden = Array.isArray(layout.hidden) ? [...layout.hidden] : [];
+      snapshot.railOrder = layout.order && typeof layout.order === "object" ? {...layout.order} : {};
+    }
+    return snapshot;
+  };
   const preferencesAreDefault = () => Object.entries(dimensions).every(([name, spec]) => appearance[name] === spec.fallback)
-    && !followLight && !window.CompanionDisplayPreferences?.largeText?.();
+    && !followLight && !window.CompanionDisplayPreferences?.largeText?.()
+    && !window.CompanionDisplayPreferences?.liteRoom3D?.() && viewMode === "full"
+    && !simplePrivateShowGroup
+    && railLayoutIsDefault();
   function scheduleDisplayPreferencesSave() {
     if (preferencesApplying || !bridgeReady) return;
     if (preferenceSaveTimer) clearTimeout(preferenceSaveTimer);
@@ -382,6 +664,22 @@ window.CompanionProduct = (() => {
       if (typeof saved.largeText === "boolean") {
         window.CompanionDisplayPreferences?.setLargeText?.(saved.largeText);
       }
+      if (typeof saved.liteRoom3D === "boolean") {
+        window.CompanionDisplayPreferences?.setLiteRoom3D?.(saved.liteRoom3D);
+      }
+      if (typeof saved.simplePrivate === "boolean") {
+        applyViewMode(saved.simplePrivate ? "simple_private" : "full");
+      }
+      if (typeof saved.simplePrivateShowGroup === "boolean") {
+        applySimplePrivateShowGroup(saved.simplePrivateShowGroup);
+      }
+      /* 服务端没有这两键时不去动用户当前布局——只有真的存过才恢复。 */
+      if (saved.railHidden !== undefined || saved.railOrder !== undefined) {
+        window.CompanionDisplayPreferences?.setRailLayout?.({
+          hidden: Array.isArray(saved.railHidden) ? saved.railHidden : [],
+          order: saved.railOrder && typeof saved.railOrder === "object" ? saved.railOrder : {},
+        });
+      }
     } finally { preferencesApplying = false; }
     return true;
   }
@@ -390,59 +688,126 @@ window.CompanionProduct = (() => {
     preferencesTouched += 1;
     scheduleDisplayPreferencesSave();
   }
+  const THEME_CANVAS_COLORS = {
+    dawn: "#f4f1ea",
+    light: "#eef3ec",
+    courtyard: "#eef3ec",
+    dusk: "#faf1e8",
+    night: "#15171f",
+    dark: "#15171f",
+    walnut: "#1d1a16",
+    contrast: "#ffffff",
+  };
+  const DARK_THEME_IDS = new Set(["night", "dark", "walnut"]);
+  function syncThemeColorMeta(themeId = appearance.theme) {
+    const root = document.documentElement;
+    const isDark = DARK_THEME_IDS.has(themeId);
+    let color = THEME_CANVAS_COLORS[themeId] || THEME_CANVAS_COLORS.courtyard;
+    try {
+      if (typeof getComputedStyle === "function" && root) {
+        const computed = getComputedStyle(root).getPropertyValue("--t-canvas").trim();
+        if (computed) color = computed;
+      }
+    } catch (_) {}
+    const updateMeta = (name, value) => {
+      const meta = document.querySelector?.(`meta[name="${name}"]`);
+      meta?.setAttribute?.("content", value);
+    };
+    updateMeta("theme-color", color);
+    updateMeta("color-scheme", isDark ? "dark" : "light");
+    if (root?.style) root.style.colorScheme = isDark ? "dark" : "light";
+  }
   function applyAppearance() {
     const root = document.documentElement;
     for (const [name, spec] of Object.entries(dimensions)) root.dataset[spec.dataset] = appearance[name];
     root.dataset.themeReady = "";
+    syncThemeColorMeta(appearance.theme);
   }
-  /* 主题叠化：自定义属性不能插值，所以不逐属性过渡，
-     而是盖一层用旧主题渲染的覆层再淡出——视觉上是两个主题叠化。
-     覆层要先把旧主题的 data-theme 写回去取色，取完再换新主题、淡出覆层。 */
+  /* 主题切换：用 :root.is-theme-switching 单帧冻结局部过渡（消除按钮/芯片滞后 167ms 棋盘撕裂），
+     支持 View Transition 时执行 160ms 真实像素叠化（零纯色黑屏/白屏遮幕），
+     否则或减少动效/入场期间执行原子单帧瞬切，并同步通知所有已挂载嵌入工作区。 */
   function crossfadeTheme(next) {
     const root = document.documentElement;
-    const previous = root.dataset.theme;
+    if (!root) return;
+    const previous = root.dataset?.theme;
     const reduced = appearance.motion !== "full"
       || matchMedia?.("(prefers-reduced-motion: reduce)").matches;
-    /* 入场期间不叠化，直接换色。
-       理由：叠化覆层是「整页快照」，而入场时小屋是 position:fixed
-       且正在被 transform 缩放——快照会把那个中间状态连同被裁切的一半
-       一起复制下来，淡出过程中能看到一层撕裂的影子。
-       入场只有几秒，这几秒里换主题直接生效即可（本来也没有对比基准
-       可言，用户正盯着小屋）。 */
-    const entering = document.body.classList.contains("is-entrance");
-    if (reduced || entering || !previous || previous === next) {
+    const entering = Boolean(document.body?.classList?.contains?.("is-entrance"));
+    const commit = () => {
+      root.classList?.add?.("is-theme-switching");
       root.dataset.theme = next;
-      return;
+      syncThemeColorMeta(next);
+      sendWorkspace({kind:"theme", theme:next});
+      try { void root.offsetHeight; } catch (_) {}
+    };
+    const releaseGuard = () => {
+      root.classList?.remove?.("is-theme-switching");
+    };
+    if (!reduced && !entering && previous && previous !== next && typeof document.startViewTransition === "function") {
+      try {
+        const transition = document.startViewTransition(commit);
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          releaseGuard();
+        };
+        if (transition?.finished && typeof transition.finished.finally === "function") {
+          transition.finished.finally(finish);
+        }
+        setTimeout(finish, 360)?.unref?.();
+        return;
+      } catch (_) { /* 后台页签等场景下回退原子瞬切 */ }
     }
-    const veil = document.createElement("div");
-    veil.className = "theme-crossfade";
-    veil.setAttribute("aria-hidden", "true");
-    veil.dataset.theme = previous;
-    document.body.appendChild(veil);
-    // 强制一次布局，让覆层带着旧主题的底色完成首次绘制，否则首帧就是透明的。
-    void veil.offsetHeight;
-    root.dataset.theme = next;
-    veil.classList.add("is-fading");
-    veil.addEventListener("transitionend", () => veil.remove(), {once:true});
-    // 兜底：动效维度可能在过渡途中被改掉，transitionend 就不再触发。
-    setTimeout(() => veil.remove(), 1000);
+    const guard = window.CompanionTheme?.freezeTransitions?.(root);
+    commit();
+    if (guard && typeof guard.scheduleRelease === "function") {
+      guard.scheduleRelease();
+    } else if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(releaseGuard));
+    } else {
+      setTimeout(releaseGuard, 32)?.unref?.();
+    }
+  }
+  function broadcastThemeChanged(themeValue) {
+    const scheme = (themeValue === "night" || themeValue === "walnut") ? "dark" : "light";
+    const detail = {theme: themeValue, scheme};
+    try {
+      if (typeof CustomEvent === "function") {
+        window.dispatchEvent?.(new CustomEvent("companion:theme-changed", {detail}));
+      }
+    } catch (_) {}
+    const payload = {type: "companion:theme-changed", channel: "companion-extension", theme: themeValue, scheme};
+    for (const owner of workspaceFrames.keys()) {
+      try {
+        if (owner.isConnected) owner.contentWindow?.postMessage(payload, "*");
+      } catch (_) {}
+    }
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(payload, "*");
+      }
+    } catch (_) {}
   }
   function setAppearance(name, value) {
     const spec = dimensions[name];
     if (!spec || !spec.values.includes(value) || appearance[name] === value) return appearance[name];
-    if (name === "theme") crossfadeTheme(value);
     appearance[name] = value;
-    if (name !== "theme") applyAppearance();
-    try { localStorage.setItem(spec.key, value); } catch (_) {}
+    if (name === "theme") crossfadeTheme(value);
+    else applyAppearance();
+    writeWebStorage("local", spec.key, value);
     displayPreferencesChanged();
-    if (name === "theme") sendWorkspace({kind:"theme",theme:value});
-    else sendWorkspace({kind:"appearance",name,value});
+    if (name === "theme") {
+      broadcastThemeChanged(value);
+    } else {
+      sendWorkspace({kind:"appearance",name,value});
+    }
     return appearance[name];
   }
   function setFollowLight(on) {
     const next = !!on, changed = followLight !== next;
     followLight = next;
-    try { localStorage.setItem(themeLightKey, followLight ? "on" : "off"); } catch (_) {}
+    writeWebStorage("local", themeLightKey, followLight ? "on" : "off");
     if (changed) displayPreferencesChanged();
     return followLight;
   }
@@ -463,7 +828,23 @@ window.CompanionProduct = (() => {
     for (const [name, spec] of Object.entries(dimensions)) setAppearance(name, spec.fallback);
     return {...appearance};
   }
-  applyAppearance();
+  const initialRootTheme = typeof document !== "undefined" ? (document.documentElement?.dataset?.theme || "") : "";
+  if (hasLocalThemePreference) {
+    applyAppearance();
+  } else {
+    const root = typeof document !== "undefined" ? document.documentElement : null;
+    const preserveDark = initialRootTheme === "night" || initialRootTheme === "dark" || initialRootTheme === "walnut"
+      || Boolean(typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+    if (root?.dataset) {
+      for (const [name, spec] of Object.entries(dimensions)) {
+        if (name === "theme" && preserveDark) continue;
+        root.dataset[spec.dataset] = appearance[name];
+      }
+      if (preserveDark && !initialRootTheme) root.dataset.theme = "night";
+      root.dataset.themeReady = "";
+    }
+    syncThemeColorMeta(preserveDark ? (initialRootTheme === "walnut" ? "walnut" : "night") : appearance.theme);
+  }
   function setTheme(theme) { return setAppearance("theme", theme); }
   function sendWorkspace(payload) {
     for (const owner of workspaceFrames.keys()) {
@@ -522,6 +903,11 @@ window.CompanionProduct = (() => {
   };
   const scopeKey = () => JSON.stringify([catalog?.installation_id, catalog?.operator_id,
     selected.bot_id, selected.target_id, selected.role_id]);
+  const roomLayoutScope = () => bridgeReady && (!loading || catalog)
+    ? JSON.stringify(catalog
+      ? [catalog.installation_id, selected.bot_id, selected.target_id, selected.role_id]
+      : [null, null, null, null])
+    : null;
   function browserPreferencesFeedback(message) {
     if (browserPreferenceNotice === message) return;
     browserPreferenceNotice = message;
@@ -530,11 +916,16 @@ window.CompanionProduct = (() => {
     changed({kind:"browser-preferences", message});
   }
   function restoreBrowserPreferences(preferences) {
-    for (const name of ["selection", "room_card_position"]) {
+    for (const name of ["selection", "room_card_position", "room_card_collapsed"]) {
       if (loadedBrowserPreferences.has(name)) continue;
       browserPreferenceValues[name] = preferences?.[name] ?? null;
       loadedBrowserPreferences.add(name);
     }
+  }
+  function browserPreferenceMatches(saved, name, value) {
+    if (value === null) return (saved?.[name] ?? null) === null;
+    if (typeof value === "boolean") return saved?.[name] === value;
+    return Boolean(saved?.[name]) && Object.entries(value).every(([key, item]) => saved[name][key] === item);
   }
   function saveBrowserPreferences(patch) {
     const identity = browserPreferenceIdentity;
@@ -551,15 +942,17 @@ window.CompanionProduct = (() => {
       if (!revisions.size) return true;
       const snapshot = JSON.parse(JSON.stringify(Object.fromEntries(
         [...revisions.keys()].map(name => [name, browserPreferenceValues[name]]))));
-      try {
+      const commit = async payload => {
         // Save outstanding edits together, including edits from a failed request.
-        await api("POST", "page/browser-preferences", snapshot);
+        await api("POST", "page/browser-preferences", payload);
         const result = await api("GET", "page/browser-preferences");
         const saved = result?.preferences;
-        const matches = Object.entries(snapshot).every(([name, value]) => value === null
-          ? saved?.[name] === null
-          : saved?.[name] && Object.entries(value).every(([key, item]) => saved[name][key] === item));
+        const matches = Object.entries(payload).every(([name, value]) => browserPreferenceMatches(saved, name, value));
         if (!matches) throw fail("browser_preferences_not_saved");
+        return saved;
+      };
+      try {
+        const saved = await commit(snapshot);
         if (identity === browserPreferenceIdentity) {
           restoreBrowserPreferences(saved);
           for (const [name, savedRevision] of revisions)
@@ -567,7 +960,27 @@ window.CompanionProduct = (() => {
           if (!unsavedBrowserPreferences.size) browserPreferencesFeedback("");
         }
         return true;
-      } catch (_) {
+      } catch (error) {
+        // Graceful fallback when running against an older host that does not yet recognize room_card_collapsed.
+        if (error?.code === "browser_preferences_invalid" && Object.hasOwn(snapshot, "room_card_collapsed")) {
+          if (unsavedBrowserPreferences.get("room_card_collapsed") === revisions.get("room_card_collapsed")) {
+            unsavedBrowserPreferences.delete("room_card_collapsed");
+          }
+          const requiredOnly = Object.fromEntries(
+            Object.entries(snapshot).filter(([name]) => name !== "room_card_collapsed"));
+          if (!Object.keys(requiredOnly).length) return false;
+          try {
+            const saved = await commit(requiredOnly);
+            if (identity === browserPreferenceIdentity) {
+              restoreBrowserPreferences(saved);
+              for (const [name, savedRevision] of revisions)
+                if (name !== "room_card_collapsed" && unsavedBrowserPreferences.get(name) === savedRevision)
+                  unsavedBrowserPreferences.delete(name);
+              if (!unsavedBrowserPreferences.size) browserPreferencesFeedback("");
+            }
+            return true;
+          } catch (_) { /* fall through to standard cookie feedback */ }
+        }
         if (identity === browserPreferenceIdentity) browserPreferencesFeedback(
           "浏览器 Cookie 未能保存，角色、窗口或卡片位置的更改可能在重新打开后丢失。请检查浏览器 Cookie 设置与连接。");
         return false;
@@ -586,8 +999,14 @@ window.CompanionProduct = (() => {
      只转发 message、会丢掉信封其余字段。所以取码要看两处，不能只认 data.code；
      下面 api() 里的英文措辞兜底只是老桥接形态的退路。 */
   const CODE = /^[a-z][a-z0-9_]{2,60}$/;
-  const codeOf = wrapped => wrapped?.data?.code
-    || (CODE.test(wrapped?.message || "") ? wrapped.message : "") || "";
+  function responseCode(message) {
+    if (typeof message !== "string") return "";
+    if (/^(未找到该路由|route (?:was )?not found|no matching route)[。.]?$/i.test(message.trim())) {
+      return "route_not_found";
+    }
+    return CODE.test(message) ? message : "";
+  }
+  const codeOf = wrapped => wrapped?.data?.code || responseCode(wrapped?.message);
   /* The current Dashboard bridge resolves the inner ``data`` object.  Older
      bridges can still return the whole envelope, while some legitimate inner
      payloads use ``status: "ok"`` for their own diagnostic state.  Envelope
@@ -598,12 +1017,12 @@ window.CompanionProduct = (() => {
   const isEnvelope = value => !!value && typeof value === "object" && !Array.isArray(value)
     && ["ok", "error"].includes(value.status) && hasOwn(value, "data")
     && Object.keys(value).every(name => ENVELOPE_KEYS.has(name));
-  function unwrap(response) {
+  function unwrap(response, isWrite = false) {
     const dataOnly = response && typeof response === "object" && !Array.isArray(response)
       && Object.keys(response).length === 1 && hasOwn(response, "data");
     const wrapped = isEnvelope(response) ? response : dataOnly && isEnvelope(response.data) ? response.data : null;
     if (wrapped?.status === "error") {
-      const err = fail(codeOf(wrapped) || "invalid_response", true);
+      const err = fail(codeOf(wrapped) || "invalid_response", true, isWrite);
       if (wrapped.data && typeof wrapped.data === "object" && !Array.isArray(wrapped.data)) err.details = wrapped.data;
       throw err;
     }
@@ -612,11 +1031,103 @@ window.CompanionProduct = (() => {
        envelope fields.  Only unwrap the exact {data: ...} shape. */
     if (!wrapped && dataOnly
         && response.data && typeof response.data === "object" && !Array.isArray(response.data)) value = response.data;
-    if (!value || typeof value !== "object" || Array.isArray(value)) throw fail("invalid_response");
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw fail("invalid_response", false, isWrite);
     return value;
   }
   const DEFAULT_API_TIMEOUT_MS = 15000;
   const MAX_API_TIMEOUT_MS = 300000;
+  const GET_CACHE_TTL_MS = 15000;
+  const GET_CACHE_MAX_ENTRIES = 128;
+  const inFlightGets = new Map();
+  const getResponseCache = new Map();
+  let getMutationEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const cloneGetValue = value => {
+    if (value == null || typeof value !== "object") return value;
+    try {
+      if (typeof structuredClone === "function") return structuredClone(value);
+    } catch (_) {}
+    try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
+  };
+  function invalidateGetCache(prefix = "") {
+    getMutationEpoch += 1;
+    if (!prefix) {
+      getResponseCache.clear();
+      inFlightGets.clear();
+      return;
+    }
+    for (const key of [...getResponseCache.keys()]) {
+      if (key.includes(prefix)) getResponseCache.delete(key);
+    }
+    for (const key of [...inFlightGets.keys()]) {
+      if (key.includes(prefix)) inFlightGets.delete(key);
+    }
+  }
+  function emitConfigChanged(detail = {}) {
+    const payload = detail && typeof detail === "object" ? { ...detail } : {};
+    invalidateGetCache();
+    try { window.CompanionWorkbench?.invalidateCache?.(payload.group || ""); } catch (_) {}
+    if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") {
+      const makeEvent = name => (typeof window.CustomEvent === "function"
+        ? new window.CustomEvent(name, { detail: payload })
+        : Object.assign(new Event(name), { detail: payload }));
+      try { window.dispatchEvent(makeEvent("companion:config-changed")); } catch (_) {}
+      const isVoice = payload.voice === true
+        || payload.domain === "voice"
+        || (Array.isArray(payload.changedFields) && payload.changedFields.some(f => String(f || "").startsWith("voice_")));
+      if (isVoice) {
+        try { window.dispatchEvent(makeEvent("companion:voice-config-changed")); } catch (_) {}
+      }
+    }
+  }
+  function dedupGet(cacheKey, fetcher, {ttlMs = GET_CACHE_TTL_MS, bypassCache = false, dedupOnly = false} = {}) {
+    if (bypassCache) {
+      return Promise.resolve().then ? (() => {
+        try { return Promise.resolve(fetcher()); } catch (syncError) { return Promise.reject(syncError); }
+      })() : Promise.resolve(fetcher());
+    }
+    if (!dedupOnly && ttlMs > 0) {
+      const cached = getResponseCache.get(cacheKey);
+      if (cached) {
+        if (Date.now() - cached.at <= ttlMs) {
+          return Promise.resolve(cloneGetValue(cached.value));
+        }
+        getResponseCache.delete(cacheKey);
+      }
+    }
+    if (inFlightGets.has(cacheKey)) {
+      return inFlightGets.get(cacheKey).then(cloneGetValue);
+    }
+    const epochAtStart = getMutationEpoch;
+    let rawPromise;
+    try {
+      rawPromise = Promise.resolve(fetcher());
+    } catch (syncError) {
+      return Promise.reject(syncError);
+    }
+    const shared = rawPromise.then(value => {
+      if (inFlightGets.get(cacheKey) === shared) inFlightGets.delete(cacheKey);
+      if (ttlMs > 0 && epochAtStart === getMutationEpoch) {
+        if (getResponseCache.size >= GET_CACHE_MAX_ENTRIES) {
+          const oldestKey = getResponseCache.keys().next().value;
+          if (oldestKey !== undefined) getResponseCache.delete(oldestKey);
+        }
+        getResponseCache.set(cacheKey, {at: Date.now(), value: cloneGetValue(value)});
+      }
+      return value;
+    }, error => {
+      if (inFlightGets.get(cacheKey) === shared) inFlightGets.delete(cacheKey);
+      throw error;
+    });
+    inFlightGets.set(cacheKey, shared);
+    return shared.then(cloneGetValue);
+  }
   const requestTimeout = options => Number.isInteger(options?.timeoutMs)
     && options.timeoutMs >= 1000
     ? Math.min(options.timeoutMs, MAX_API_TIMEOUT_MS) : DEFAULT_API_TIMEOUT_MS;
@@ -628,9 +1139,18 @@ window.CompanionProduct = (() => {
     try { return await Promise.race([promise, new Promise((_,reject) => {timer = setTimeout(() => reject(fail("bridge_timeout")),timeoutMs);})]); }
     finally { clearTimeout(timer); }
   }
-  async function api(method, path, body, options) {
+  async function validateBridgeIdentity(activeBridge) {
+    const context = await bounded(activeBridge.ready());
+    if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
+  }
+  async function apiRaw(method, path, body, options) {
     const timeoutMs = requestTimeout(options), startedAt = Date.now();
-    try { return unwrap(await bounded(method === "GET" ? bridge.apiGet(path,body) : bridge.apiPost(path,body), timeoutMs)); }
+    const isWrite = String(method || "GET").toUpperCase() !== "GET";
+    try {
+      const activeBridge = bridge || await bridgeFor();
+      if (!bridgeReady) await validateBridgeIdentity(activeBridge);
+      return unwrap(await bounded(method === "GET" ? activeBridge.apiGet(path,body) : activeBridge.apiPost(path,body), timeoutMs), isWrite);
+    }
     catch(error) {
       if (error?.code === "bridge_timeout") {
         console.warn("[CompanionV2] Dashboard request timed out", {
@@ -642,28 +1162,40 @@ window.CompanionProduct = (() => {
          机器码本身是一份服务端回执：除连接层/宿主内部错误外，都按 confirmed
          交给调用方；否则一次明确回绝会被当成「结果未知」反复核对。 */
       const code = (typeof error?.code === "string" && error.code)
-        ? error.code : (CODE.test(error?.message || "") ? error.message : "");
+        ? error.code : responseCode(error?.message);
       if (code) {
         const confirmed = error.confirmed === true || !isUncertainCode(code);
         const details = error?.details && typeof error.details === "object" ? error.details : undefined;
         if (errors[code]) {
-          const err = fail(code, confirmed);
+          const err = fail(code, confirmed, isWrite);
           if (details) err.details = details;
           throw err;
         }
-        if (confirmed) throw Object.assign(
-          new Error(method === "POST"
-            ? `保存没有通过（错误码：${code}），草稿已保留，请按提示调整后再试。`
-            : `读取没有完成（错误码：${code}），请刷新后重试。`),
-          {code, confirmed: true, ...(details ? {details} : {})});
-        const err = fail(code, false);
+        if (confirmed) {
+          const err = fail(code, true, isWrite);
+          if (details) err.details = details;
+          throw err;
+        }
+        const err = fail(code, false, isWrite);
         if (details) err.details = details;
         throw err;
       }
-      if (/initialized|explicit V2 profile/i.test(error.message)) throw fail("staging_not_initialized", true);
-      if (/Dashboard|sign in/i.test(error.message)) throw fail("dashboard_identity_required", true);
-      throw fail("invalid_response");
+      if (/initialized|explicit V2 profile/i.test(error.message)) throw fail("staging_not_initialized", true, isWrite);
+      if (/Dashboard|sign in/i.test(error.message)) throw fail("dashboard_identity_required", true, isWrite);
+      throw fail("invalid_response", false, isWrite);
     }
+  }
+  function api(method, path, body, options) {
+    const verb = String(method || "GET").toUpperCase();
+    if (verb !== "GET") {
+      invalidateGetCache();
+      return apiRaw(verb, path, body, options).finally(() => { invalidateGetCache(); });
+    }
+    const bypassCache = options?.bypassCache === true || options?.cache === false
+      || (body && typeof body === "object" && (body.refresh === "1" || body.refresh === "true" || body.refresh === 1 || body.refresh === true));
+    const ttlMs = typeof options?.ttlMs === "number" ? options.ttlMs : (bypassCache ? 0 : GET_CACHE_TTL_MS);
+    const cacheKey = `${scopeKey()}|GET|${path}|${stableQueryKey(body)}`;
+    return dedupGet(cacheKey, () => apiRaw("GET", path, body, options), {ttlMs, bypassCache});
   }
   /* 桥的 endpoint 是**插件相对**路径：不带前导斜杠，也**不带插件目录名**。
    *
@@ -729,7 +1261,7 @@ window.CompanionProduct = (() => {
       unsavedBrowserPreferences.clear();
       loadedBrowserPreferences.clear();
       browserPreferenceIdentity = key;
-      browserPreferenceValues = {selection:null, room_card_position:null};
+      browserPreferenceValues = {selection:null, room_card_position:null, room_card_collapsed:null};
       browserPreferenceNotice = "";
     }
     if (preferencesResult?.status === "fulfilled") {
@@ -750,8 +1282,13 @@ window.CompanionProduct = (() => {
     else if (preferred.target_id && !context) selectionNotice = "上次选择的窗口已不可用，当前角色保持不变；请重新选择窗口。";
     notifyScope();
     // A failed read must not overwrite the previous Cookie with a default role.
-    return !loadedBrowserPreferences.has("selection")
-      ? Promise.resolve(false) : persistSelection();
+    if (!loadedBrowserPreferences.has("selection")) return Promise.resolve(false);
+    const nextSelection = selected.bot_id && selected.role_id ? {...selected} : null;
+    if (!unsavedBrowserPreferences.size
+        && browserPreferenceMatches(browserPreferenceValues, "selection", nextSelection)) {
+      return Promise.resolve(true);
+    }
+    return persistSelection();
   }
   let summaryRequest = 0;
   const SUMMARY_CACHE_MS = 45000;
@@ -765,7 +1302,7 @@ window.CompanionProduct = (() => {
     const memory = summaryCache.get(key);
     if (memory && Date.now() - memory.at <= SUMMARY_CACHE_MS) return memory;
     try {
-      const all = JSON.parse(window.sessionStorage?.getItem(SUMMARY_CACHE_KEY) || "{}");
+      const all = JSON.parse(readWebStorage("session", SUMMARY_CACHE_KEY) || "{}");
       const value = all?.[key];
       if (value && Date.now() - Number(value.at || 0) <= SUMMARY_CACHE_MS) {
         summaryCache.set(key, value);
@@ -777,10 +1314,10 @@ window.CompanionProduct = (() => {
   function writeSummaryCache(key, value) {
     summaryCache.set(key, value);
     try {
-      const all = JSON.parse(window.sessionStorage?.getItem(SUMMARY_CACHE_KEY) || "{}");
+      const all = JSON.parse(readWebStorage("session", SUMMARY_CACHE_KEY) || "{}");
       all[key] = value;
       const entries = Object.entries(all).filter(([, item]) => item && Date.now() - Number(item.at || 0) <= SUMMARY_CACHE_MS).slice(-8);
-      window.sessionStorage?.setItem(SUMMARY_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
+      writeWebStorage("session", SUMMARY_CACHE_KEY, JSON.stringify(Object.fromEntries(entries)));
     } catch {}
   }
   function paintCachedSummary(cached) {
@@ -790,38 +1327,47 @@ window.CompanionProduct = (() => {
     changed({kind:"state-refresh"});
   }
   async function loadSummary(ticket, {force=false} = {}) {
-    const key = summaryCacheKey();
-    const cached = force ? null : readSummaryCache(key);
-    if (cached) {
-      paintCachedSummary(cached);
-      setTimeout(() => {
-        if (ticket !== generation) return;
-        loadSummary(ticket, {force:true}).then(ok => { if (ok && ticket === generation) changed({kind:"state-refresh"}); }).catch(() => {});
-      }, 0);
-      return true;
-    }
-    const request = ++summaryRequest;
-    const current = role();
-    const names = ["life","state","growth"].filter(name => current?.[name+"_api"]);
-    if (target()?.scope_kind === "private") {
-      names.push(...["memory","relationships"].filter(name => current?.[name+"_api"]));
-    }
-    const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined)));
-    if (ticket !== generation || request !== summaryRequest) return false;
-    const fresh = {}, rejected = {}, rejectedCodes = {};
-    results.forEach((result,index) => {
-      if(result.status === "fulfilled") fresh[names[index]] = result.value;
-      else {
-        const code = result.reason?.code || "";
-        rejected[names[index]] = errors[code] || "暂不可读取";
-        rejectedCodes[names[index]] = code;
+    const loadingToken = ++summaryLoadingToken;
+    summaryLoading = true;
+    try {
+      const key = summaryCacheKey();
+      const cached = force ? null : readSummaryCache(key);
+      if (cached) {
+        paintCachedSummary(cached);
+        setTimeout(() => {
+          if (ticket !== generation) return;
+          loadSummary(ticket, {force:true}).then(ok => { if (ok && ticket === generation) changed({kind:"state-refresh"}); }).catch(() => {});
+        }, 0);
+        return true;
       }
-    });
-    data = fresh; failures = rejected; failureCodes = rejectedCodes;
-    if (Object.keys(fresh).length) {
-      writeSummaryCache(key, {at: Date.now(), data: fresh, failures: rejected, failureCodes: rejectedCodes});
+      const request = ++summaryRequest;
+      const current = role();
+      const names = ["life","state","growth"].filter(name => current?.[name+"_api"]);
+      if (target()?.scope_kind === "private") {
+        names.push(...["memory","relationships"].filter(name => current?.[name+"_api"]));
+      }
+      const results = await Promise.allSettled(names.map(name => api("GET",relative(current[name+"_api"]),["memory","relationships","growth"].includes(name)?{limit:3}:undefined,{bypassCache:force})));
+      if (ticket !== generation || request !== summaryRequest) return false;
+      const fresh = {}, rejected = {}, rejectedCodes = {};
+      results.forEach((result,index) => {
+        if(result.status === "fulfilled") fresh[names[index]] = result.value;
+        else {
+          const code = result.reason?.code || "";
+          rejected[names[index]] = errors[code] || "暂不可读取";
+          rejectedCodes[names[index]] = code;
+        }
+      });
+      data = fresh; failures = rejected; failureCodes = rejectedCodes;
+      if (Object.keys(fresh).length) {
+        writeSummaryCache(key, {at: Date.now(), data: fresh, failures: rejected, failureCodes: rejectedCodes});
+      }
+      return true;
+    } finally {
+      if (ticket === generation && loadingToken === summaryLoadingToken) {
+        summaryLoading = false;
+        changed({kind:"state-refresh"});
+      }
     }
-    return true;
   }
   async function refreshSummary() {
     if(!bridgeReady||!catalog||!role())return false;
@@ -834,7 +1380,7 @@ window.CompanionProduct = (() => {
   async function connect(callback) {
     if (callback) changed = callback;
     const ticket = ++generation;
-    loading = true; notice = "正在读取角色与会话…"; data = {}; failures = {}; failureCodes = {};
+    loading = true; summaryLoading = false; notice = "正在读取角色与会话…"; data = {}; failures = {}; failureCodes = {};
     catalog = manifest = null; growthPage = null; bridgeReady = false;
     changed();
     try {
@@ -842,32 +1388,69 @@ window.CompanionProduct = (() => {
          宿主注入桥晚于脚本执行是正常时序，旧写法会因此判成「未连接」。 */
       bridge = await whenBridgeReady();
       if (ticket !== generation) return;
-      const context = await bounded(bridge.ready());
+      await validateBridgeIdentity(bridge);
       if (ticket !== generation) return;
-      if (context?.pluginName !== HOST) throw fail("dashboard_identity_required");
       bridgeReady = true;
       // The SDK writes its light/dark alias on every context update. Restore the
-      // cottage's browser preference after that write, including future updates.
+      // cottage's preference after that write, but when localStorage had no saved
+      // theme (sandboxed iframe), wait briefly for display-preferences before
+      // painting the fallback theme so dark users do not see a bright cold-boot flash.
       releaseAppearanceContext?.();
+      let appearanceHydrated = hasLocalThemePreference || preferencesTouched > 0;
       const restoreAppearance = () => {
         applyAppearance();
         sendWorkspace({kind:"appearance",appearance:{...appearance}});
       };
-      releaseAppearanceContext = bridge.onContext?.(restoreAppearance) || null;
-      restoreAppearance();
+      const handleAppearanceContext = ctx => {
+        if (!appearanceHydrated && preferencesTouched === 0) {
+          const root = typeof document !== "undefined" ? document.documentElement : null;
+          const hostDark = ctx?.isDark === true || ctx?.theme === "dark" || root?.dataset?.theme === "dark";
+          if (hostDark && root?.dataset) {
+            root.dataset.theme = "night";
+            syncThemeColorMeta("night");
+          }
+          return;
+        }
+        restoreAppearance();
+      };
+      releaseAppearanceContext = bridge.onContext?.(handleAppearanceContext) || null;
       const settle = promise => promise.then(value => ({status:"fulfilled",value}), reason => ({status:"rejected",reason}));
       const preferencesRevision = preferencesTouched, preferencesChangedBeforeLoad = preferencesRevision > 0;
-      const preferencesTask = settle(api("GET","page/display-preferences"));
-      const browserPreferencesTask = settle(api("GET","page/browser-preferences"));
-      const manifestTask = settle(api("GET","integration/manifest"));
-      const directoryTask = settle(api("GET","page/targets"));
+      const preferencesTask = settle(api("GET","page/display-preferences",undefined,{bypassCache:true}));
+      const browserPreferencesTask = settle(api("GET","page/browser-preferences",undefined,{bypassCache:true}));
+      const manifestTask = settle(api("GET","integration/manifest",undefined,{bypassCache:true}));
+      const extensionCardsTask = settle(api("GET","page/extension-cards",undefined,{bypassCache:true}));
+      const directoryTask = settle(api("GET","page/targets",undefined,{bypassCache:true}));
+      let appearanceFallbackTimer = null;
+      if (appearanceHydrated) {
+        restoreAppearance();
+      } else {
+        appearanceFallbackTimer = setTimeout(() => {
+          appearanceFallbackTimer = null;
+          if (appearanceHydrated || ticket !== generation || preferencesRevision !== preferencesTouched) return;
+          appearanceHydrated = true;
+          restoreAppearance();
+        }, 250);
+      }
       preferencesTask.then(result => {
+        if (appearanceFallbackTimer) {
+          clearTimeout(appearanceFallbackTimer);
+          appearanceFallbackTimer = null;
+        }
         if (ticket !== generation || preferencesRevision !== preferencesTouched) return;
-        if (result.status !== "fulfilled") return;
+        const wasHydrated = appearanceHydrated;
+        appearanceHydrated = true;
+        if (result.status !== "fulfilled") {
+          if (!wasHydrated) restoreAppearance();
+          return;
+        }
         if (preferencesChangedBeforeLoad) { scheduleDisplayPreferencesSave(); return; }
         const saved = result.value?.preferences;
         if (saved) applyDisplayPreferences(saved);
-        else if (!preferencesAreDefault()) scheduleDisplayPreferencesSave();
+        else {
+          if (!wasHydrated) restoreAppearance();
+          if (!preferencesAreDefault()) scheduleDisplayPreferencesSave();
+        }
       });
       const [directoryResult, browserPreferencesResult] = await Promise.all([directoryTask, browserPreferencesTask]);
       if (ticket !== generation) return;
@@ -877,12 +1460,20 @@ window.CompanionProduct = (() => {
         if (!Array.isArray(directory.targets) || !directory.installation_id || directory.targets.some(t => !Array.isArray(t.roles))) throw fail("invalid_response");
         catalog = directory; await chooseDefault(browserPreferencesResult); notice = "";
         if (ticket !== generation) return;
+        summaryLoading = true;
         loading = false; changed();
         summaryTask = loadSummary(ticket);
       } else notice = errors[directoryResult.reason?.code] || "暂时无法读取授权对象。请在账号与会话中检查连接。";
       const manifestResult = await manifestTask;
       if (ticket !== generation) return;
       manifest = manifestResult.status === "fulfilled" ? manifestResult.value : null;
+      if (manifest) changed({kind:"integration-refresh"});
+      const cardsResult = await extensionCardsTask;
+      if (ticket !== generation) return;
+      extensionCards = cardsResult.status === "fulfilled" && Array.isArray(cardsResult.value?.cards)
+        ? cardsResult.value.cards : [];
+      if (extensionCards.length) changed({kind:"extension-cards-refresh"});
+      if (primaryWorldProvider()) void refreshWorldGlobe();
       if (summaryTask) await summaryTask;
       if (!manifest && !notice) notice = "核心工作区已连接，插件能力目录暂不可读取。";
     } catch(error) {if(ticket === generation) {notice = errors[error.code] || "连接失败，请刷新核对。";catalog = manifest = null;data = {};failures = {};failureCodes = {};}}
@@ -891,8 +1482,10 @@ window.CompanionProduct = (() => {
   async function refreshDirectoryAfterMapping() {
     if (!bridgeReady || !bridge) return;
     const ticket = ++generation;
-    const results = await Promise.allSettled([api("GET", "page/targets"), api("GET", "integration/manifest"),
-      api("GET", "page/browser-preferences")]);
+    summaryLoading = false;
+    invalidateGetCache();
+    const results = await Promise.allSettled([api("GET", "page/targets", undefined, {bypassCache:true}), api("GET", "integration/manifest", undefined, {bypassCache:true}),
+      api("GET", "page/browser-preferences", undefined, {bypassCache:true})]);
     if (ticket !== generation) return;
     if (results[0].status !== "fulfilled") throw results[0].reason;
     const directory = results[0].value;
@@ -904,6 +1497,7 @@ window.CompanionProduct = (() => {
     if (ticket !== generation) return;
     growthPage = null; growthCursor = null;
     rebindWorkspaceContexts();
+    summaryLoading = true;
     loading = false; changed();
     await loadSummary(ticket);
     if (ticket !== generation) return;
@@ -957,9 +1551,37 @@ window.CompanionProduct = (() => {
     await refreshIntegrations();
     return result;
   }
+  async function refreshExtensionCards() {
+    try {
+      const result = await api("GET", "page/extension-cards");
+      extensionCards = Array.isArray(result?.cards) ? result.cards : [];
+    } catch (_) {
+      extensionCards = [];
+    }
+    changed({kind:"extension-cards-refresh"});
+    if (primaryWorldProvider()) void refreshWorldGlobe();
+    else if (worldGlobe?.connected) { worldGlobe = null; changed({kind:"world-globe-refresh"}); }
+    return extensionCards.map(item => ({...item}));
+  }
+  async function refreshWorldGlobe({quiet = false} = {}) {
+    if (!bridgeReady || !bridge) return worldGlobe;
+    const roleId = selected?.role_id || role()?.role_id || "";
+    const scopeKind = target()?.scope_kind === "group" ? "group" : "private";
+    const params = {scope: scopeKind};
+    if (typeof roleId === "string" && roleId.trim()) params.role_id = roleId.trim().slice(0, 160);
+    try {
+      const result = await api("GET", "page/world-globe", params);
+      worldGlobe = result && typeof result === "object" ? result : null;
+    } catch (_) {
+      worldGlobe = null;
+    }
+    if (!quiet) changed({kind:"world-globe-refresh"});
+    return worldGlobe;
+  }
   async function refreshIntegrations() {
-    manifest = await api("GET", "integration/manifest");
+    manifest = await api("GET", "integration/manifest", undefined, {bypassCache:true});
     changed({kind:"integration-refresh"});
+    if (primaryWorldProvider()) void refreshWorldGlobe();
     return manifest;
   }
   function acquaintanceDirectory() {
@@ -976,13 +1598,16 @@ window.CompanionProduct = (() => {
     }
     const ticket = ++generation;
     selected = next; selectionNotice = "";
+    invalidateGetCache();
     const preferencesSave = persistSelection();
     data = {}; failures = {}; failureCodes = {}; growthPage = null; growthCursor = null;
     rebindWorkspaceContexts();
+    summaryLoading = true;
     loading = false;
     notifyScope();
     if (!quiet) changed();
     await Promise.all([loadSummary(ticket), preferencesSave]);
+    if (ticket === generation && primaryWorldProvider()) void refreshWorldGlobe();
     if(ticket === generation) {if(!quiet) changed(); else renderScope();}
     return ticket === generation;
   }
@@ -1026,6 +1651,17 @@ window.CompanionProduct = (() => {
   function scopeVisible() {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
+  const USER_SUBJECT_PREFIX = /^(?:onebot|qq-official|lark|weixin|wechat-native|telegram|discord|douyin|webchat)-user:/i;
+  const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
+  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const readablePeerId = (item, value) => {
+    const numeric = nativeId(value);
+    if (numeric) return numeric;
+    const text = String(value || "").trim();
+    if (!text || USER_SUBJECT_PREFIX.test(text) || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text)
+        || /^[a-f0-9]{24,}$/i.test(text)) return "";
+    return platformLabel(item) === "WebChat" ? text : "";
+  };
   function targetLabel(item) {
     const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
     const rawId = isGroup ? item.group_id : item.participant_id;
@@ -1033,24 +1669,26 @@ window.CompanionProduct = (() => {
       return isGroup ? "全部群聊（通配路由）" : "全部私聊（通配路由）";
     }
     const kind = isGroup ? "群聊" : "私聊";
-    const id = nativeId(rawId);
-    return `${kind} ${item.display_name ? item.display_name + (id ? `（${id}）` : "") : id || "当前对象"}`;
+    const id = readablePeerId(item, rawId);
+    const displayName = String(item.display_name || "").trim();
+    const suffix = id && id !== displayName ? `（${id}）` : "";
+    return `${kind} ${displayName ? displayName + suffix : id || "当前对象"}`;
   }
-  const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
-  const subjectLabel = item => item?.display_name || nativeId(item?.group_id || item?.participant_id) || "当前聊天对象";
-  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const subjectLabel = item => item?.display_name || readablePeerId(item, item?.group_id || item?.participant_id) || "当前聊天对象";
   const accountLabel = item => {
     const platform = platformLabel(item);
-    const id = platform === "Telegram" ? String(item.account_id || "") : nativeId(item.account_id);
-    if (item.account_name) return item.account_name + (id ? `（${id}）` : "");
+    const rawId = String(item?.account_id || "").trim();
+    const id = (platform === "Telegram" || platform === "WebChat") ? rawId : nativeId(rawId);
+    if (item?.account_name) return item.account_name + (id && !(platform === "WebChat" && id.toLowerCase() === "webchat") ? `（${id}）` : "");
     if (!id) return "当前账号";
+    if (platform === "WebChat") return id.toLowerCase() === "webchat" ? "WebChat（内置）" : `WebChat ${id}`;
     if (platform.startsWith("QQ")) return `QQ ${id}`;
     const prefix = platform === "当前平台" ? "账号" : platform;
     return `${prefix} ${id}`;
   };
   function readableLabel(value, fallback) {
     const text = typeof value === "string" ? value.trim() : "";
-    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:|onebot-user:)/i.test(text)
+    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text) || USER_SUBJECT_PREFIX.test(text)
       || /^[a-f0-9]{24,}$/i.test(text) ? fallback : text;
   }
   function roleLabel(item = role(), index = null) {
@@ -1067,11 +1705,31 @@ window.CompanionProduct = (() => {
     if (id === catalog?.operator_id) return catalog.operator_name || "当前管理员";
     const actorRole = target()?.roles.find(item => item.role_id === id);
     if (actorRole) return roleLabel(actorRole);
-    if (id === "onebot-user:" + target()?.participant_id) return target().display_name || "当前聊天对象";
-    return id.startsWith("dashboard:") ? "其他管理员" : id.startsWith("onebot-user:") ? "授权用户" : "其他操作者";
+    const current = target();
+    const participantId = current?.participant_id;
+    if (participantId && USER_SUBJECT_PREFIX.test(id) && id.slice(id.indexOf(":") + 1) === String(participantId)) {
+      return current.display_name || (platformLabel(current) === "WebChat" ? readablePeerId(current, participantId) : "") || "当前聊天对象";
+    }
+    return id.startsWith("dashboard:") ? "其他管理员" : USER_SUBJECT_PREFIX.test(id) ? "授权用户" : "其他操作者";
   }
   function executorLabel(plan) {
     return plan.executor_is_current ? "当前私聊窗口" : "同一角色的其他私聊窗口";
+  }
+  function hydrateLucide(root = document) {
+    if (!root || typeof window === "undefined" || typeof window.lucide?.createIcons !== "function") return;
+    const pending = root.querySelectorAll?.("i[data-lucide], span[data-lucide]");
+    if (pending && !pending.length) return;
+    try {
+      const hasRendered = Boolean(root.querySelectorAll?.("svg[data-lucide]")?.length);
+      if (hasRendered && pending?.length) {
+        window.lucide.createIcons({
+          root: { querySelectorAll: sel => (sel === "[data-lucide]" ? pending : []) },
+          attrs: { "aria-hidden": "true" },
+        });
+      } else {
+        window.lucide.createIcons({ root, attrs: { "aria-hidden": "true" } });
+      }
+    } catch (_) {}
   }
   function renderScope(fallbackRole = "陪伴") {
     notifyScope();
@@ -1080,9 +1738,28 @@ window.CompanionProduct = (() => {
     const currentLabel = role() ? roleLabel() : fallbackRole;
     if (catalog && role() && choices.length > 1) {
       root.innerHTML = `<label class="stage-role-picker"><span class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></span><i class="stage-role-caret" data-lucide="chevron-down" aria-hidden="true"></i><select id="product-role" aria-label="切换人格或角色" ${loading?"disabled":""}>${choices.map(item=>`<option value="${e(roleChoiceKey(item))}" ${item.role.role_id===selected.role_id&&item.target.bot_id===selected.bot_id?"selected":""}>${e(roleLabel(item.role)+" · "+accountLabel(item.target))}</option>`).join("")}</select></label>`;
+      const roleSelect = root.querySelector("#product-role");
+      if (roleSelect && typeof window.CompanionEntityPicker?.enhanceSelect === "function") {
+        window.CompanionEntityPicker.enhanceSelect(roleSelect, {
+          mode: "label-wrapper",
+          title: "切换小屋角色",
+          subtitle: "选择要在陪伴小屋中查看和配置的角色",
+          searchPlaceholder: "搜索角色或账号名称…",
+          parseOption(opt, base) {
+            const parts = base.title.split(" · ");
+            return {
+              title: parts[0] || base.title,
+              subtitle: parts.length > 1 ? parts.slice(1).join(" · ") : "",
+              icon: "house",
+            };
+          },
+        });
+      }
+      hydrateLucide(root);
       return;
     }
     root.innerHTML = `<h2 class="stage-role-title"><i data-lucide="house" aria-hidden="true"></i><span>${e(currentLabel)}的小屋</span></h2>`;
+    hydrateLucide(root);
   }
   const empty = text => `<div class="product-empty">${e(text)}</div>`;
   function unavailable(name) {return loading?"正在读取…":failures[name] || (!catalog?notice:!role()?.[name+"_api"]?"当前角色尚未提供这个工作区":"尚无记录");}
@@ -1109,11 +1786,109 @@ window.CompanionProduct = (() => {
       unavailableCode:name=>failureCodes[name]||""});
   }
   function stateAge() {
-    return window.CompanionHomeSidebar.stateAge?.({state:data.state,now:Date.now()}) || "";
+    return window.CompanionHomeSidebar.stateAge?.({state:data.state,life:data.life,now:Date.now()}) || "";
+  }
+  let schedulePlanPending = false;
+  let schedulePlanScope = "";
+  let schedulePlanFeedback = "";
+  let schedulePlanPollTimer = null;
+  let schedulePlanFeedbackTimer = null;
+  let schedulePlanPollAttempts = 0;
+  function clearSchedulePlanTimers() {
+    clearTimeout(schedulePlanPollTimer); schedulePlanPollTimer = null;
+    clearTimeout(schedulePlanFeedbackTimer); schedulePlanFeedbackTimer = null;
+    schedulePlanPollAttempts = 0;
+  }
+  function schedulePlanStatus() {
+    const active = schedulePlanScope && schedulePlanScope === scopeKey();
+    return {
+      busy: Boolean(active && schedulePlanPending),
+      feedback: active ? schedulePlanFeedback : "",
+    };
+  }
+  function schedulePlanFollowupPoll(ticket, scope) {
+    clearTimeout(schedulePlanPollTimer);
+    if (schedulePlanPollAttempts >= 10) return;
+    schedulePlanPollAttempts += 1;
+    schedulePlanPollTimer = setTimeout(async () => {
+      schedulePlanPollTimer = null;
+      if (ticket !== generation || scopeKey() !== scope) return;
+      if (typeof document !== "undefined" && document.hidden) {
+        schedulePlanFollowupPoll(ticket, scope);
+        return;
+      }
+      await loadSummary(ticket, {force:true});
+      if (ticket !== generation || scopeKey() !== scope) return;
+      if (data.state?.planning?.running) {
+        schedulePlanFollowupPoll(ticket, scope);
+      } else {
+        schedulePlanFeedback = "";
+        changed({kind:"state-refresh"});
+      }
+    }, 3000);
+    schedulePlanPollTimer?.unref?.();
+  }
+  async function regenerateSchedule({mode = "daily", refresh = true} = {}) {
+    const currentRole = role();
+    if (!bridgeReady || !catalog || !currentRole?.state_api) {
+      return {ok:false, message:"当前角色尚未绑定日程工作区，请先核对账号与人格映射。"};
+    }
+    const scope = scopeKey();
+    if (schedulePlanPending && schedulePlanScope === scope) {
+      return {ok:false, busy:true, message:"正在重新规划日程…"};
+    }
+    const ticket = generation;
+    clearSchedulePlanTimers();
+    schedulePlanPending = true;
+    schedulePlanScope = scope;
+    schedulePlanFeedback = "正在重新规划…";
+    changed({kind:"state-refresh"});
+    const opKey = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID() : `plan-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const result = await api("POST", relative(currentRole.state_api) + "/command", {
+        action: "calendar.plan",
+        mode,
+        refresh: Boolean(refresh),
+        operation_key: opKey,
+      });
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      await loadSummary(ticket, {force:true});
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      const stillRunning = Boolean(data.state?.planning?.running || result?.running || result?.queued || result?.state === "queued");
+      schedulePlanFeedback = stillRunning ? "已提交重新规划，生成完成后将自动刷新…" : "日程已重新生成。";
+      if (stillRunning) {
+        schedulePlanFollowupPoll(ticket, scope);
+      } else {
+        schedulePlanFeedbackTimer = setTimeout(() => {
+          schedulePlanFeedbackTimer = null;
+          if (ticket === generation && schedulePlanScope === scope && !schedulePlanPending) {
+            schedulePlanFeedback = "";
+            changed({kind:"state-refresh"});
+          }
+        }, 4500);
+        schedulePlanFeedbackTimer?.unref?.();
+      }
+      return {ok:true, result, message:schedulePlanFeedback};
+    } catch (error) {
+      if (ticket !== generation || scopeKey() !== scope) return {ok:false, stale:true};
+      const code = error?.code || "";
+      const message = (code === "state_command_invalid" || code === "not_found")
+        ? "当前后端暂未开放一键重生成，可在私聊发送「重新生成日程」。"
+        : (errors[code] || "未能发起重新规划，请稍后重试或发送「重新生成日程」。");
+      schedulePlanFeedback = message;
+      return {ok:false, code, message};
+    } finally {
+      if (schedulePlanScope === scope) schedulePlanPending = false;
+      if (ticket === generation) changed({kind:"state-refresh"});
+    }
   }
   function scheduleCard() {
+    const planState = schedulePlanStatus();
     return window.CompanionHomeSidebar.renderSchedule({state:data.state,life:data.life,loading,unavailable,
-      unavailableCode:name=>failureCodes[name]||""});
+      unavailableCode:name=>failureCodes[name]||"",
+      planningRegenerating:planState.busy,
+      planningFeedback:planState.feedback});
   }
   function capabilityCard() {
     const summary = manifest?.summary;
@@ -1122,7 +1897,7 @@ window.CompanionProduct = (() => {
     const ready = Number.isInteger(summary.extension_ready_count) ? summary.extension_ready_count : 0;
     const unassembled = Number.isInteger(summary.unassembled_extension_count) ? summary.unassembled_extension_count : 0;
     return rows([
-      row("原生拓展运行中", "七项能力由 V2 本体装配和管理。",
+      row("原生拓展运行中", "六项内置能力由 V2 本体装配和管理。",
         `<span class="home-row-value"><b>${ready}</b><small>项</small></span>`),
       row("待装配", "数据会保留，装配后即可继续使用。",
         `<span class="home-row-value"><b>${unassembled}</b><small>项</small></span>`),
@@ -1201,10 +1976,121 @@ window.CompanionProduct = (() => {
     return {host:"#manage",life:"#life/diary"+(["reading","sleep","receipts"].includes(tab)?"/"+tab:""),
       relationships:"#manage/identity-feelings",identity:"#manage/identity",persona:"#manage/governance/questionnaire",designer:"#manage/governance/questionnaire"}[name]||"";
   }
+  let activeReadingSource = null;
+  function openReadingSource(owner, context, viewToken, titles) {
+    const dialog = document.getElementById("readingSourceDialog");
+    if (typeof dialog?.showModal !== "function") return Promise.resolve(null);
+    if (activeReadingSource) return Promise.resolve(false);
+
+    const form = dialog.querySelector("form");
+    const title = form.elements.namedItem("title");
+    const text = form.elements.namedItem("text");
+    const cancel = form.querySelector("[data-reading-source-cancel]");
+    const submit = form.querySelector("[type=submit]");
+    const status = form.querySelector("[role=alert]");
+    const listeners = new AbortController();
+    const eventOptions = {signal: listeners.signal};
+    const operations = context.lifetime.readingSourceOperations ??= new Map();
+    const shelf = form.querySelector(".reading-source-shelf");
+    const search = form.querySelector("[data-reading-search]");
+    const list = form.querySelector("[data-reading-titles]");
+    if (shelf && search && list && Array.isArray(titles) && titles.length) {
+      shelf.hidden = false;
+      const filter = () => {
+        const query = search.value.trim().toLowerCase();
+        const matches = titles.filter(name => typeof name === "string" && name.toLowerCase().includes(query));
+        list.replaceChildren();
+        for (const name of matches.length ? matches : ["没有匹配的书名"]) {
+          const row = document.createElement("li");
+          row.textContent = name;
+          list.append(row);
+        }
+        list.scrollTop = 0;
+      };
+      search.addEventListener("input", filter, eventOptions);
+      search.addEventListener("keydown", event => { if (event.key === "Enter") event.preventDefault(); }, eventOptions);
+      filter();
+    }
+    let saving = false;
+
+    return new Promise(resolve => {
+      function setSaving(value) {
+        saving = value;
+        form.setAttribute("aria-busy", String(value));
+        title.readOnly = text.readOnly = cancel.disabled = submit.disabled = value;
+        submit.textContent = value ? "正在收存…" : "收存原文";
+      }
+      function finish(saved) {
+        if (activeReadingSource?.finish !== finish) return;
+        activeReadingSource = null;
+        listeners.abort();
+        if (dialog.open) dialog.close();
+        form.reset();
+        if (shelf) shelf.hidden = true;
+        list?.replaceChildren();
+        status.hidden = true;
+        setSaving(false);
+        resolve(saved);
+      }
+      function showError(message) {
+        status.textContent = message;
+        status.hidden = false;
+      }
+      activeReadingSource = {owner, key: context.key, finish};
+      cancel.addEventListener("click", () => { if (!saving) finish(false); }, eventOptions);
+      dialog.addEventListener("cancel", event => {
+        event.preventDefault();
+        if (!saving) finish(false);
+      }, eventOptions);
+      dialog.addEventListener("close", () => {
+        if (!dialog.open) finish(false);
+      }, eventOptions);
+      form.addEventListener("submit", async event => {
+        event.preventDefault();
+        if (saving) return;
+        const roleApi = workspaceApi("life");
+        if (!roleApi || scopeKey() !== context.key || !owner.isConnected
+            || workspaceFrames.get(owner)?.lifetime !== context.lifetime) {
+          finish(false);
+          return;
+        }
+        const body = {action: "add_text", view_token: viewToken, title: title.value, text: text.value};
+        if (!body.title.trim() || !body.text.trim()) {
+          showError("请填写标题和原文。");
+          (!body.title.trim() ? title : text).focus();
+          return;
+        }
+        const signature = JSON.stringify(body);
+        if (!operations.has(signature)) operations.set(signature, crypto.randomUUID());
+        body.operation_key = operations.get(signature);
+        status.hidden = true;
+        setSaving(true);
+        try {
+          await api("POST", relative(roleApi) + "/command", body);
+          operations.delete(signature);
+          finish(true);
+        } catch (error) {
+          if (activeReadingSource?.finish !== finish) return;
+          setSaving(false);
+          showError(error.code === "life_view_stale"
+            ? "角色或权限已发生变化。请复制原文，刷新书架后重新打开。"
+            : error.message || "收存未完成，请核对后重试。");
+        }
+      }, eventOptions);
+      try { dialog.showModal(); } catch { finish(null); return; }
+      try {
+        if (window.top === window || document.hasFocus?.()) {
+          title.focus({preventScroll: true});
+        }
+      } catch {}
+    });
+  }
   function unmountWorkspace() {
+    activeReadingSource?.finish(false);
     for(const context of workspaceFrames.values())clearTimeout(context.loadTimer);
     for(const pending of workspaceDraftRequests.values()){
-      clearTimeout(pending.timer);pending.resolve({error:"成员编辑页面已关闭，请重新读取后核对保存结果。"});
+      const label = pending.context?.draft?.title || WORKSPACE_DRAFT_TITLES[pending.context?.kind] || "当前工作区";
+      clearTimeout(pending.timer);pending.resolve({error:`「${label}」编辑页面已关闭，请重新读取后核对保存结果。`});
     }
     workspaceDraftRequests.clear();
     workspaceFrames.clear();
@@ -1224,20 +2110,26 @@ window.CompanionProduct = (() => {
     script.src=source;
     script.async=true;
     return new Promise((resolve,reject)=>{
+      const finish=(error, html)=>{
+        clearTimeout(timer);
+        script.onload=null;
+        script.onerror=null;
+        script.remove();
+        if(error)reject(error);
+        else resolve(html);
+      };
+      const fail=(code)=>{
+        const error=new Error("workspace bundle request failed");
+        error.workspaceCode=code;
+        finish(error);
+      };
+      const timer=setTimeout(()=>fail("bundle_request_timeout"),8000);
       script.onload=()=>{
         const html=window.CompanionWorkspaceBundle?.[name];
-        if(typeof html==="string")resolve(html);
-        else {
-          const error=new Error("workspace bundle missing");
-          error.workspaceCode="bundle_missing";
-          reject(error);
-        }
+        if(typeof html==="string")finish(null,html);
+        else fail("bundle_missing");
       };
-      script.onerror=()=>{
-        const error=new Error("workspace bundle request failed");
-        error.workspaceCode="bundle_request_failed";
-        reject(error);
-      };
+      script.onerror=()=>fail("bundle_request_failed");
       document.head.appendChild(script);
     });
   }
@@ -1254,12 +2146,16 @@ window.CompanionProduct = (() => {
       return "工作区资源地址缺少访问授权。请重新打开陪伴小屋后重试；已有数据不受影响。";
     if(error?.workspaceAfterRefresh)
       return "授权已刷新，但工作区资源仍无法读取。请刷新插件页后重试；若仍失败，请检查 AstrBot 插件资源加载日志。已有数据不受影响。";
+    if(error?.workspaceCode==="bundle_request_timeout")
+      return "工作区资源下载超时。请检查控制台连接后重试。";
     if(error?.workspaceCode==="bundle_missing")
       return "工作区资源已返回，但内容不完整。请刷新插件页；若仍失败，请重新构建并加载插件包。已有数据不受影响。";
     return "工作区资源无法读取，请刷新插件页后重试；已有数据不受影响。";
   }
-  async function refreshWorkspaceAssetUrl(source) {
-    const assetUrl=new URL(source,window.location.href);
+  const cottageViewRoot = `/api/v1/plugins/${HOST}/views/${encodeURIComponent("陪伴小屋")}/_t/`;
+  const cottagePageRoot = `/api/plugin/page/content/${HOST}/${encodeURIComponent("陪伴小屋")}/`;
+
+  async function refreshPageAssetUrl(assetUrl) {
     const bridge=bridgeOf();
     if(!bridge?.apiGet) {
       const error=new Error("workspace page bridge unavailable");
@@ -1268,12 +2164,12 @@ window.CompanionProduct = (() => {
     }
     let entry;
     try {
-      entry=await bridge.apiGet("page/workspace-entry",{});
+      entry=unwrap(await bounded(bridge.apiGet("page/workspace-entry",{}),8000));
     } catch(cause) {
       const code=cause?.code||cause?.message;
       const error=new Error("workspace entry request failed");
       error.workspaceCode=code==="dashboard_identity_required"?"entry_auth"
-        :code==="Network Error"||code==="Failed to fetch"?"entry_network":"entry_request";
+        :code==="Network Error"||code==="Failed to fetch"||code==="bridge_timeout"?"entry_network":"entry_request";
       throw error;
     }
     const contentPath=entry?.content_path;
@@ -1282,16 +2178,52 @@ window.CompanionProduct = (() => {
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    const entryUrlWithToken=new URL(contentPath,window.location.href);
-    const token=entryUrlWithToken.searchParams.get("asset_token");
-    if(entryUrlWithToken.origin!==assetUrl.origin||!token
-        ||!entryUrlWithToken.pathname.startsWith(`/api/plugin/page/content/${HOST}/`)) {
+    const entryUrl=new URL(contentPath,window.location.href);
+    const token=entryUrl.searchParams.get("asset_token");
+    const viewEntry=entryUrl.pathname===cottageViewRoot+encodeURIComponent(token)+"/";
+    if(entryUrl.origin!==assetUrl.origin||!token||(!viewEntry&&entryUrl.pathname!==cottagePageRoot)) {
       const error=new Error("workspace entry configuration is invalid");
       error.workspaceCode="entry_invalid";
       throw error;
     }
-    assetUrl.searchParams.set("asset_token",token);
+    // 4.29+ resolves relative scripts and stylesheets under the view's path.
+    // Refresh the base directory and keep the asset's own version query, including on upgrades.
+    if(viewEntry) {
+      let relativePath="";
+      if(assetUrl.pathname.startsWith(cottageViewRoot)) {
+        const afterRoot=assetUrl.pathname.slice(cottageViewRoot.length);
+        const slash=afterRoot.indexOf("/");
+        if(slash>0)relativePath=afterRoot.slice(slash+1);
+      }
+      if(!relativePath) {
+        const relative=assetUrl.pathname.match(/\/(workspace-bundles|assets)\/[^/]+$/);
+        if(relative)relativePath=relative[0].slice(1);
+      }
+      if(!relativePath||relativePath.startsWith("/")||relativePath.split("/").includes(".."))
+        throw Object.assign(new Error("invalid page asset"),{workspaceCode:"entry_invalid"});
+      assetUrl.pathname=entryUrl.pathname+relativePath;
+      assetUrl.searchParams.delete("asset_token");
+    } else {
+      assetUrl.searchParams.set("asset_token",token);
+    }
     return assetUrl.href;
+  }
+  async function loadPageAsset(source,load) {
+    try { return await load(source); }
+    catch(error) {
+      const page=new URL(window.location.href);
+      const asset=new URL(source,page);
+      if(asset.origin!==page.origin||(!asset.pathname.startsWith(cottageViewRoot)&&!asset.searchParams.has("asset_token"))) {
+        if(error.workspaceCode==="bundle_request_failed")error.workspaceCode="bundle_missing_token";
+        throw error;
+      }
+      const refreshed=await refreshPageAssetUrl(asset);
+      try { return await load(refreshed); }
+      catch(retryError) {
+        retryError.workspaceAfterRefresh=true;
+        throw retryError;
+      }
+    }
   }
   function loadWorkspaceBundle(name) {
     const existing=window.CompanionWorkspaceBundle?.[name];
@@ -1300,26 +2232,79 @@ window.CompanionProduct = (() => {
     const template=document.querySelector(`template[data-workspace-bundle="${name}"]`);
     const source=template?.content?.querySelector("script")?.src;
     if(!source)return Promise.reject(new Error("工作区资源地址未发布"));
-    const pending=(async()=>{
-      try { return await requestWorkspaceBundle(name,source); }
-      catch(error) {
-        if(!new URL(source,window.location.href).searchParams.has("asset_token")) {
-          error.workspaceCode="bundle_missing_token";
-          throw error;
-        }
-        const refreshedSource=await refreshWorkspaceAssetUrl(source);
-        try { return await requestWorkspaceBundle(name,refreshedSource); }
-        catch(retryError) {
-          retryError.workspaceAfterRefresh=true;
-          throw retryError;
-        }
-      }
-    })().catch(error=>{
+    const pending=loadPageAsset(source,url=>requestWorkspaceBundle(name,url)).catch(error=>{
       workspaceBundleLoads.delete(name);
       throw error;
     });
     workspaceBundleLoads.set(name,pending);
     return pending;
+  }
+  function decorateWorkspaceSrcdoc(html) {
+    if (typeof html !== "string" || !/<html\b/i.test(html)) return html;
+    const attrs = [
+      ["data-theme", appearance.theme],
+      ["data-radius", appearance.radius],
+      ["data-density", appearance.density],
+      ["data-type-scale", appearance.typeScale],
+      ["data-motion", appearance.motion],
+    ].filter(([, value]) => typeof value === "string" && /^[a-z0-9_-]+$/i.test(value));
+    if (!attrs.length) return html;
+    return html.replace(/<html\b([^>]*)>/i, (_, existing) => {
+      let next = existing || "";
+      for (const [key, value] of attrs) {
+        const pattern = new RegExp(`\\s${key}="[^"]*"`, "i");
+        if (pattern.test(next)) next = next.replace(pattern, ` ${key}="${value}"`);
+        else next += ` ${key}="${value}"`;
+      }
+      return `<html${next}>`;
+    });
+  }
+  function measureWorkspaceViewport(owner) {
+    if (!owner || !owner.isConnected || typeof owner.getBoundingClientRect !== "function") return null;
+    const rect = owner.getBoundingClientRect();
+    if (!rect || !Number.isFinite(rect.top)) return null;
+    const viewportHeight = window.innerHeight || document.documentElement?.clientHeight || 0;
+    if (!Number.isFinite(viewportHeight) || viewportHeight <= 0) return null;
+    const scrollTop = Number.isFinite(window.scrollY) ? window.scrollY : (document.documentElement?.scrollTop || 0);
+    const clampedVh = Math.round(viewportHeight);
+    const iframeTop = Math.round(rect.top);
+    const visibleTop = Math.max(0, -iframeTop);
+    const visibleHeight = Math.max(180, Math.min(clampedVh, clampedVh - Math.max(0, iframeTop)));
+    return {
+      viewportHeight: clampedVh,
+      iframeTop,
+      scrollTop: Math.max(0, Math.round(scrollTop)),
+      visibleTop,
+      visibleHeight,
+    };
+  }
+  function sendWorkspaceViewport(owner) {
+    if (!owner || !owner.isConnected || !owner.contentWindow) return;
+    const viewport = measureWorkspaceViewport(owner);
+    if (!viewport) return;
+    try {
+      owner.contentWindow.postMessage({channel: "companion-workspace", kind: "viewport", ...viewport, viewport}, "*");
+    } catch (_) {}
+  }
+  let workspaceViewportRaf = null;
+  function scheduleWorkspaceViewportSync() {
+    if (!workspaceFrames.size) return;
+    if (workspaceViewportRaf !== null) return;
+    const flush = () => {
+      workspaceViewportRaf = null;
+      for (const [owner, context] of workspaceFrames) {
+        if (owner.isConnected && context?.ready) sendWorkspaceViewport(owner);
+      }
+    };
+    if (typeof requestAnimationFrame === "function") {
+      workspaceViewportRaf = requestAnimationFrame(flush);
+    } else {
+      flush();
+    }
+  }
+  if (typeof window.addEventListener === "function") {
+    window.addEventListener("scroll", scheduleWorkspaceViewportSync, {passive: true});
+    window.addEventListener("resize", scheduleWorkspaceViewportSync, {passive: true});
   }
   function startWorkspace(owner, context) {
     const title={host:"账号与会话",life:"日记与生活",relationships:"人物与关系",identity:"关系管理",persona:"人格问卷",designer:"新的她"}[context.kind]||"工作区";
@@ -1331,7 +2316,7 @@ window.CompanionProduct = (() => {
     },20000);
     loadWorkspaceBundle(context.kind).then(html=>{
       if(workspaceFrames.get(owner)!==context||!owner.isConnected)return;
-      owner.srcdoc=html;
+      owner.srcdoc=decorateWorkspaceSrcdoc(html);
     }).catch(error=>{
       if(workspaceFrames.get(owner)!==context||!owner.isConnected)return;
       clearTimeout(context.loadTimer);
@@ -1355,19 +2340,30 @@ window.CompanionProduct = (() => {
       handoff = {text: pendingWorkshopHandoff.text, personaId: pendingWorkshopHandoff.personaId};
       pendingWorkshopHandoff = null;
     }
+    const viewport = measureWorkspaceViewport(owner);
     owner.contentWindow.postMessage({channel:"companion-workspace",kind:"context",
       context:{pluginName:HOST,pageName:context.kind,tab:context.tab,
         confirm:typeof window.CompanionConfirm==="function",
+        readingSource:context.kind==="life"&&typeof document.getElementById("readingSourceDialog")?.showModal==="function",
         selection:{...selected},member_edit:context.member_edit||null,
         handoff,
+        ...(viewport ? {viewport} : {}),
         display:{role_name:roleLabel(),account_name:accountLabel(roleTarget()||{}),subject_name:subjectLabel(target()),scope_kind:context.scope_kind,
           target_label:target()?targetLabel(target()):"窗口未选择"}}},"*");
   }
   function rebindWorkspaceContexts() {
     for (const [owner, previous] of workspaceFrames) {
-      if (!owner.isConnected) {workspaceFrames.delete(owner);continue;}
+      if (!owner.isConnected) {
+        if (activeReadingSource?.owner === owner) activeReadingSource.finish(false);
+        workspaceFrames.delete(owner);
+        continue;
+      }
       const context=workspaceContext(owner);
+      if (activeReadingSource?.owner === owner && activeReadingSource.key !== context.key) {
+        activeReadingSource.finish(false);
+      }
       context.lifetime=previous.lifetime;
+      const prevTab = previous.tab;
       // Account and person directories have installation scope. Keep their DOM
       // and in-flight reads while the selected role's routing context changes.
       if (["host","identity","designer"].includes(context.kind)) Object.assign(previous,context);
@@ -1375,10 +2371,10 @@ window.CompanionProduct = (() => {
         clearTimeout(previous.loadTimer);
         workspaceFrames.set(owner,context);
       }
-      const tabChanged = context.kind === "designer" && previous.tab !== context.tab;
+      const tabChanged = context.kind === "designer" && prevTab !== context.tab;
       if ((!["host","identity","designer"].includes(context.kind) && previous.key!==context.key) || tabChanged) {
         setWorkspaceLoadState(owner,"loading","正在切换当前对象…");
-        if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
+        if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=decorateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);
         else startWorkspace(owner,context);
       } else sendWorkspaceContext(owner,context);
     }
@@ -1390,7 +2386,7 @@ window.CompanionProduct = (() => {
       const context=workspaceContext(owner);
       context.lifetime={};
       workspaceFrames.set(owner,context);
-      if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=window.CompanionWorkspaceBundle[context.kind];
+      if(window.CompanionWorkspaceBundle?.[context.kind])owner.srcdoc=decorateWorkspaceSrcdoc(window.CompanionWorkspaceBundle[context.kind]);
       else startWorkspace(owner,context);
     }
   }
@@ -1445,6 +2441,20 @@ window.CompanionProduct = (() => {
   }
   window.addEventListener("message",async event=>{
     const message=event.data;
+    if(message && typeof message==="object" && message.type==="companion:navigate-cottage"){
+      const sameOrigin = !event.origin || event.origin==="null" || event.origin===window.location.origin;
+      if(!sameOrigin) return;
+      try{
+        document.dispatchEvent(new CustomEvent("companion:cottage-return",{detail:{
+          space_id:typeof message.space_id==="string"?message.space_id.slice(0,120):"",
+        }}));
+      }catch(_){}
+      try{
+        const ackOrigin = event.origin && event.origin!=="null" ? event.origin : (window.location.origin!=="null" ? window.location.origin : "*");
+        event.source?.postMessage?.({type:"companion:navigate-cottage-ack",channel:"companion-extension",ok:true},ackOrigin);
+      }catch(_){}
+      return;
+    }
     if(message?.channel!=="companion-workspace")return;
     const owner=[...workspaceFrames.keys()].find(frame=>event.source===frame.contentWindow);
     if(!owner)return;
@@ -1454,7 +2464,7 @@ window.CompanionProduct = (() => {
     const send=payload=>{if(workspaceFrames.get(owner)?.lifetime===context.lifetime&&owner.isConnected)
       owner.contentWindow.postMessage({channel:"companion-workspace",...payload},"*");};
     if(message.kind==="draft-state"){
-      if(context.kind==="identity")context.draft=message.draft;
+      if(["identity","host"].includes(context.kind))context.draft=message.draft;
       return;
     }
     if(message.kind==="draft-action-result"){
@@ -1470,6 +2480,7 @@ window.CompanionProduct = (() => {
       // Display labels never participate in identity checks or request routing.
       sendWorkspaceContext(owner,context);
       send({kind:"appearance",appearance:{...appearance}});
+      sendWorkspaceViewport(owner);
       const queued=pendingWorkspaceFocus.get(context.kind);
       if(queued&&Date.now()-queued.at<15000){
         pendingWorkspaceFocus.delete(context.kind);
@@ -1477,7 +2488,12 @@ window.CompanionProduct = (() => {
       }
       return;
     }
-    if(message.kind==="resize"){if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";return;}
+    if(message.kind==="viewport-request"){sendWorkspaceViewport(owner);return;}
+    if(message.kind==="resize"){
+      if(Number.isFinite(message.height)&&message.height>0)owner.style.height=Math.max(420,Math.min(16000,Math.ceil(message.height)+16))+"px";
+      sendWorkspaceViewport(owner);
+      return;
+    }
     if(message.kind==="focus-scroll"){
       const reduced=Boolean(
         message.reduced
@@ -1500,6 +2516,20 @@ window.CompanionProduct = (() => {
       try{ confirmed=(await window.CompanionConfirm(message.request))===true; }
       catch(error){ code=error?.code||"host_confirm_failed"; }
       send({kind:"confirm-result",requestId:message.requestId,confirmed,code});
+      return;
+    }
+    if (message.kind === "reading-source") {
+      if (context.kind !== "life" || typeof message.requestId !== "string" || message.requestId.length > 80) return;
+      let saved = false;
+      try {
+        valid();
+        if (typeof message.viewToken === "string" && message.viewToken) {
+          saved = await openReadingSource(owner, context, message.viewToken, message.titles);
+        }
+      } catch (error) {
+        if (error?.code !== "scope_changed") console.warn("[CompanionV2] Reading source dialog could not open");
+      }
+      send({kind: "reading-source-result", requestId: message.requestId, saved});
       return;
     }
     if(message.kind==="designer-mode"){
@@ -1573,7 +2603,7 @@ window.CompanionProduct = (() => {
         host:{tab:"host"},
         setup:{tab:"setup"},
         models:{tab:"models"},
-        perception:{tab:"perception",subtab:"config-screen"},
+        perception:{tab:"perception",subtab:"screen",perceptionTab:"config-screen"},
         selfProfile:{tab:"governance",subtab:"profile"},
       };
       const route=routes[target?.tab];
@@ -1581,7 +2611,22 @@ window.CompanionProduct = (() => {
       // Workspace actions are constrained to known cottage destinations. This
       // keeps an embedded member page from turning a display hint into an
       // arbitrary top-level navigation.
-      if(typeof window.navigate==="function") window.navigate("manage", route.tab, route.subtab || "");
+      if(typeof window.navigate==="function"){
+        const nav=window.navigate("manage", route.tab, route.subtab || "");
+        if(route.perceptionTab){
+          Promise.resolve(nav).then(allowed=>{
+            if(allowed!==false)requestAnimationFrame(()=>window.CompanionActivatePerceptionTab?.(route.perceptionTab,{focus:true,scroll:true}));
+          });
+        }
+      }
+      return;
+    }
+    if(message.kind==="open-search"){
+      if(typeof window.CompanionOpenSearch==="function"){
+        window.CompanionOpenSearch({toggle:Boolean(message.toggle),query:typeof message.query==="string"?message.query:""});
+      }else{
+        document.dispatchEvent(new CustomEvent("companion:open-search",{detail:{toggle:Boolean(message.toggle)}}));
+      }
       return;
     }
     if(message.kind==="open-settings"){
@@ -1711,6 +2756,102 @@ window.CompanionProduct = (() => {
     const external = providersMarkup();
     return `<div class="settings-heading"><div><h2>能力目录</h2></div></div><div class="product-domain-grid">${(manifest?.core||[]).map(item=>`<article><strong>${e(item.label)}</strong><p>${e(item.description)}</p><span>已包含</span></article>`).join("")}</div><h3 class="product-section-title">V2 内置拓展</h3>${extensionsMarkup()}${external?`<h3 class="product-section-title">外部兼容状态</h3>${external}`:""}`;
   }
+  function appendExtensionQueryParams(rawUrl, pairs) {
+    if (!rawUrl || typeof rawUrl !== "string") return "";
+    const entries = Object.entries(pairs || {}).filter(([, v]) => typeof v === "string" && v.trim());
+    if (!entries.length) return rawUrl;
+    try {
+      const parsed = new URL(rawUrl, typeof window !== "undefined" ? window.location.href : "http://127.0.0.1/");
+      if (parsed.hash && parsed.hash.startsWith("#/")) {
+        const hashBody = parsed.hash.slice(1);
+        const qIndex = hashBody.indexOf("?");
+        const hashPath = qIndex >= 0 ? hashBody.slice(0, qIndex) : hashBody;
+        const params = new URLSearchParams(qIndex >= 0 ? hashBody.slice(qIndex + 1) : "");
+        for (const [key, value] of entries) params.set(key, value.trim());
+        const qs = params.toString();
+        const rebuiltHash = `#${hashPath}${qs ? `?${qs}` : ""}`;
+        if (rawUrl.startsWith("/#/") || rawUrl.startsWith("#/")) {
+          return `${rawUrl.startsWith("/#/") ? "/" : ""}${rebuiltHash}`;
+        }
+        parsed.hash = rebuiltHash;
+        return parsed.href;
+      }
+      for (const [key, value] of entries) parsed.searchParams.set(key, value.trim());
+      return parsed.href;
+    } catch (_) {
+      const params = new URLSearchParams();
+      for (const [key, value] of entries) params.set(key, value.trim());
+      const qs = params.toString();
+      return qs ? `${rawUrl}${rawUrl.includes("?") ? "&" : "?"}${qs}` : rawUrl;
+    }
+  }
+  function buildExtensionQuery(extraQuery = null, {supportsThemeSync = true} = {}) {
+    const pairs = {};
+    if (extraQuery && typeof extraQuery === "object") {
+      for (const [key, value] of Object.entries(extraQuery)) {
+        const cleanKey = String(key || "").trim();
+        const cleanVal = String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, "").trim();
+        if (/^[A-Za-z][A-Za-z0-9_-]{0,31}$/.test(cleanKey) && /^[A-Za-z0-9_.-]{1,48}$/.test(cleanVal)) {
+          pairs[cleanKey] = cleanVal;
+        }
+      }
+    }
+    if (supportsThemeSync) {
+      const theme = typeof appearance?.theme === "string" && dimensions.theme.values.includes(appearance.theme)
+        ? appearance.theme
+        : dimensions.theme.fallback;
+      const rawRole = selected?.role_id || (typeof role === "function" ? role()?.role_id : "") || "";
+      const cleanRole = typeof rawRole === "string" ? rawRole.replace(/[\u0000-\u001f\u007f]/g, "").trim().slice(0, 120) : "";
+      pairs.theme = theme;
+      if (cleanRole) pairs.role_id = cleanRole;
+    }
+    return pairs;
+  }
+  function decorateExtensionRoute(rawRoute, {supportsThemeSync = true, extraQuery = null} = {}) {
+    const clean = typeof rawRoute === "string" ? rawRoute.trim() : "";
+    if (!clean) return "";
+    const pairs = buildExtensionQuery(extraQuery, {supportsThemeSync});
+    return Object.keys(pairs).length ? appendExtensionQueryParams(clean, pairs) : clean;
+  }
+  function worldProviders() {
+    const byId = new Map();
+    const manifestWorlds = Array.isArray(manifest?.world_providers) ? manifest.world_providers : [];
+    for (const item of manifestWorlds) {
+      if (!item || typeof item !== "object" || item.active === false) continue;
+      const key = String(item.provider_id || item.id || item.plugin_id || "").trim();
+      if (!key) continue;
+      byId.set(key, {...item, id: key, provider_id: key});
+    }
+    for (const card of extensionCards) {
+      if (!card || typeof card !== "object") continue;
+      const furn = card.furniture && typeof card.furniture === "object" ? card.furniture : null;
+      const isGlobe = Boolean(furn && (furn.kind === "world_globe" || furn.model === "globe"));
+      if (!isGlobe) continue;
+      const key = String(card.id || card.plugin_id || "").trim();
+      if (!key) continue;
+      const existing = byId.get(key) || {};
+      byId.set(key, {
+        ...existing,
+        id: key,
+        provider_id: key,
+        plugin_id: card.plugin_id || existing.plugin_id || "",
+        display_name: card.title || existing.display_name || "世界地球仪",
+        title: card.title || existing.display_name || "世界地球仪",
+        subtitle: card.subtitle || existing.subtitle || "",
+        route: card.route || existing.route || "",
+        icon: card.icon || existing.icon || "globe",
+        supports_theme_sync: furn.supports_theme_sync ?? card.supports_theme_sync ?? existing.supports_theme_sync ?? true,
+        action_label: furn.action_label || existing.action_label || "",
+        furniture: {...(existing.furniture || {}), ...furn},
+        active: true,
+      });
+    }
+    return [...byId.values()];
+  }
+  function primaryWorldProvider() {
+    const list = worldProviders();
+    return list.length ? list[0] : null;
+  }
   function providerAddress(id, preferredPage="") {
     if (bundledExtensions[id]) return "";
     const item=manifest?.providers?.find(p=>p.capability_id===id);
@@ -1722,13 +2863,12 @@ window.CompanionProduct = (() => {
   }
   function providerLinks(item) {
     if(item.capability_id === "content") return `<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="creation">创作与作品</button></div>`;
-    if(["reality","together","game","live"].includes(item.capability_id)) return `<div class="dialog-actions"><button type="button" class="button small" data-product-provider="${e(item.capability_id)}">设置与运行</button></div>`;
+    if(["reality","together","live"].includes(item.capability_id)) return "";
     const bundled = item.owner === "companion_v2" || Boolean(bundledExtensions[item.capability_id]);
     if(!bundled && !item.installed)return "";
     const pages=Array.isArray(item.pages)?item.pages.filter(page=>typeof page==="string"&&page.trim()):[];
-    if(!pages.length&&["content","image"].includes(item.capability_id)) {
-      const image=item.capability_id==="image";
-      return `<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="${image?"materials":"creation"}"><i data-lucide="${image?"images":"notebook-pen"}" aria-hidden="true"></i>${image?"产出相册与衣柜":"创作与作品"}</button></div>`;
+    if(!pages.length&&item.capability_id==="image") {
+      return '<div class="dialog-actions"><button type="button" class="button small" data-go="manage" data-manage="output" data-output-target="materials"><i data-lucide="shirt" aria-hidden="true"></i>参考素材与衣柜</button></div>';
     }
     const entries=pages.length?pages:[""];
     return entries.map((page,index)=>{
@@ -1737,10 +2877,27 @@ window.CompanionProduct = (() => {
       return address?`<div class="perception-address"><label for="${e(id)}">${page?e(page):"插件管理"}页面地址</label><div><input id="${e(id)}" readonly value="${e(address)}" aria-label="${page?e(page):"插件管理"}页面地址"><button type="button" class="button small" data-copy-address="${e(id)}" title="复制页面地址"><i data-lucide="copy" aria-hidden="true"></i><span>复制地址</span></button></div></div>`:"";
     }).join("");
   }
-  function providerDetail(id) {
-    const item=manifest?.extensions?.find(p=>p.capability_id===id) || manifest?.providers?.find(p=>p.capability_id===id);
-    const bundled=Boolean(manifest?.extensions?.some(p=>p.capability_id===id));
-    return {title:item?.label||"拓展能力",body:item?`<p>${e(item.description)}</p><p class="product-muted">${e(item.reason)}</p><dl class="definition-list"><div><dt>${bundled?"V2 内置版本":"插件版本"}</dt><dd>${e(item.version||"尚未读取")}</dd></div>${bundled?`<div><dt>装配版本</dt><dd>${e(item.installed_package_version||"未装配")}</dd></div>`:""}<div><dt>配置开关</dt><dd>${item.enabled===true?"开启":item.enabled===false?"关闭":"尚未读取"}</dd></div><div><dt>运行状态</dt><dd>${item.runtime_ready===true?"已就绪":item.runtime_ready===false?"尚未就绪":"请重新读取"}</dd></div></dl>${providerLinks(item)}`:empty("尚未读取此能力状态，请刷新能力目录。")};
+  function providerDetail(id, {embedded = false} = {}) {
+    const extension = manifest?.extensions?.find(item => item.capability_id === id);
+    const item = extension || manifest?.providers?.find(item => item.capability_id === id);
+    const title = item?.label || "拓展能力";
+    if (!item) return {title, body: empty("尚未读取此能力状态，请刷新能力目录。")};
+
+    const settings = item.enabled === true ? "开启" : item.enabled === false ? "关闭" : "尚未读取";
+    const runtime = item.runtime_ready === true ? "已就绪" : item.runtime_ready === false ? "尚未就绪" : "请重新读取";
+    const facts = `<dl class="definition-list">
+      <div><dt>${extension ? "V2 内置版本" : "插件版本"}</dt><dd>${e(item.version || "尚未读取")}</dd></div>
+      ${extension ? `<div><dt>装配版本</dt><dd>${e(item.installed_package_version || "未装配")}</dd></div>` : ""}
+      <div><dt>配置开关</dt><dd>${settings}</dd></div>
+      <div><dt>运行状态</dt><dd>${runtime}</dd></div>
+    </dl>`;
+    if (embedded) {
+      return {title, body: `<details class="extension-facts">
+        <summary>版本与配置<i data-lucide="chevron-down" aria-hidden="true"></i></summary>
+        ${facts}
+      </details>`};
+    }
+    return {title, body: `<p>${e(item.description)}</p><p class="product-muted">${e(item.reason)}</p>${facts}${providerLinks(item)}`};
   }
   function growthMarkup() {
     const page=growthPage||data.growth;
@@ -1829,16 +2986,17 @@ window.CompanionProduct = (() => {
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
-  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
+  return {hosted,unwrap,connect,refreshSummary,refreshIntegrations,refreshExtensionCards,refreshWorldGlobe,extensionCards:()=>extensionCards.map(item=>({...item})),worldProviders,primaryWorldProvider,worldGlobe:()=>worldGlobe,appendExtensionQueryParams,buildExtensionQuery,decorateExtensionRoute,manageExtension,choose,clearWindow,chooseRole,chooseRoleKey,setSelectionGuard,selection:()=>({...selected}),
     roleSelection,windowRole,roleChoiceKey,selectionNotice:()=>selectionNotice,
     browserPreferences:()=>JSON.parse(JSON.stringify(browserPreferenceValues)),saveBrowserPreferences,
     browserPreferencesIdentity:()=>browserPreferenceIdentity,browserPreferencesNotice:()=>browserPreferenceNotice,
-    scopeKey,role,target,roleTarget,roleChoices,identity,connection,renderScope,scopeVisible,
+    scopeKey,roomLayoutScope,role,target,roleTarget,roleChoices,identity,connection,summaryPending:()=>summaryLoading,renderScope,scopeVisible,
     /* 首次使用引导走同一套桥接与错误翻译，别让它自己再实现一遍超时与判据。 */
-    request:api,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
+    request:api,dedupGet,invalidateGetCache,emitConfigChanged,getMutationEpoch:()=>getMutationEpoch,acquaintanceDirectory,refreshDirectory:refreshDirectoryAfterMapping,
     errorLabel:code=>errors[code]||"当前设置未能确认，请刷新并核对账号、人格与模型。",
     theme:currentTheme,setTheme,appearance:()=>({...appearance}),setAppearance,resetAppearance,dimensions,
     displayPreferences:displayPreferencesSnapshot,displayPreferencesChanged,
+    viewMode:()=>viewMode,setViewMode,simplePrivateShowGroup:()=>simplePrivateShowGroup,setSimplePrivateShowGroup,
     themeLight,lightOf:id=>themeLight[id]||"day",followLight:()=>followLight,setFollowLight,syncLight,
     targets:()=>catalog?.targets||[],
     directory:()=>catalog,
@@ -1846,8 +3004,8 @@ window.CompanionProduct = (() => {
        展示多 Bot / 多角色拓扑，再用 targets 给可接收迁移的角色补上真实路由。 */
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
-    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,capabilityCard,growthCard,memoryCard,
-    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
+    get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
+    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),
     capability:id=>manifest?.extensions?.find(p=>p.capability_id===id)||manifest?.providers?.find(p=>p.capability_id===id),

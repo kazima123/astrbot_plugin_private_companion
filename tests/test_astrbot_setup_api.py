@@ -9,6 +9,10 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import ANY, AsyncMock, Mock, patch
+from urllib.parse import urlencode
+
+from astrbot.api.web import PluginRequest, bind_request_context
+from starlette.requests import Request
 
 from tests.test_astrbot_staging_host import WebContext, host_config
 from tests.native_adapter_support import FakeEvent, FakeProvider, FakeReverseApi, completion
@@ -86,6 +90,77 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         status = await self.call("status")
         self.assertEqual(status["status"], "ok", status)
         self.assertNotIn("mode", status["data"])
+
+    async def test_profile_steps_complete_only_after_saving_content_or_skipping(self):
+        await self.enter_model_step()
+        self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
+        self.assertEqual((await self.call("complete", {"step": "model", "skipped": False}))["status"], "ok")
+
+        self.api.progress.complete("knowledge", skipped=False)
+        state = (await self.call("status"))["data"]
+        self.assertEqual(state["step"], "knowledge")
+        self.assertNotIn("knowledge", state["completed"])
+
+        sections = (
+            ("knowledge", "role_profile", "setup_profile_empty", {"name": "小伴"}),
+            ("relationships", "relationship_profile", "setup_relationship_empty", {"default_nickname": "阿晴"}),
+        )
+        for step, target, code, changes in sections:
+            with self.subTest(step=step):
+                request = {"step": step, "skipped": False}
+                empty = await self.call("complete", request)
+                self.assertEqual(empty["data"]["code"], code, empty)
+                self.assertEqual(empty["data"]["target"], target)
+                skipped = await self.call("complete", {**request, "skipped": True})
+                self.assertIn(step, skipped["data"]["skipped"])
+
+                profiles = (await self.call("profile"))["data"]
+                saved = await self.call("save_profile", {
+                    "target": target, "operation_key": "save-" + step, "changes": changes,
+                    "edit_token": profiles[target]["edit_token"],
+                })
+                self.assertEqual(saved["status"], "ok", saved)
+                completed = await self.call("complete", request)
+                self.assertIn(step, completed["data"]["completed"], completed)
+                self.assertNotIn(step, completed["data"]["skipped"])
+
+        # A saved first-run delivery still counts when optional profile content is later cleared.
+        ready_state = {**self.api.progress.read(), "ready": True}
+        with (patch.object(self.api.progress, "read", return_value=ready_state),
+              patch.object(self.api, "_profile_and_preset_summary", return_value=(
+                  {"role_profile_saved": False, "relationship_profile_saved": True}, {},
+              ))):
+            state = (await self.call("status"))["data"]
+        self.assertEqual(state["step"], "complete")
+        self.assertTrue(state["ready"])
+        self.assertNotIn("knowledge", state["completed"])
+        self.assertIn("relationships", state["completed"])
+
+    async def test_invalid_progress_diagnosis_and_confirmed_backup_reset(self):
+        path = self.api.progress.path
+        path.parent.mkdir(parents=True)
+        original = '{"completed": ["已保存的步骤"],'.encode("utf-8")
+        path.write_bytes(original)
+        config_before = deepcopy(self.config)
+
+        status = await self.call("status")
+        self.assertEqual(status["data"]["code"], "setup_progress_invalid_json")
+        self.assertIn("setup/progress.json", status["reason"])
+        self.assertIn("line 1, column", status["reason"])
+        denied = await self.call("reset_progress", {"confirm": True}, username="api_key:fixture")
+        self.assertEqual(denied["data"]["code"], "dashboard_identity_required")
+        unconfirmed = await self.call("reset_progress", {"confirm": False})
+        self.assertEqual(unconfirmed["data"]["code"], "setup_progress_reset_confirmation_required")
+        self.assertEqual(path.read_bytes(), original)
+
+        result = await self.call("reset_progress", {"confirm": True})
+        self.assertEqual(result["status"], "ok", result)
+        self.assertTrue(result["data"]["reset"])
+        self.assertEqual((path.parent / result["data"]["backup"]).read_bytes(), original)
+        self.assertEqual(self.config, config_before)
+        self.assertFalse(self.api.progress.read()["ready"])
+        self.assertEqual((await self.call("status"))["data"]["completed"], [])
+        self.assertFalse((await self.call("reset_progress", {"confirm": True}))["data"]["reset"])
 
     def prepare_contact_model(self, text="想起你说过的航行计划。"):
         async def behavior(_payload, _tools):
@@ -642,7 +717,22 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.native.provider.client.state.calls, [])
 
     async def test_wizard_settings_save_before_workers_start_and_survive_reload(self):
-        from tests.test_configuration_api import call as config_request
+        async def config_request(*, body=None, query=()):
+            path = "/astrbot_plugin_private_companion/setup/config"
+            is_write = body is not None
+            if is_write:
+                path += "/configure"
+            request = Request({
+                "type": "http", "method": "POST" if is_write else "GET", "path": path,
+                "headers": [(b"content-type", b"application/json")],
+                "query_string": urlencode(query).encode("utf-8"),
+            }, receive=AsyncMock(return_value={
+                "type": "http.request", "more_body": False,
+                "body": json.dumps(body, ensure_ascii=False).encode("utf-8"),
+            }))
+            handler = self.api.config_configure if is_write else self.api.config_status
+            with bind_request_context(PluginRequest(request, username="administrator")):
+                return await handler()
 
         await self.enter_model_step()
         self.assertEqual((await self.call("model", {"provider_id": "native-model"}))["status"], "ok")
@@ -651,15 +741,22 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
             "life": ("sleep_enabled", True),
             "group_participation": ("enable_group_interjection", True),
         }
-        before = await config_request(self.api.settings.status, username="administrator",
-                                      query={"sections": ",".join(cases)})
+        query = {"sections": ",".join(cases)}
+        before = await config_request(query=query)
         self.assertEqual(before["status"], "ok", before)
+        for rejected_query in (
+            {**query, "target_id": "different-window"},
+            [("sections", "proactive.contact"), ("sections", "life")],
+        ):
+            denied = await config_request(query=rejected_query)
+            self.assertEqual(denied["data"]["code"], "configuration_request_invalid")
         for section, (field, value) in cases.items():
             with self.subTest(section=section):
                 token = before["data"]["sections"][section]["edit_token"]
-                result = await config_request(self.api.settings.configure, username="administrator",
-                    body={"section": section, "operation_key": "setup-" + section,
-                          "edit_token": token, "changes": {field: value}})
+                result = await config_request(body={
+                    "section": section, "operation_key": "setup-" + section,
+                    "edit_token": token, "changes": {field: value},
+                })
                 self.assertEqual(result["status"], "ok", result)
         profiles = (await self.call("profile"))["data"]
         profile = await self.call("save_profile", {"target": "role_profile",
@@ -670,8 +767,7 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.message_calls(), [])
         self.assertEqual(self.native.provider.client.state.calls, [])
         self.assertTrue((await self.controller.load_existing()).is_success)
-        reread = await config_request(self.api.settings.status, username="administrator",
-                                      query={"sections": ",".join(cases)})
+        reread = await config_request(query=query)
         self.assertEqual(reread["status"], "ok", reread)
         for section, (field, value) in cases.items():
             self.assertEqual(reread["data"]["sections"][section]["settings"][field], value)
@@ -883,7 +979,7 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(missing["status"], "error", missing)
         self.assertEqual(missing["data"]["code"], "setup_binding_missing")
 
-    async def test_multi_mode_confirmation_seeds_the_first_private_target_and_persona(self):
+    async def prepare_multi_setup(self):
         await self.controller.terminate()
         self.config["staging"]["enabled"] = False
         self.config["multi_host"] = {"enabled": True, "installation_id": "setup-shared"}
@@ -894,6 +990,8 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
             self.native.persona if persona_id == "original" else None)
         self.attach_config_writer()
 
+    async def test_multi_mode_confirmation_seeds_the_first_private_target_and_persona(self):
+        await self.prepare_multi_setup()
         await self.bind_core_window()
 
         target, persona = self.config["multi_host"]["targets"][0], self.config["multi_host"]["personas"][0]
@@ -902,6 +1000,67 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((persona["bot_id"], persona["persona_id"]), (target["bot_id"], "original"))
         self.assertIsNone(self.controller.settings_error)
         self.assertTrue(self.controller.binding_state()["configured_target"])
+
+    async def test_binding_repairs_stale_poke_options_before_saving(self):
+        self.config["poke"] = {"enabled": False, "replies": [], "back_times": 3, "retired": "old"}
+        await self.prepare_multi_setup()
+        await self.bind_core_window()
+        self.assertIsNone(self.controller.settings_error)
+        self.assertEqual(self.controller.poke_policy.back_times, 3)
+        self.assertEqual(self.config["poke"], {"enabled": False, "back_times": 3})
+        self.assertTrue(self._binding()["confirmed"])
+        self.assertEqual((await self.call("confirm_binding"))["status"], "ok")
+        self.assertEqual(len(self.config["multi_host"]["targets"]), 1)
+        self.assertEqual(self.controller.repair_legacy_config(), {})
+
+    async def test_offline_profile_uses_only_saved_confirmed_private_identity(self):
+        await self.prepare_multi_setup()
+        await self.bind_core_window()
+        started = await self.controller.start()
+        self.assertIsNone(started.failure, started.failure)
+        clients = self.native.platform.client._wsr_api_clients
+        online = (await self.call("profile"))["data"]
+        client = clients.pop("100")
+        empty = await self.call("profile")
+        self.assertEqual(empty["data"]["code"], "host_account_offline")
+        clients["100"] = client
+        payload = {"target": "relationship_profile", "operation_key": "setup-offline",
+                   "changes": {"default_nickname": "阿晴"},
+                   "edit_token": online["relationship_profile"]["edit_token"]}
+        saved = await self.call("save_profile", payload)
+        self.assertEqual(saved["status"], "ok", saved)
+        client = clients.pop("100")
+        self.assertIn("101", clients)
+        with patch.object(self.controller.runtime, "transaction", side_effect=AssertionError("unexpected write")):
+            offline = await self.call("profile")
+        self.assertEqual(offline["status"], "ok", offline)
+        data = offline["data"]
+        self.assertTrue(data["read_only"])
+        self.assertEqual(data["offline_reason"], "host_account_offline")
+        self.assertEqual(data["relationship_profile"]["settings"]["default_nickname"], "阿晴")
+        for key in ("role_profile", "relationship_profile"):
+            self.assertNotIn("edit_token", data[key])
+        denied = await self.call("save_profile", {**payload, "changes": {"default_nickname": "修改"}})
+        self.assertEqual(denied["data"]["code"], "host_account_offline")
+        draft = await self.call("profile_draft")
+        self.assertEqual(draft["data"]["code"], "host_account_offline")
+        with patch.object(self.native, "get_platform_inst", return_value=None):
+            missing = await self.call("profile")
+            self.assertEqual(missing["data"]["offline_reason"], "host_platform_unavailable")
+        with patch.object(self.api, "_binding", return_value={**self._binding(), "bot_id": "other-bot"}):
+            rejected = await self.call("profile")
+            self.assertEqual(rejected["data"]["code"], "host_account_offline")
+        with patch.object(self.api, "_binding", return_value={**self._binding(), "role_id": "other-role"}):
+            rejected = await self.call("profile")
+            self.assertEqual(rejected["data"]["code"], "host_account_offline")
+        with patch.object(self.api, "_binding", return_value={**self._binding(), "pending": True}):
+            rejected = await self.call("profile")
+            self.assertEqual(rejected["data"]["code"], "setup_binding_confirmation_required")
+        clients["100"] = client
+        restored = (await self.call("profile"))["data"]
+        self.assertFalse(restored.get("read_only"))
+        self.assertIn("edit_token", restored["relationship_profile"])
+        self.assertEqual(restored["relationship_profile"]["settings"]["default_nickname"], "阿晴")
 
     async def test_proactive_diagnostic_target_uses_current_core_identity_and_rejects_ambiguity(self):
         await self.controller.terminate()
@@ -1224,7 +1383,7 @@ class AstrBotSetupFlowTests(unittest.IsolatedAsyncioTestCase):
         legacy = recovered_session.application.configuration.store.read_one(
             "SELECT value_json FROM configuration_values WHERE target_key = ? AND field_id = ?",
             (target_for(context).key, GROUP + ".enabled"))
-        self.assertEqual(legacy["value_json"], "false")
+        self.assertIsNone(legacy)
         self.assertEqual(self.message_calls(), [])
 
         started = await self.controller.start()

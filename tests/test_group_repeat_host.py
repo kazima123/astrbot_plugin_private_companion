@@ -125,6 +125,8 @@ class GroupRepeatHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         invalid.write_text("not an image", encoding="utf-8")
         for index, path in enumerate((image, self.root / "缺失.png", invalid)):
             with self.subTest(path=path.name):
+                if index > 0:
+                    self.clock.advance(timedelta(minutes=6))
                 await self.configure(group_repeat_follow_probability=0, group_repeat_interrupt_probability=.8,
                     group_repeat_interrupt_text="请停止复读", group_repeat_interrupt_image_path=str(path))
                 event = await self.warm("原句" + str(index))
@@ -279,10 +281,15 @@ class GroupRepeatHostTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent_text(event), "这是怎么回事？")
 
     async def test_repeat_counter_isolated_by_group_and_persona(self):
+        group_window = self.event("好").unified_msg_origin
+        self.window_personas[group_window] = "second"
+        second = await self.configure()
+        self.assertNotEqual(second.role_binding.role, self.context.role_binding.role)
+        self.window_personas[group_window] = "original"
         await self.warm("好")
         other = self.event("好", target="group-b")
         self.assertFalse((await self.controller.group_reply_candidate(other)).unwrap()["admitted"])
-        self.native.selections["qq-main"] = "second"
+        self.window_personas[group_window] = "second"
         changed_role = self.event("好")
         self.assertFalse((await self.controller.group_reply_candidate(changed_role)).unwrap()["admitted"])
         self.assert_no_model()

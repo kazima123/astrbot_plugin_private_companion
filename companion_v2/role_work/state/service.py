@@ -17,8 +17,15 @@ from . import mood
 from .cycle_state import CycleState
 from .ownership import RoleStateRecords
 from .evidence import StateEvidence
+from .model_wire import (
+    LOCATION_ENUMS,
+    OUTING_KINDS,
+    ROOM_CATEGORIES,
+    validate_location_enums,
+)
 from companion_v2.role_work.life.body_clock import RoleBodyClock
 from .access import RoleStateAccess
+from .projection_policy import ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION
 
 FIELDS = ("energy", "hunger", "health", "sleep", "busy", "mood", "location", "cycle", "presence", "online_mode", "conditions")
 STATUS_LEVELS = {
@@ -34,7 +41,7 @@ STATUS_LEVEL_FOR_FIELD = {
     "busy": "busy_level",
 }
 REQUIRED_FIELDS = frozenset(FIELDS) - {"online_mode"}
-OPTIONAL_FIELDS = frozenset({"online_mode", *STATUS_LEVELS})
+OPTIONAL_FIELDS = frozenset({"online_mode", *STATUS_LEVELS, *LOCATION_ENUMS})
 PERSONA_STATE_FIELDS = frozenset(FIELDS) | OPTIONAL_FIELDS
 ONLINE_MODES = frozenset({"online", "away", "busy", "invisible"})
 STATE_CHAIN_OWNERS = frozenset({"role.state", "role.state.cycle"})
@@ -124,7 +131,8 @@ def bound_state_dependencies(
     return tuple(dict.fromkeys(result))
 INSTRUCTION = """role_state 描述角色自身的人格模拟感受，不是用户身体信息或医疗结论。精力、饥饿、健康、忙碌、心情、周期和位置是当前角色的持续体验，不按阈值拒答，也不播报数值或套台词。
 每轮参考当前最相关的一两项，让状态自然影响具体反应、措辞、情绪浓度、回应节奏或主动性；话题合适时可以用第一人称带出感受。即使不直接说，也留下一点可感知的状态色彩，不要把它藏成无关的后台资料；不逐项复述，也不压过对方正在聊的事。
-状态只作为语气底色，不能改写成连续的状态汇报；对方没问时，不把饥饿、健康、忙碌等自身状态当聊天主线。
+状态只作为语气底色，不能改写成连续的状态汇报；对方没问时，不把饥饿、健康、忙碌等自身状态当聊天主线。""" + ROLE_STATE_CROSS_TURN_ANTI_REPETITION_INSTRUCTION + """
+life_lease 的 elapsed_minutes 是活动已过的分钟数，remaining_minutes 是预计还需的分钟数。结合当前对话里的进展自然接话，消息轮数不能代替实际经过的时间，计时本身也不能证明活动内容或完成情况。
 提到身体、睡眠、精力或情绪时，用第一人称说清角色自己的感受，例如“我现在精神还不错”。角色自己的状态不表示用户也有同样经历，也不单独作为询问用户“好点了吗”“睡好了吗”的依据；是否跟进用户近况，由当前对话和明确相关的历史决定。
 计划、主观感受与实际执行分开：醒来、睡眠结束或读完只认相应执行回执，时间经过不证明吃饭、服药、到达或完成日程。主观不适可以随生活和照顾自然缓解，临时条件到期不等于已痊愈。observed_at 是观测时点，旧症状不当新发病，重复保存不证明持续恶化；没有吃睡记录不等于没吃没睡，缺少依据时保持日常体验或未知。
 同一 Bot 的同一角色跨窗口共用状态，换窗口不意味着又吃过饭、醒来、换心情或开始新周期。互动可以影响角色概括感受，但聊天对象身份、他人的位置/活动/情绪、私人对话和具体窗口日程不写入共享状态，也不复述其他窗口原文。当前窗口没观察到，不证明自身状态或其他窗口经历改变。"""
@@ -164,6 +172,7 @@ def validate_state(data, at):
         raw_value = data.get(field_name)
         if not isinstance(raw_value, str) or not raw_value.strip():
             data.pop(level_key, None)
+    validate_location_enums(data)
     if type(data["conditions"]) is not list or len(data["conditions"]) > 16:
         raise TaskError("role_state_contract", "state conditions must be bounded")
     for condition in data["conditions"]:
@@ -194,6 +203,151 @@ def mood_previous(record):
     if previous is None:
         return None
     return previous
+
+
+def _parse_iso_datetime(value):
+    if isinstance(value, datetime):
+        return value if value.tzinfo is not None else None
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _format_sleep_minutes(minutes):
+    total = max(0, int(minutes))
+    hours, rem = divmod(total, 60)
+    if hours and rem:
+        return f"{hours}小时{rem}分钟"
+    if hours:
+        return f"{hours}小时"
+    return f"{rem}分钟"
+
+
+def _isolate_stale_mood(values):
+    """Clear stale pre-bedtime mood description while preserving numeric axes if present."""
+    raw_mood = values.get("mood")
+    if isinstance(raw_mood, dict):
+        if raw_mood.get("description") is not None:
+            values["mood"] = {**raw_mood, "description": None}
+    elif isinstance(raw_mood, str):
+        values["mood"] = None
+
+
+def frame_active_sleep_state(result, sleep, *, at):
+    """Annotate active or freshly-ended sleep progress and suppress stale pre-bedtime prose.
+
+    During overnight sleep, background ``role.state.maintain`` is paused so the
+    stored ``role_state`` record can remain frozen from before bedtime
+    (``updated_at < sleep_execution.started_at``). While sleeping, or during the
+    brief transition right after waking before the post-wake refresh commits,
+    compute exact ``slept_minutes`` and ``minutes_until_wake`` deterministically
+    at ``at`` and strip outdated pre-bedtime sleep/busy/mood/presence prose so
+    the model never echoes last night's outdated state.
+    """
+    if not isinstance(result, dict) or not isinstance(sleep, dict):
+        return result, sleep
+    sleep_state = sleep.get("state")
+    if sleep_state not in ("sleeping", "awake", "interrupted"):
+        return result, sleep
+
+    anchor = _parse_iso_datetime(at)
+    started = _parse_iso_datetime(sleep.get("started_at"))
+    planned_wake = _parse_iso_datetime(sleep.get("planned_wake_at"))
+    updated = _parse_iso_datetime(result.get("updated_at"))
+    stale_pre_bedtime = started is not None and updated is not None and updated < started
+
+    if sleep_state != "sleeping":
+        if not stale_pre_bedtime:
+            return result, sleep
+        framed_sleep = dict(sleep)
+        framed_sleep["pre_bedtime_state_stale"] = True
+        values = dict(result.get("values") or {})
+        values["sleep"] = None
+        values["sleep_level"] = "awake" if sleep_state == "awake" else "sleepy"
+        if values.get("presence"):
+            values["presence"] = None
+        if values.get("busy") is not None:
+            values["busy"] = None
+            values.pop("busy_level", None)
+        _isolate_stale_mood(values)
+        if isinstance(values.get("conditions"), (list, tuple)):
+            values["conditions"] = [
+                c for c in values["conditions"]
+                if not (isinstance(c, dict) and c.get("kind") in ("sleep", "busy"))
+            ]
+        if sleep_state == "awake":
+            framed_sleep["sleep_progress_note"] = (
+                "刚刚结束睡眠醒来，状态快照尚未完成醒后刷新，请按刚醒来的自然状态回应，"
+                "切勿复述入睡之前的旧活动或旧心情。"
+            )
+        else:
+            framed_sleep["sleep_progress_note"] = (
+                "睡眠刚被消息打断，处于清醒宽限中，状态快照尚未刷新，"
+                "请按刚被吵醒的半醒状态回应，切勿复述入睡之前的旧活动或旧心情。"
+            )
+        return {**result, "values": values}, framed_sleep
+
+    framed_sleep = dict(sleep)
+    existing_slept = sleep.get("slept_minutes")
+    slept_minutes = (
+        max(0, int(round(existing_slept)))
+        if isinstance(existing_slept, (int, float)) and not isinstance(existing_slept, bool)
+        else None
+    )
+    minutes_until_wake = None
+    if slept_minutes is None and anchor is not None and started is not None:
+        slept_minutes = max(0, int((anchor - started).total_seconds() // 60))
+        framed_sleep["slept_minutes"] = slept_minutes
+    if anchor is not None and planned_wake is not None:
+        minutes_until_wake = max(0, int((planned_wake - anchor).total_seconds() // 60))
+        framed_sleep["minutes_until_wake"] = minutes_until_wake
+
+    framed_result = result
+    if stale_pre_bedtime:
+        framed_sleep["pre_bedtime_state_stale"] = True
+        values = dict(result.get("values") or {})
+        values["sleep"] = None
+        values["sleep_level"] = "rest"
+        if values.get("presence"):
+            values["presence"] = "睡眠中"
+        if values.get("busy") is not None:
+            values["busy"] = None
+            values.pop("busy_level", None)
+        _isolate_stale_mood(values)
+        if isinstance(values.get("conditions"), (list, tuple)):
+            values["conditions"] = [
+                c for c in values["conditions"]
+                if not (isinstance(c, dict) and c.get("kind") in ("sleep", "busy"))
+            ]
+        framed_result = {**result, "values": values}
+
+    if slept_minutes is not None:
+        slept_label = _format_sleep_minutes(slept_minutes)
+        if minutes_until_wake is not None:
+            until_label = _format_sleep_minutes(minutes_until_wake)
+            if minutes_until_wake <= 45 and slept_minutes >= 180:
+                note = (
+                    f"已持续入睡 {slept_label}，距计划醒来仅剩 {until_label}，"
+                    "属于快到起床时间或半睡半醒被消息吵醒的状态，绝非刚准备睡觉。"
+                )
+            elif slept_minutes >= 60:
+                note = (
+                    f"已持续入睡 {slept_label}（距计划醒来约 {until_label}），"
+                    "当前是已睡了一段后被消息打断的迷糊状态，并非还没去睡。"
+                )
+            else:
+                note = f"刚入睡 {slept_label}（距计划醒来约 {until_label}），被消息打断时会有些迷糊。"
+        elif slept_minutes >= 60:
+            note = f"已持续入睡 {slept_label}，当前是睡眠中被消息打断的迷糊状态，并非还没去睡。"
+        else:
+            note = f"刚入睡 {slept_label}，被消息打断时会有些迷糊。"
+        framed_sleep["sleep_progress_note"] = note
+
+    return framed_result, framed_sleep
 
 
 class RoleStateService:
@@ -382,8 +536,16 @@ class RoleStateService:
                 result = {"state": "unknown", "revision": 0, "values": {key: [] if key == "conditions" else None for key in FIELDS}}
             else:
                 result = self._project(record, values, at, context=context, cycle_at=cycle_at, control_validated=True)
-            sleep = self.body_clock.read(context)
-            return {**result, **({"sleep_execution": sleep} if sleep else {})}
+            sleep = self.body_clock.read(context, now=at)
+            if injection and sleep:
+                result, sleep = frame_active_sleep_state(result, sleep, at=cycle_at or at)
+            from .continuity import read_active_life_lease
+            lease = read_active_life_lease(self.runtime, context, now=at)
+            return {
+                **result,
+                **({"sleep_execution": sleep} if sleep else {}),
+                **({"life_lease": lease, "active_episode": lease} if lease else {}),
+            }
 
     def read_revision(self, context, revision, *, captured_at, observed_at, storage=None, sleep_reference=None,
                       include_sleep=False, injection=False):
@@ -407,6 +569,8 @@ class RoleStateService:
             sleep = self.body_clock.read(context, reference=sleep_reference, historical=True) if include_sleep else None
             if sleep and (sleep["started_at"] > stamp(captured_at) or sleep["ended_at"] and sleep["ended_at"] > stamp(captured_at)):
                 raise TaskError("state_snapshot_invalid", "sleep receipt was not available at capture")
+            if injection and sleep:
+                result, sleep = frame_active_sleep_state(result, sleep, at=captured_at)
             return {**result, **({"sleep_execution": sleep} if sleep else {})}
 
     def maintenance_cycle(self, context, settings, at):
@@ -428,7 +592,15 @@ class RoleStateService:
             link(self.runtime, reference, dependencies, at)
         return json.loads(encode(reference))
 
-    def _project(self, record, values, at, *, context, cycle_at=None, authority_at=None, control_validated=False):
+    def _project(self, record, values, at, *, context, cycle_at=None, authority_at=None, control_validated=False,
+                 scope_kind=None):
+        from companion_v2.foundation.refs import ScopeKind
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+
+        effective_scope_kind = (
+            scope_kind if scope_kind is not None
+            else getattr(getattr(context, "scope", None), "kind", None)
+        )
         result = {**record, "values": dict(record["values"])}
         result.pop("body_shared", None)
         result.pop("cycle_shared", None)
@@ -459,7 +631,7 @@ class RoleStateService:
             clock = None
             result["values"]["cycle"] = None
             result.pop("cycle_feeling", None)
-        if clock and values["cycle_enabled"]:
+        if clock and values["cycle_enabled"] and effective_scope_kind is not ScopeKind.GROUP:
             result["cycle_timeline"] = cycle.project(clock, cycle_at or at, discomfort_enabled=values["cycle_discomfort_enabled"])
             if clock["applicability"] != "applicable":
                 result["values"]["cycle"] = None
@@ -473,6 +645,9 @@ class RoleStateService:
                 level_key = STATUS_LEVEL_FOR_FIELD.get(name)
                 if level_key:
                     result["values"].pop(level_key, None)
+                if name == "location":
+                    for loc_key in LOCATION_ENUMS:
+                        result["values"].pop(loc_key, None)
                 live_conditions = [c for c in live_conditions if c["kind"] != name]
         if clock and (clock["applicability"] != "applicable" or not values["cycle_discomfort_enabled"]
                       or not clock.get("discomfort_enabled", False)):
@@ -481,6 +656,8 @@ class RoleStateService:
             result.pop("cycle_feeling", None)
         result["values"]["conditions"] = live_conditions
         result.pop("sources")
+        if effective_scope_kind is ScopeKind.GROUP:
+            result = PrivacyBoundaryEnforcer.strip_private_role_state(result, scope_kind=ScopeKind.GROUP)
         return result
 
     def activity_context(self, context, *, references=None, partial=False):
@@ -524,3 +701,58 @@ class RoleStateService:
         if references is not None and len(rows) != len(records):
             raise TaskError("state_activity_scope", "activity belongs to another scope")
         return {"items": items, "partial": partial if references is not None else len(records) == 100 or len(rows) > 16}
+
+
+_TERMINAL_ACTIVITY_STATES = frozenset({"completed", "cancelled", "canceled", "aborted", "expired"})
+
+
+def project_foreground_activities(
+    activities: dict | None,
+    *,
+    max_completed: int = 2,
+) -> dict:
+    """Compact activity ledger for foreground prompts without exposing internal source JSON.
+
+    Keeps all in-progress activities plus at most ``max_completed`` newest completed
+    summaries, stripping raw ``sources`` references (server-side provenance is already
+    attached by ``ConversationStateContext`` before calling this projection).
+    """
+    if not isinstance(activities, dict):
+        return {"items": [], "partial": False}
+    if activities.get("state") == "unavailable":
+        return {"items": [], "partial": False, "state": "unavailable"}
+    raw_items = activities.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        return {"items": [], "partial": bool(activities.get("partial", False))}
+
+    cap_completed = max(0, int(max_completed))
+    projected = []
+    completed_kept = 0
+    omitted_completed = 0
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        state = str(item.get("state") or "").strip().lower()
+        is_terminal = state in _TERMINAL_ACTIVITY_STATES
+        if is_terminal:
+            if completed_kept >= cap_completed:
+                omitted_completed += 1
+                continue
+            completed_kept += 1
+        compact = {
+            "id": item.get("id"),
+            "state": item.get("state"),
+            "kind": item.get("kind"),
+            "description": item.get("description"),
+            "updated_at": item.get("updated_at"),
+        }
+        if not is_terminal:
+            if item.get("started_at"):
+                compact["started_at"] = item["started_at"]
+            if item.get("due_at"):
+                compact["due_at"] = item["due_at"]
+        projected.append(compact)
+    return {
+        "items": projected,
+        "partial": bool(activities.get("partial", False) or omitted_completed > 0),
+    }

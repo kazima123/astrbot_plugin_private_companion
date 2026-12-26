@@ -41,7 +41,11 @@ withholds fragments that already reached the reader.
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from collections.abc import Mapping
+import copy
 import logging
+import re
 from types import SimpleNamespace
 
 CORE_TURN_GATE_EXTRA = "_companion_v2_core_turn_gate"
@@ -52,8 +56,73 @@ STEP = "step"
 # message, so the gate would rather not fix that round at all.
 TEXT_COMPONENTS = frozenset({"Plain"})
 DECORATION_COMPONENTS = frozenset({"At", "Reply"})
+# Once an incremental round with tools attached streams this many visible prose
+# characters (or emits an explicit multi-bubble split / completed voice reply
+# tag / completed first user-facing sentence >= 18 visible chars) without any
+# tool-call delta, release held fragments immediately so normal chat turns
+# stream live while short tool-transition drafts stay withheld.
+SAFE_NON_TOOL_PROSE_CHARS = 64
+SAFE_FIRST_BUBBLE_PROSE_CHARS = 18
+_GATE_VOICE_CLOSE_RE = re.compile(r"(?:<|＜|&lt;)\s*/\s*(?:p[\s._-]*c{1,2}[\s._-]*(?:tts|voice)|tts)\s*(?:>|＞|&gt;)", re.I)
+_GATE_OPAQUE_BLOCK_RE = re.compile(
+    r"<(?:think|thinking|pc_meta|pc_reaction_expression|pc_instr|pc_member_safety|personality_sync)\b[^>]*>.*?"
+    r"</(?:think|thinking|pc_meta|pc_reaction_expression|pc_instr|pc_member_safety|personality_sync)\s*>",
+    re.I | re.S,
+)
+_GATE_OPAQUE_OPEN_TAIL_RE = re.compile(
+    r"<(?:think|thinking|pc_meta|pc_reaction_expression|pc_instr|pc_member_safety|personality_sync)\b.*$",
+    re.I | re.S,
+)
+_GATE_TAG_STRIP_RE = re.compile(r"<[^<>]{1,120}>")
+_GATE_UNCLOSED_TAG_TAIL_RE = re.compile(r"<[^<>]{0,120}$")
+_GATE_SENTENCE_END_RE = re.compile(r"[。？！?!~～…\n]")
 
 logger = logging.getLogger(__name__)
+_NO_DISPATCH_OBSERVER_WARNED_SESSIONS: dict[str, None] = {}
+_MAX_NO_DISPATCH_WARN_SESSIONS = 512
+
+
+def _session_warn_key(event) -> str:
+    origin = getattr(event, "unified_msg_origin", None)
+    if isinstance(origin, str) and origin.strip():
+        return origin.strip()
+    return f"event:{id(event)}"
+
+
+def _turn_expects_tools(event, run_context) -> bool:
+    """Return False when the turn clearly has no tools mounted or Laya expects no tools."""
+    if _laya_declares_no_tools(event):
+        return False
+    runner = discover_runner(event, run_context)
+    if runner is not None:
+        return _runner_has_tools(runner)
+    from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+    core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA) if hasattr(event, "get_extra") else None
+    if isinstance(core, Mapping):
+        req = core.get("_active_provider_request")
+        if req is not None:
+            tools = getattr(getattr(req, "func_tool", None), "tools", None)
+            if tools is not None:
+                return bool(tools)
+    return True
+
+
+def _log_no_dispatch_observer(event, run_context) -> None:
+    """Emit DEBUG for non-tool turns and rate-limit WARN to once per session."""
+    if not _turn_expects_tools(event, run_context):
+        logger.debug("[CompanionV2] 非工具轮跳过工具轮文本闸门 reason=no_dispatch_observer")
+        return
+    key = _session_warn_key(event)
+    if key in _NO_DISPATCH_OBSERVER_WARNED_SESSIONS:
+        logger.debug(
+            "[CompanionV2] 工具轮文本闸门不可用（同会话已告警一次，降噪为 DEBUG） reason=no_dispatch_observer session=%s",
+            key,
+        )
+        return
+    if len(_NO_DISPATCH_OBSERVER_WARNED_SESSIONS) >= _MAX_NO_DISPATCH_WARN_SESSIONS:
+        _NO_DISPATCH_OBSERVER_WARNED_SESSIONS.pop(next(iter(_NO_DISPATCH_OBSERVER_WARNED_SESSIONS)))
+    _NO_DISPATCH_OBSERVER_WARNED_SESSIONS[key] = None
+    logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=no_dispatch_observer session=%s", key)
 
 
 def install_core_reply_turn(event, run_context):
@@ -69,7 +138,7 @@ def install_core_reply_turn(event, run_context):
             # The dispatch observer owns the point where withheld text goes back
             # before the tool runs; without it the gate could only corrupt history.
             _finish_gate(existing)
-            logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=no_dispatch_observer")
+            _log_no_dispatch_observer(event, run_context)
             return None
         runner = discover_runner(event, run_context)
         if runner is None:
@@ -79,6 +148,7 @@ def install_core_reply_turn(event, run_context):
         if isinstance(existing, dict):
             if (not existing.get("closed") and existing.get("runner") is runner
                     and not _turn_over(existing)):
+                _maybe_reset_for_steered_continuation(existing, trigger="reinstall")
                 return existing
             # The previous turn on this event ended without the runner reporting
             # done; drop its wrapper before this turn installs its own.
@@ -88,14 +158,22 @@ def install_core_reply_turn(event, run_context):
         if not callable(source) or not callable(getattr(runner, "_handle_function_tools", None)):
             logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=no_response_stream")
             return None
+        downstream_buffered = (not getattr(runner, "streaming", False)) or _downstream_buffers(event)
+        has_tools = _runner_has_tools(runner)
+        no_tools_expected = _laya_declares_no_tools(event)
         gate = {"runner": runner, "run_context": run_context, "event": event, "methods": {},
-                "hold_fragments": _hold_fragments(event, runner), "draft": None,
+                "downstream_buffered": downstream_buffered,
+                "hold_fragments": downstream_buffered or (has_tools and not no_tools_expected), "draft": None,
                 "withheld_rounds": [],
                 "emitted": False, "blank": None, "failed": False, "rounds_with_tools": 0,
                 "deferred": 0, "released": 0, "restored": False, "closed": False,
-                "had_tools": getattr(getattr(runner, "req", None), "func_tool", None) is not None}
+                "had_tools": has_tools,
+                "seen_follow_up_seq": _follow_up_seq(runner),
+                "seen_follow_up_marker": _pending_follow_up_marker(runner),
+                "steered_continuations": 0}
 
         async def gated_responses(*args, **kwargs):
+            _maybe_reset_for_steered_continuation(gate, trigger="round_begin")
             try:
                 async for response in _turn_round(gate, source(*args, **kwargs)):
                     yield response
@@ -104,37 +182,77 @@ def install_core_reply_turn(event, run_context):
                 # That is normal: keep the wrapper and the withheld text for the
                 # tool dispatch that follows, and let the turn close out.
                 raise
-            except BaseException:
+            except BaseException as error:
+                if _is_steering_interrupt(error):
+                    # Host steering preempted this round to restart _step() with
+                    # queued follow-ups. Reset per-continuation state and keep the
+                    # gate installed so the steered continuation delivers cleanly.
+                    _reset_gate_for_steered_continuation(gate, trigger="round_steering_interrupt")
+                    raise
                 # A provider that raises ends the turn here.  The draft is the
-                # only thing the turn said, so it goes out before the error.
-                await _send_draft(gate, "provider_error")
+                # only thing the turn said, so it goes out before the error
+                # unless this turn was already discarded (soft barge-in/recall).
+                if _is_turn_discarded(event):
+                    gate["draft"] = None
+                else:
+                    await _send_draft(gate, "provider_error")
                 _finish_gate(gate)
                 raise
             finally:
-                if _done(runner):
+                if _done(runner) and not _has_pending_follow_ups(runner):
                     _finish_gate(gate)
 
         async def gated_step(*args, **kwargs):
+            _maybe_reset_for_steered_continuation(gate, trigger="step_begin")
+            observed_protocol = None
             try:
                 async for item in source_step(*args, **kwargs):
-                    if getattr(item, "type", None) == "aborted":
-                        # The abort response is not delivered as text; release the
-                        # draft before it so the turn is not silent.
-                        for extra in _draft_agent_responses(gate, "aborted"):
-                            yield extra
+                    if observed_protocol is None:
+                        observed_protocol = _step_item_protocol(item)
+                    if _is_cancelled_step_item(item, runner):
+                        if _is_turn_discarded(event):
+                            gate["draft"] = None
+                        else:
+                            # The abort/cancel response is not delivered as text; release the
+                            # draft before it so the turn is not silent.
+                            for extra in _draft_agent_responses(
+                                gate,
+                                "aborted",
+                                use_runner_events=_uses_runner_events(runner, observed_protocol),
+                            ):
+                                yield extra
                     yield item
             except (GeneratorExit, asyncio.CancelledError):
                 raise
-            except BaseException:
-                await _send_draft(gate, "step_error")
+            except BaseException as error:
+                if _is_steering_interrupt(error):
+                    _reset_gate_for_steered_continuation(gate, trigger="step_steering_interrupt")
+                    raise
+                if _is_turn_discarded(event):
+                    gate["draft"] = None
+                else:
+                    await _send_draft(gate, "step_error")
                 _finish_gate(gate)
                 raise
+            if _has_pending_follow_ups(runner):
+                _maybe_reset_for_steered_continuation(gate, trigger="step_end_pending_follow_up")
+                return
             if _turn_over(gate):
                 # The step budget ran out (or the runner finished) with no round
                 # left to carry the draft: say it now, once.
-                for extra in _draft_agent_responses(gate, "turn_end"):
-                    yield extra
+                if _is_turn_discarded(event):
+                    gate["draft"] = None
+                else:
+                    reason = "aborted" if _aborted(runner) else "turn_end"
+                    for extra in _draft_agent_responses(
+                        gate,
+                        reason,
+                        use_runner_events=_uses_runner_events(runner, observed_protocol),
+                    ):
+                        yield extra
                 _finish_gate(gate)
+            else:
+                _maybe_reset_for_steered_continuation(gate, trigger="step_end")
 
         local = getattr(runner, "__dict__", {})
         gate["methods"][RESPONSE_STREAM] = (RESPONSE_STREAM in local, local.get(RESPONSE_STREAM),
@@ -151,8 +269,6 @@ def install_core_reply_turn(event, run_context):
                            type(error).__name__)
             return None
         event.set_extra(CORE_TURN_GATE_EXTRA, gate)
-        if not gate["hold_fragments"]:
-            logger.info("[CompanionV2] 工具轮文本闸门仅拦截终响应 reason=not_buffered")
         return gate
     except Exception as error:
         logger.warning("[CompanionV2] 工具轮文本闸门不可用 reason=install_failed error_type=%s",
@@ -191,6 +307,11 @@ def _is_skipped(event):
     getter = getattr(event, "get_extra", None)
     core = getter(CORE_REPLY_CONTEXT_EXTRA) if callable(getter) else None
     return isinstance(core, dict) and core.get("group_participation", {}).get("mode") == "skip"
+
+
+def _is_turn_discarded(event):
+    from .core_reply import is_core_reply_turn_discarded
+    return is_core_reply_turn_discarded(event)
 
 
 def _clear_response_text(response):
@@ -277,8 +398,17 @@ async def close_core_reply_turn(event, response=None, *, release=False):
     gate = turn_gate(event)
     if not isinstance(gate, dict) or gate.get("closed"):
         return
+    runner = gate.get("runner")
+    if _has_pending_follow_ups(runner):
+        _maybe_reset_for_steered_continuation(
+            gate,
+            trigger="release_pending_follow_up" if release else "close_pending_follow_up",
+        )
+        return
     if release:
-        if _should_release_on_close(gate, response):
+        if _is_turn_discarded(event):
+            gate["draft"] = None
+        elif _should_release_on_close(gate, response):
             await _send_draft(gate, "turn_end")
         elif gate.get("draft"):
             # The final answer is being delivered; the draft is superseded.
@@ -293,20 +423,114 @@ async def close_core_reply_turn(event, response=None, *, release=False):
                         gate.get("failed"))
     else:
         _restore_blank(gate)
+        _maybe_reset_for_steered_continuation(gate, trigger="close_continue")
+
+
+def _snapshot_chain(chain):
+    if chain is None:
+        return None
+    parts = getattr(chain, "chain", None)
+    if not isinstance(parts, list):
+        return copy.copy(chain)
+    cloned_parts = [copy.copy(part) for part in parts]
+    derive = getattr(chain, "derive", None)
+    if callable(derive):
+        return derive(cloned_parts)
+    cloned_chain = copy.copy(chain)
+    cloned_chain.chain = cloned_parts
+    return cloned_chain
+
+
+def _snapshot_chunk(response):
+    """Clone a streamed chunk so provider-side object reuse cannot mutate held fragments."""
+    try:
+        snap = copy.copy(response)
+    except Exception:
+        return response
+    chain = getattr(snap, "result_chain", None)
+    if chain is not None:
+        try:
+            snap.result_chain = _snapshot_chain(chain)
+        except Exception:
+            pass
+    for attr in ("tools_call_name", "tools_call_ids"):
+        value = getattr(snap, attr, None)
+        if isinstance(value, list):
+            try:
+                setattr(snap, attr, list(value))
+            except Exception:
+                pass
+    args_value = getattr(snap, "tools_call_args", None)
+    if isinstance(args_value, list):
+        try:
+            snap.tools_call_args = [
+                dict(item) if isinstance(item, dict) else copy.copy(item)
+                for item in args_value
+            ]
+        except Exception:
+            pass
+    extra_value = getattr(snap, "tools_call_extra_content", None)
+    if isinstance(extra_value, dict):
+        try:
+            snap.tools_call_extra_content = dict(extra_value)
+        except Exception:
+            pass
+    return snap
 
 
 async def _turn_round(gate, source):
     """Decide what one model round may show, then yield exactly that."""
     fragments, final = [], None
+    hold_round = _hold_round_fragments(gate)
+    adaptive_release = (
+        hold_round
+        and not gate.get("downstream_buffered")
+        and bool(getattr(gate.get("runner"), "streaming", False))
+    )
+    saw_tool_chunk = False
+    accumulated_text: list[str] = []
+    seg_probe = None
+    seg_filter = None
+    segment_ready = False
+    if adaptive_release:
+        seg_policy = _incremental_segmentation_policy(gate.get("event"))
+        if seg_policy is not None:
+            try:
+                from companion_v2.conversation.stream_segments import TextSegmentStream
+                from companion_v2.conversation.text_processing import InternalExpressionProtocolFilter
+                seg_probe = TextSegmentStream(seg_policy)
+                seg_filter = InternalExpressionProtocolFilter()
+            except Exception:
+                seg_probe = None
+                seg_filter = None
     try:
         async for response in source:
             if getattr(response, "is_chunk", False):
                 if _is_skipped(gate.get("event")):
                     continue
-                if gate["hold_fragments"]:
-                    fragments.append(response)
+                if _chunk_carries_tool_call(response):
+                    saw_tool_chunk = True
+                if hold_round:
+                    snap = _snapshot_chunk(response)
+                    fragments.append(snap)
+                    if adaptive_release and not saw_tool_chunk:
+                        piece = _text_of(snap)
+                        if piece:
+                            accumulated_text.append(piece)
+                            if seg_probe is not None and seg_filter is not None and not segment_ready:
+                                visible_piece = seg_filter.feed(piece)
+                                if visible_piece and seg_probe.feed(visible_piece):
+                                    segment_ready = True
+                            if _prose_crosses_non_tool_threshold(
+                                "".join(accumulated_text),
+                                segment_ready=segment_ready,
+                            ):
+                                hold_round = False
+                                for held in fragments:
+                                    yield held
+                                fragments.clear()
                 else:
-                    yield response
+                    yield _snapshot_chunk(response)
                 continue
             if final is not None:
                 # A provider that ends one round twice is malformed.  Keep the
@@ -317,12 +541,18 @@ async def _turn_round(gate, source):
             final = response
         if final is None:
             # The stream ended without a final response (stop requested, provider
-            # gone).  Show what that round already produced, as it does today.
+            # gone).  Show what that round already produced unless discarded.
+            if _is_turn_discarded(gate.get("event")):
+                gate["draft"] = None
+                return
             for response in (() if discard_skipped_core_reply(gate.get("event")) else fragments):
                 yield response
             return
+        if _is_turn_discarded(gate.get("event")):
+            gate["draft"] = None
+            return
         try:
-            pending = (_round_plan(gate, fragments, final)
+            pending = (_round_plan(gate, fragments, final, hold_fragments=hold_round)
                        if not gate.get("failed") or _is_skipped(gate.get("event")) else None)
         except Exception as error:
             # Fail open with everything this round produced -- duplicating is
@@ -339,15 +569,17 @@ async def _turn_round(gate, source):
         for response in pending:
             yield response
     finally:
-        if _error_round(final):
+        if _error_round(final) and not _has_pending_follow_ups(gate.get("runner")):
             # An error response ends the turn without on_agent_done; close here so
             # the next turn on this event installs a fresh gate instead of
             # reusing this one.
             _finish_gate(gate)
 
 
-def _round_plan(gate, fragments, final):
+def _round_plan(gate, fragments, final, *, hold_fragments=None):
     """The responses this round may expose, after the draft rules are applied."""
+    if hold_fragments is None:
+        hold_fragments = bool(gate.get("hold_fragments"))
     if discard_skipped_core_reply(gate.get("event")):
         _clear_response_text(final)
         return [final]
@@ -373,8 +605,8 @@ def _round_plan(gate, fragments, final):
             # A tool round without text says nothing that could become a draft.
             return [*fragments, final]
         withheld = {"fragments": fragments, "text": _text_of(final),
-                    "chain": getattr(final, "result_chain", None)}
-        if gate["hold_fragments"]:
+                    "chain": _snapshot_chain(getattr(final, "result_chain", None))}
+        if hold_fragments:
             # Only the latest draft can be what the turn meant to say.
             gate["draft"], gate["deferred"] = withheld, gate["deferred"] + 1
         else:
@@ -386,7 +618,7 @@ def _round_plan(gate, fragments, final):
             # everything it produced rather than hold a copy that is still live.
             gate["draft"], gate["emitted"] = None, True
             return [*fragments, final]
-        if gate["hold_fragments"]:
+        if hold_fragments:
             gate.setdefault("withheld_rounds", []).append({"response": final})
         return [final]
     if _error_round(final):
@@ -460,9 +692,72 @@ def _draft_responses(draft):
     return [*fragments, _release_response(_draft_text(draft), draft.get("chain"))]
 
 
-def _draft_agent_responses(gate, reason):
-    """Turn-end release: the draft as agent responses the host will deliver."""
-    if discard_skipped_core_reply(gate.get("event")):
+_RUNNER_EVENT_TYPES = frozenset({
+    "text.delta",
+    "reasoning.delta",
+    "message.completed",
+    "request.started",
+    "request.finished",
+    "tool.started",
+    "tool.progress",
+    "tool.finished",
+    "tool.rejected",
+    "usage.updated",
+    "turn.started",
+    "turn.prepared",
+    "turn.finished",
+    "output.ready",
+})
+
+
+def _status_value(status):
+    return getattr(status, "value", status)
+
+
+def _step_item_protocol(item):
+    item_type = getattr(item, "type", None)
+    if item_type in _RUNNER_EVENT_TYPES:
+        return "runner_event"
+    if isinstance(item_type, str) and "." in item_type and callable(getattr(item, "model_copy", None)):
+        return "runner_event"
+    if item_type is not None:
+        return "agent_response"
+    return None
+
+
+def _uses_runner_events(runner, observed_protocol=None):
+    if observed_protocol == "runner_event":
+        return True
+    if observed_protocol == "agent_response":
+        return False
+    if runner is not None and (
+        hasattr(runner, "_events") or callable(getattr(runner, "_finish_message", None))
+    ):
+        try:
+            from astrbot.core.agent.events import MessageCompleted  # noqa: F401
+            return True
+        except ImportError:
+            return False
+    return False
+
+
+def _is_cancelled_step_item(item, runner=None):
+    item_type = getattr(item, "type", None)
+    if item_type == "aborted":
+        return True
+    if item_type == "turn.finished":
+        return _status_value(getattr(getattr(item, "result", None), "status", None)) == "cancelled"
+    if _status_value(getattr(item, "status", None)) != "cancelled":
+        return False
+    if item_type == "message.completed":
+        return True
+    return _aborted(runner)
+
+
+def _draft_agent_responses(gate, reason, *, use_runner_events=None):
+    """Turn-end release: the draft as agent responses or 4.30 runner events."""
+    if _is_turn_discarded(gate.get("event")) or discard_skipped_core_reply(gate.get("event")):
+        gate["draft"] = None
         return []
     draft = gate.get("draft")
     if not draft:
@@ -470,7 +765,60 @@ def _draft_agent_responses(gate, reason):
     gate["draft"], gate["emitted"], gate["released"] = None, True, gate["released"] + 1
     logger.info("[CompanionV2] 工具轮正文已释放 reason=%s rounds=%s", reason,
                 gate.get("rounds_with_tools"))
-    return _agent_responses(draft, streaming=bool(getattr(gate.get("runner"), "streaming", False)))
+    runner = gate.get("runner")
+    streaming = bool(getattr(runner, "streaming", False))
+    if use_runner_events is None:
+        use_runner_events = _uses_runner_events(runner)
+    if use_runner_events:
+        payloads = _runner_event_responses(draft, streaming=streaming)
+        if payloads is not None:
+            return payloads
+    return _agent_responses(draft, streaming=streaming)
+
+
+def _runner_event_responses(draft, *, streaming):
+    """Build AstrBot 4.30+ ``RunnerEventPayload`` items for a released draft."""
+    try:
+        from uuid import uuid4
+        from astrbot.core.agent.events import MessageCompleted, TextDelta, TurnStatus
+        from astrbot.core.agent.output import PlainOutput
+    except ImportError:
+        return None
+    try:
+        from astrbot.core.agent_output_content import content_from_chain
+    except ImportError:
+        content_from_chain = None
+
+    chain = draft.get("chain")
+    content = ()
+    if chain is not None and getattr(chain, "chain", None) and callable(content_from_chain):
+        try:
+            content = tuple(content_from_chain(chain))
+        except Exception:
+            content = ()
+    text = _draft_text(draft)
+    if not content and text:
+        content = (PlainOutput(text=text),)
+    if not content:
+        return []
+
+    message_id = str(uuid4())
+    completed = MessageCompleted(
+        message_id=message_id,
+        content=content,
+        status=TurnStatus.COMPLETED,
+    )
+    if not streaming:
+        return [completed]
+
+    deltas = []
+    for fragment in draft.get("fragments") or ():
+        chunk_text = _text_of(fragment)
+        if chunk_text:
+            deltas.append(TextDelta(message_id=message_id, part_index=0, text=chunk_text))
+    if not deltas and text:
+        deltas.append(TextDelta(message_id=message_id, part_index=0, text=text))
+    return [*deltas, completed]
 
 
 def _agent_responses(draft, *, streaming):
@@ -518,7 +866,8 @@ def _fragment_chains(fragments):
 
 async def _send_draft(gate, reason):
     """Release the draft through the event when no round is left to carry it."""
-    if discard_skipped_core_reply(gate.get("event")):
+    if _is_turn_discarded(gate.get("event")) or discard_skipped_core_reply(gate.get("event")):
+        gate["draft"] = None
         return False
     draft = gate.get("draft")
     if not draft:
@@ -534,10 +883,12 @@ async def _send_draft(gate, reason):
     if not callable(send):
         return False
     try:
-        from astrbot.core.message.message_event_result import MessageChain
         chain = draft.get("chain")
-        message = (chain if chain is not None and getattr(chain, "chain", None)
-                   else MessageChain().message(text))
+        if chain is not None and getattr(chain, "chain", None):
+            message = chain
+        else:
+            from astrbot.core.message.message_event_result import MessageChain
+            message = MessageChain().message(text)
         await send(message)
     except Exception as error:
         logger.warning("[CompanionV2] 工具轮正文释放失败 reason=send_failed error_type=%s",
@@ -608,6 +959,42 @@ def _blank(gate, response):
     return True
 
 
+def _restore_appended_tool_call_message(gate, response, text):
+    """Restore withheld prose on AstrBot 4.30+ where assistant tool_calls append before dispatch."""
+    if not isinstance(text, str) or not text:
+        return
+    expected_ids = [str(cid) for cid in (getattr(response, "tools_call_ids", None) or ()) if cid]
+    if not expected_ids:
+        return
+    messages = getattr(getattr(gate.get("runner"), "run_context", None), "messages", None)
+    if not isinstance(messages, list) or not messages:
+        return
+    tail = messages[-1]
+    if getattr(tail, "role", None) != "assistant":
+        return
+    tail_calls = getattr(tail, "tool_calls", None) or ()
+    tail_ids = [
+        str(call["id"] if isinstance(call, dict) else getattr(call, "id", ""))
+        for call in tail_calls
+    ]
+    if tail_ids != expected_ids:
+        return
+    content = getattr(tail, "content", None)
+    if isinstance(content, str):
+        if not content:
+            tail.content = text
+        return
+    parts = list(content or ())
+    if any(getattr(part, "type", None) == "text" for part in parts):
+        return
+    try:
+        from astrbot.core.agent.message import TextPart
+        parts.append(TextPart(text=text))
+    except ImportError:
+        parts.append(SimpleNamespace(type="text", text=text))
+    tail.content = parts
+
+
 def _restore_blank(gate):
     pending = gate.get("blank")
     if not pending:
@@ -623,6 +1010,10 @@ def _restore_blank(gate):
     except Exception:
         # Keep the restore point: a later attempt may still succeed.
         return
+    try:
+        _restore_appended_tool_call_message(gate, response, text)
+    except Exception:
+        pass
     gate["blank"] = None
 
 
@@ -652,22 +1043,142 @@ def _restore_methods(gate):
             pass
 
 
-def _hold_fragments(event, runner):
-    """Whether this turn's fragments can be withheld without costing a stream.
+def _runner_has_tools(runner):
+    """Whether the runner currently exposes executable tools on this round."""
+    tool_set = getattr(getattr(runner, "req", None), "func_tool", None)
+    if tool_set is None:
+        return False
+    empty_check = getattr(tool_set, "empty", None)
+    if callable(empty_check):
+        try:
+            return not bool(empty_check())
+        except Exception:
+            return True
+    tools = getattr(tool_set, "tools", None)
+    if tools is not None:
+        return bool(tools)
+    return True
 
-    A non-streaming runner has no fragments to withhold at all, so holding is
-    free.  A streaming runner is held only when the turn's text is collected
-    downstream before sending; otherwise its fragments are already on their way to
-    the reader and only the final response can be withheld.
 
-    Known limitation: with true incremental streaming the downstream publishes
-    every fragment as it arrives, so a tool round whose prose differs from the
-    answer still sends two messages.  The gate only withholds text it can put
-    back; it never withholds fragments that already reached the reader.
+def _laya_declares_no_tools(event):
+    """Return True when Laya explicitly classified this turn as needing no tools."""
+    if event is None or not callable(getattr(event, "get_extra", None)):
+        return False
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return False
+    if not isinstance(core, Mapping):
+        return False
+    prepared = core.get("prepared")
+    if not isinstance(prepared, Mapping):
+        return False
+    decision = prepared.get("laya_decision")
+    if not isinstance(decision, Mapping):
+        return False
+    applied = decision.get("applied_decision")
+    if isinstance(applied, Mapping) and "tool_need" in applied:
+        val = applied.get("tool_need")
+        return val is False or (isinstance(val, str) and val.strip().lower() in {"none", "false", "no"})
+    raw = decision.get("decision")
+    if decision.get("status") == "ok" and isinstance(raw, Mapping) and "tool_need" in raw:
+        enabled_fields = decision.get("enabled_fields")
+        if isinstance(enabled_fields, Mapping) and not enabled_fields.get("tool_need", True):
+            return False
+        val = raw.get("tool_need")
+        return val is False or (isinstance(val, str) and val.strip().lower() in {"none", "false", "no"})
+    if "tool_need" in decision:
+        val = decision.get("tool_need")
+        return val is False or (isinstance(val, str) and val.strip().lower() in {"none", "false", "no"})
+    return False
+
+
+def _chunk_carries_tool_call(response):
+    """Whether a streamed chunk already declares an active tool call."""
+    return bool(getattr(response, "tools_call_name", None) or getattr(response, "tools_call_ids", None))
+
+
+def _incremental_segmentation_policy(event):
+    """Return the active incremental SegmentationPolicy for *event*, if any."""
+    if event is None or not callable(getattr(event, "get_extra", None)):
+        return None
+    try:
+        from .core_reply import CORE_REPLY_CONTEXT_EXTRA
+        core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
+    except Exception:
+        return None
+    if not isinstance(core, Mapping):
+        return None
+    seg_state = core.get("_reply_segmentation") or core.get("_group_segmentation")
+    policy = seg_state.get("policy") if isinstance(seg_state, Mapping) else None
+    if (policy is not None
+            and getattr(policy, "enabled", False)
+            and getattr(policy, "streaming_mode", None) == "incremental"):
+        return policy
+    return None
+
+
+def _strip_gate_non_visible(text):
+    cleaned = _GATE_OPAQUE_BLOCK_RE.sub("", text)
+    cleaned = _GATE_OPAQUE_OPEN_TAIL_RE.sub("", cleaned)
+    cleaned = _GATE_TAG_STRIP_RE.sub("", cleaned)
+    return _GATE_UNCLOSED_TAG_TAIL_RE.sub("", cleaned)
+
+
+def _prose_crosses_non_tool_threshold(text, *, segment_ready=False):
+    """Whether streamed prose clearly indicates a user-facing reply rather than a tool draft."""
+    if not isinstance(text, str) or not text:
+        return False
+    try:
+        from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
+        if LLM_SEGMENT_MARKER in text:
+            return True
+    except Exception:
+        pass
+    cleaned = _strip_gate_non_visible(text)
+    visible_chars = sum(1 for ch in cleaned if not ch.isspace())
+    if _GATE_VOICE_CLOSE_RE.search(text) and visible_chars >= 4:
+        return True
+    if visible_chars >= SAFE_NON_TOOL_PROSE_CHARS:
+        return True
+    if visible_chars >= SAFE_FIRST_BUBBLE_PROSE_CHARS:
+        if segment_ready:
+            return True
+        last_end = -1
+        for match in _GATE_SENTENCE_END_RE.finditer(cleaned):
+            last_end = match.end()
+        if last_end > 0:
+            completed_chars = sum(1 for ch in cleaned[:last_end] if not ch.isspace())
+            if completed_chars >= SAFE_FIRST_BUBBLE_PROSE_CHARS:
+                return True
+    return False
+
+
+def _hold_round_fragments(gate):
+    """Decide per round whether streamed chunks must wait initially for tool-call resolution.
+
+    - Non-streaming rounds and buffered downstreams always hold (free).
+    - Incremental rounds WITHOUT tools offered, or where Laya explicitly declared
+      ``tool_need == "none"`` / ``False`` (with no prior tool round), pass every
+      chunk through immediately from the first token.
+    - Incremental rounds WITH tools offered and no Laya no-tool signal hold
+      adaptively until either a tool-call chunk arrives (staying withheld to
+      prevent partial-prose leaks) or visible prose crosses the safe non-tool
+      reply threshold (releasing fragments live mid-stream).
     """
+    if gate.get("downstream_buffered"):
+        return True
+    runner = gate.get("runner")
+    if runner is None:
+        return bool(gate.get("hold_fragments"))
     if not getattr(runner, "streaming", False):
         return True
-    return _downstream_buffers(event)
+    if not _runner_has_tools(runner):
+        return False
+    if gate.get("rounds_with_tools", 0) == 0 and _laya_declares_no_tools(gate.get("event")):
+        return False
+    return True
 
 
 def _downstream_buffers(event):
@@ -678,13 +1189,17 @@ def _downstream_buffers(event):
     withhold fragments, because an unjudgeable stream must never cost a reply.
     """
     try:
-        from .core_reply_segmentation import uses_managed_group_stream
+        from .core_reply_segmentation import (
+            core_stream_requires_buffering,
+            uses_managed_core_stream,
+            uses_managed_group_stream,
+        )
     except ImportError as error:
         logger.warning("[CompanionV2] 工具轮文本闸门无法判定下游缓冲 reason=dependency_missing "
                        "error_type=%s", type(error).__name__)
         return False
     try:
-        managed = uses_managed_group_stream(event)
+        managed = bool(uses_managed_group_stream(event) or uses_managed_core_stream(event))
     except ImportError as error:
         logger.warning("[CompanionV2] 工具轮文本闸门无法判定下游缓冲 reason=dependency_missing "
                        "error_type=%s", type(error).__name__)
@@ -699,15 +1214,7 @@ def _downstream_buffers(event):
         return False
     if managed:
         try:
-            from .core_reply import CORE_REPLY_CONTEXT_EXTRA
-            core = event.get_extra(CORE_REPLY_CONTEXT_EXTRA)
-            state = (core.get("_group_segmentation") or core.get("_reply_segmentation")
-                     if isinstance(core, dict) else None)
-            policy = state.get("policy") if isinstance(state, dict) else None
-            # send_group_stream sends one chain per turn unless the policy
-            # publishes every fragment as it arrives.
-            return not (getattr(policy, "enabled", False)
-                        and getattr(policy, "streaming_mode", "") == "incremental")
+            return bool(core_stream_requires_buffering(event))
         except (AttributeError, TypeError, KeyError) as error:
             logger.warning("[CompanionV2] 工具轮文本闸门无法判定下游缓冲 reason=shape_changed "
                            "error_type=%s", type(error).__name__)
@@ -738,11 +1245,133 @@ def _turn_over(gate):
     runner = gate.get("runner")
     if _done(runner) or _aborted(runner):
         return True
+    if _has_pending_follow_ups(runner):
+        return False
     if gate.get("had_tools") and getattr(getattr(runner, "req", None), "func_tool", None) is None:
         # run_agent removes the tool set before its forced final step. A model
         # may still return tool-call fields there, but no further step follows.
         return True
     return False
+
+
+def _is_steering_interrupt(error):
+    """Whether *error* is AstrBot's internal steering preemption signal."""
+    if error is None:
+        return False
+    return any(cls.__name__ == "_ModelInterruptedBySteering" for cls in type(error).__mro__)
+
+
+def _follow_up_seq(runner):
+    """Return the runner's monotonic follow-up sequence counter when present."""
+    if runner is None:
+        return 0
+    seq = getattr(runner, "_follow_up_seq", 0)
+    return seq if type(seq) is int and seq >= 0 else 0
+
+
+def _pending_follow_up_items(runner):
+    """Return queued follow-up tickets on *runner* as a tuple, or empty tuple."""
+    if runner is None:
+        return ()
+    pending = getattr(runner, "_pending_follow_ups", None)
+    if isinstance(pending, (list, tuple, set, deque)):
+        return tuple(pending)
+    return ()
+
+
+def _pending_follow_up_marker(runner):
+    """Stable identity fingerprint of queued follow-up tickets on *runner*."""
+    items = _pending_follow_up_items(runner)
+    if not items:
+        return ()
+    return tuple(id(item) for item in items)
+
+
+def _has_pending_follow_ups(runner):
+    """Whether *runner* has queued steered follow-ups that will continue the turn."""
+    if runner is None or _done(runner) or _aborted(runner):
+        return False
+    run_context = getattr(runner, "run_context", None)
+    if getattr(run_context, "run_end_reason", None) == "max_steps":
+        return False
+    stop_check = getattr(runner, "_is_stop_requested", None)
+    if callable(stop_check):
+        try:
+            if stop_check():
+                return False
+        except Exception:
+            pass
+    if _pending_follow_up_items(runner):
+        return True
+    signal = getattr(runner, "_steering_signal", None)
+    is_set = getattr(signal, "is_set", None)
+    if callable(is_set):
+        try:
+            if is_set() is True:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _reset_gate_for_steered_continuation(gate, *, trigger="steered_continuation"):
+    """Reset per-continuation draft/emitted state without closing or detaching the gate."""
+    if not isinstance(gate, dict) or gate.get("closed"):
+        return False
+    _restore_blank(gate)
+    runner = gate.get("runner")
+    seq = _follow_up_seq(runner)
+    gate["seen_follow_up_seq"] = max(gate.get("seen_follow_up_seq", 0), seq)
+    gate["seen_follow_up_marker"] = _pending_follow_up_marker(runner)
+    gate["draft"] = None
+    gate["emitted"] = False
+    gate["failed"] = False
+    gate["steered_continuations"] = gate.get("steered_continuations", 0) + 1
+    try:
+        from .core_reply_idempotency import reset_core_reply_continuation_state
+        reset_core_reply_continuation_state(gate.get("event"))
+    except Exception:
+        logger.debug("[CompanionV2] 追发续跑清理交付账本失败", exc_info=True)
+    logger.info(
+        "[CompanionV2] 工具轮文本闸门随追发续跑重置 trigger=%s seq=%s continuations=%s",
+        trigger,
+        gate["seen_follow_up_seq"],
+        gate["steered_continuations"],
+    )
+    return True
+
+
+def _maybe_reset_for_steered_continuation(gate, *, trigger="steered_continuation"):
+    """Detect newly accepted/pending steered follow-ups and reset gate continuation state."""
+    if not isinstance(gate, dict) or gate.get("closed"):
+        return False
+    runner = gate.get("runner")
+    if runner is None or _done(runner) or _aborted(runner):
+        return False
+    run_context = getattr(runner, "run_context", None)
+    if getattr(run_context, "run_end_reason", None) == "max_steps":
+        return False
+    seq = _follow_up_seq(runner)
+    seen_seq = gate.get("seen_follow_up_seq", 0)
+    pending = _has_pending_follow_ups(runner)
+    marker = _pending_follow_up_marker(runner) if pending else ()
+    seen_marker = gate.get("seen_follow_up_marker", ())
+    should_reset = False
+    if seq > seen_seq:
+        should_reset = True
+    elif pending:
+        if (
+            (marker and marker != seen_marker)
+            or gate.get("emitted")
+            or gate.get("draft") is not None
+            or gate.get("failed")
+        ):
+            should_reset = True
+    if not pending and seen_marker:
+        gate["seen_follow_up_marker"] = ()
+    if not should_reset:
+        return False
+    return _reset_gate_for_steered_continuation(gate, trigger=trigger)
 
 
 def _done(runner):

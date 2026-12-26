@@ -9,12 +9,14 @@ from datetime import datetime
 
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
 from companion_v2.foundation.refs import RoleOwnerRef
+from companion_v2.references.service import owner_key as role_owner_key
+from companion_v2.role_work.shared_activity_seed import project_diary_seed_materials
 from companion_v2.sources.repositories import SourceRepository
 
-from .material_producer import JournalMaterialPage
-from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, validate_materials
+from .material_producer import JournalMaterialPage, RoleCalendarJournalMaterialProducer
+from .materials import JournalMaterial, MAX_JOURNAL_MATERIALS, MaterialKind, validate_materials
 from .models import JournalContext
-from .selection import needs_selection
+from .selection import needs_selection, prefilter_materials, raw_needs_selection
 
 
 @dataclass(frozen=True)
@@ -24,6 +26,7 @@ class JournalDayMaterials:
     collected_at: datetime
     materials: tuple[JournalMaterial, ...]
     page_counts: tuple[tuple[str, int], ...]
+    restore_revision: int = 0
 
     @property
     def requires_selection(self):
@@ -32,9 +35,14 @@ class JournalDayMaterials:
     def select(self, material_ids=None) -> JournalMaterialPage:
         """Select exact candidate IDs; omitted IDs mean all, never the first page."""
         if material_ids is None:
-            if self.requires_selection:
-                raise TaskError("journal_material_selection_required", "the complete inventory needs an explicit selection")
-            selected = self.materials
+            if not raw_needs_selection(self.materials):
+                selected = self.materials
+            else:
+                filtered = prefilter_materials(self.materials)
+                if raw_needs_selection(filtered):
+                    raise TaskError("journal_material_selection_required",
+                                    "the complete inventory needs an explicit selection")
+                selected = filtered
         else:
             if (not isinstance(material_ids, tuple) or len(material_ids) > MAX_JOURNAL_MATERIALS
                     or any(not isinstance(item, str) for item in material_ids)
@@ -51,13 +59,18 @@ class JournalDayMaterials:
 
 class JournalMaterialCollector:
     def __init__(self, tasks, role_life, *, activities, artifacts, readings, conversations,
-                 screens=None, require_running=None):
+                 screens=None, calendar_plans=None, require_running=None):
         if tasks.runtime is not role_life.runtime:
             raise ValueError("journal collection must share the original V2 runtime")
         self.tasks, self.life, self.runtime = tasks, role_life, tasks.runtime
         self.activities, self.artifacts = activities, artifacts
         self.readings, self.conversations = readings, conversations
         self.screens = screens
+        self.calendar_plans = (
+            RoleCalendarJournalMaterialProducer(self.runtime)
+            if calendar_plans is None
+            else (calendar_plans or None)
+        )
         self.require_running = require_running
         self.sources = SourceRepository(self.runtime)
 
@@ -75,13 +88,21 @@ class JournalMaterialCollector:
         with self.runtime.read_snapshot():
             at = self.tasks.now()
             require(self.tasks.authorize_context(context, action="role.journal.write", observed_at=at))
-            readers = [
+            readers = []
+            if self.calendar_plans is not None:
+                readers.append((
+                    "role_plans",
+                    lambda cursor: self.calendar_plans.for_day(
+                        context, target, at=at, limit=page_size, after_id=cursor
+                    ),
+                ))
+            readers.extend((
                 ("activities", lambda cursor: self.activities.for_day(target, limit=page_size, after_id=cursor)),
                 ("artifact_catalog", lambda cursor: self.artifacts.for_day(target, limit=page_size, after_id=cursor)),
                 ("artifact_contents", lambda cursor: self.artifacts.contents_for_day(context, target, limit=page_size, after_id=cursor)),
                 ("reading_contents", lambda cursor: self.readings.for_day(context, target, limit=page_size, after_id=cursor)),
                 ("conversation", lambda cursor: self.conversations.for_day(context, target, limit=page_size, after_id=cursor)),
-            ]
+            ))
             if self.screens is not None:
                 readers.append(("screen", lambda cursor: self.screens.for_day(context, target,
                     limit=page_size, after_id=cursor)))
@@ -104,6 +125,29 @@ class JournalMaterialCollector:
                         raise TaskError("journal_material_cursor_stalled", "producer did not advance its inventory cursor")
                     seen.add(cursor)
                 page_counts.append((name, pages))
+            seed_entries = project_diary_seed_materials(
+                self.runtime,
+                role_owner_key(context),
+                local_date=target.key.local_date,
+                scope_key=context.key,
+            )
+            if seed_entries:
+                for entry in seed_entries:
+                    material_id = f"shared-activity-seed:{entry['seed_id']}"
+                    text = entry["summary"]
+                    if entry.get("reminiscence_hook"):
+                        text = f"{text}（{entry['reminiscence_hook']}）"
+                    materials.setdefault(
+                        material_id,
+                        JournalMaterial(
+                            material_id=material_id,
+                            kind=MaterialKind.REFLECTION,
+                            text=text,
+                            origin=f"shared-activity-seed:{entry['activity_kind']}:{entry['seed_id']}",
+                            local_date=target.key.local_date,
+                        ),
+                    )
+                page_counts.append(("shared_activity_seeds", 1))
             inventory = JournalMaterialPage(tuple(materials.values()), None)
             source_refs = set(inventory.source_refs)
             for ref in source_refs:

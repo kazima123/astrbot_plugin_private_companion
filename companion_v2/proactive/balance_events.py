@@ -9,6 +9,7 @@ import json
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef, normalize_utc
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
 
@@ -19,8 +20,103 @@ DISPLAY_AMOUNT_QUANTUM = Decimal("0.01")
 RETRY = timedelta(minutes=5)
 MAX_OBSERVATION_AGE = timedelta(minutes=5)
 EVENT_WINDOW = timedelta(minutes=30)
-MEANING = ("这是 Bot 所用服务在观测时间的经费状态，不是用户的欠款、付款义务或用户账户余额。"
-           "可以自然地略过；不要催促充值、索取付款或凭状态推断服务即将中断。")
+DEFAULT_ALLOWANCE_METAPHOR = "零花钱"
+
+
+def _format_station_subject(station_label: str = "") -> str:
+    label = str(station_label or "").strip()
+    return f"站点「{label}」" if label else "当前服务账户"
+
+
+def _format_balance_amount(amount: str = "", currency: str = "") -> str:
+    amt = str(amount or "").strip()
+    if not amt:
+        return ""
+    cur = str(currency or "").strip()
+    return f"（当前剩余 {amt} {cur}）" if cur else f"（当前剩余 {amt}）"
+
+
+def operational_balance_meaning(
+    *,
+    station_label: str = "",
+    level: str = "low",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    """Factual admin/station operational balance alert guidance without forced OOC roleplay."""
+    subject = _format_station_subject(station_label)
+    urgency = "已告急" if level == "critical" else "偏低"
+    amount_note = _format_balance_amount(amount, currency)
+    return (
+        f"这是面向管理员/使用者的客观服务余额提醒：{subject}余额{urgency}{amount_note}。"
+        "只需简洁如实同步当前站点/来源与余额状态，不要用「零花钱见底」或撒娇哭穷等方式偏离角色人设，"
+        "不催款也不虚构停服期限；若当前不适合打扰可以直接跳过。"
+    )
+
+
+def operational_balance_thought_summary(
+    *,
+    station_label: str = "",
+    level: str = "low",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    subject = _format_station_subject(station_label)
+    urgency = "已告急" if level == "critical" else "偏低"
+    amount_note = _format_balance_amount(amount, currency)
+    return (
+        f"{subject}服务余额{urgency}{amount_note}；"
+        "作为客观的运维余额提醒简要告知管理员即可，不强行套用零花钱撒娇哭穷人设，"
+        "不催款也不编造停服时间，不适合打扰时跳过。"
+    )
+
+
+def allowance_meaning(
+    metaphor: str | None = None,
+    *,
+    station_label: str = "",
+    level: str = "low",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    """Operational balance notice by default; honors an explicitly configured custom metaphor."""
+    label = str(metaphor or "").strip()
+    if not label:
+        return operational_balance_meaning(
+            station_label=station_label, level=level, amount=amount, currency=currency,
+        )
+    subject = _format_station_subject(station_label) if station_label else ""
+    source_hint = f"（来源：{subject}）" if subject else ""
+    amount_note = _format_balance_amount(amount, currency)
+    return (
+        f"已显式配置专属说法「{label}」{source_hint}{amount_note}："
+        f"可按角色自身性格自然带过「{label}」快不够了，不要强行撒娇哭穷或偏离人设，"
+        "不催款也不编造停服期限；没有自然话头可以直接跳过。"
+    )
+
+
+def allowance_thought_summary(
+    metaphor: str | None = None,
+    level: str = "low",
+    *,
+    station_label: str = "",
+    amount: str = "",
+    currency: str = "",
+) -> str:
+    label = str(metaphor or "").strip()
+    if not label:
+        return operational_balance_thought_summary(
+            station_label=station_label, level=level, amount=amount, currency=currency,
+        )
+    urgency = "快不够了" if level == "critical" else "有些告急"
+    amount_note = _format_balance_amount(amount, currency)
+    return (
+        f"已配置专属说法「{label}」{urgency}{amount_note}；"
+        "适合当前性格与关系时可以自然顺口提一句，不要强行撒娇哭穷或催款，不合适就跳过。"
+    )
+
+
+MEANING = operational_balance_meaning()
 
 
 def display_amount(value):
@@ -77,15 +173,18 @@ class BalanceContactEvents:
         self.contacts, self.port = contacts, port
         self.runtime = contacts.runtime
         self.retry_at = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
 
     def close(self):
         self.guard.close()
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def update_port(self, port):
         self.port = port
         self.retry_at.clear()
+        self._retry_backoff.clear()
 
     def _settings(self, context, preferences):
         values = preferences.values
@@ -139,6 +238,40 @@ class BalanceContactEvents:
                                   context.scope, at, at + EVENT_WINDOW)
         return opportunity, {"settings_hash": settings_hash}
 
+    def _metaphor(self, context) -> str:
+        """Return an explicitly configured custom metaphor, or empty string for factual operational alerts."""
+        resolver = getattr(self.contacts, "soul_profile_for", None)
+        if callable(resolver):
+            try:
+                profile = resolver(context)
+                raw = getattr(profile, "allowance_metaphor", "")
+                cleaned = raw.strip() if isinstance(raw, str) else ""
+                if not cleaned:
+                    return ""
+                source = getattr(profile, "source", None)
+                manual_lock = bool(getattr(profile, "manual_override_lock", False))
+                if manual_lock or source == "manual":
+                    return cleaned
+                # Duck-typed custom override without PersonaSoulProfile.source metadata.
+                if source is None and cleaned != DEFAULT_ALLOWANCE_METAPHOR:
+                    return cleaned
+            except Exception:
+                pass
+        return ""
+
+    def _source_label(self, observation) -> str:
+        """Extract a clean station/source label from the observation or balance port."""
+        for raw in (
+            getattr(observation, "plan_name", None),
+            getattr(self.port, "provider_label", None),
+        ):
+            if isinstance(raw, str):
+                cleaned = "".join(ch for ch in raw if ord(ch) >= 32).strip()
+                cleaned = " ".join(cleaned.split())
+                if cleaned:
+                    return cleaned[:64]
+        return ""
+
     def _save(self, context, settings_hash, observation, preferences, at):
         level = balance_level(observation, preferences.values)
         previous = self._row(context)
@@ -152,10 +285,16 @@ class BalanceContactEvents:
         else:
             cooldown = timedelta(hours=preferences.values["balance_message_cooldown_hours"])
             escalated = level == "critical" and last_level == "low"
+            custom_metaphor = self._metaphor(context)
+            station_label = self._source_label(observation)
             if last_notice is None or at >= datetime.fromisoformat(last_notice) + cooldown or escalated:
                 event = {"id": "balance-" + digest([context.key, settings_hash, stamp(at)]),
                          "opened_at": stamp(at), "expires_at": stamp(at + EVENT_WINDOW),
                          "level": level, "settings_hash": settings_hash}
+                if custom_metaphor:
+                    event["metaphor"] = custom_metaphor
+                if station_label:
+                    event["station"] = station_label
                 if preferences.values["balance_include_amount_in_message"]:
                     event["amount"] = str(observation.balance)
                     event["currency"] = observation.unit or preferences.values["balance_currency_label"]
@@ -167,6 +306,14 @@ class BalanceContactEvents:
                         and ("amount" not in prior_event or prior_event["amount"] == str(observation.balance))
                         and ("currency" not in prior_event or prior_event["currency"] ==
                              (observation.unit or preferences.values["balance_currency_label"]))):
+                    if custom_metaphor:
+                        prior_event["metaphor"] = custom_metaphor
+                    else:
+                        prior_event.pop("metaphor", None)
+                    if station_label:
+                        prior_event["station"] = station_label
+                    else:
+                        prior_event.pop("station", None)
                     event = prior_event
         with self.runtime.transaction() as connection:
             connection.execute("""INSERT INTO proactive_balance_polls
@@ -181,10 +328,29 @@ class BalanceContactEvents:
 
     def _record(self, context, event):
         opportunity = self._opportunity(context, event)
-        body = {"event": "bot_service_balance_low", "level": event["level"],
-                "observed_at": event["opened_at"], "meaning": MEANING}
+        custom_metaphor = str(event.get("metaphor") or "").strip()
+        station_label = str(event.get("station") or "").strip()
+        amount_str = display_amount(event["amount"]) if "amount" in event else ""
+        currency_str = str(event.get("currency") or "").strip() if "amount" in event else ""
+        body = {
+            "event": "bot_service_balance_low",
+            "notice_mode": "metaphor" if custom_metaphor else "operational",
+            "level": event["level"],
+            "observed_at": event["opened_at"],
+            "meaning": allowance_meaning(
+                custom_metaphor or None,
+                station_label=station_label,
+                level=event["level"],
+                amount=amount_str,
+                currency=currency_str,
+            ),
+        }
+        if station_label:
+            body["station"] = station_label
+        if custom_metaphor:
+            body["metaphor"] = custom_metaphor
         if "amount" in event:
-            body.update(amount=display_amount(event["amount"]), currency=event["currency"])
+            body.update(amount=amount_str, currency=event["currency"])
         payload = encode({**body, "_receipt": {"context": json.loads(encode(context)),
                                              "event_id": event["id"], "settings_hash": event["settings_hash"]}})
         identifier = "contact-balance-source-" + digest([context.key, event["id"]])
@@ -205,9 +371,17 @@ class BalanceContactEvents:
             port = self.port
             try:
                 observation = await asyncio.wait_for(port.fetch(), timeout=12)
-            except Exception:
+            except Exception as error:
                 if self.port is port:
-                    self.retry_at[context.key] = self.contacts.tasks.now() + RETRY
+                    now = self.contacts.tasks.now()
+                    retry_dt, _ = self._retry_backoff.record_failure(
+                        context.key,
+                        now,
+                        code=getattr(error, "code", type(error).__name__),
+                        task_kind="proactive.balance_events",
+                        signature=settings_hash,
+                    )
+                    self.retry_at[context.key] = retry_dt
                 return None
             at = self.contacts.tasks.now()
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
@@ -215,10 +389,18 @@ class BalanceContactEvents:
                 return None
             if (type(observation) is not BalanceObservation
                     or not timedelta(0) <= at - observation.observed_at <= MAX_OBSERVATION_AGE):
-                self.retry_at[context.key] = at + RETRY
+                retry_dt, _ = self._retry_backoff.record_failure(
+                    context.key,
+                    at,
+                    code="balance_observation_invalid",
+                    task_kind="proactive.balance_events",
+                    signature=settings_hash,
+                )
+                self.retry_at[context.key] = retry_dt
                 return None
             self._save(context, settings_hash, observation, preferences, at)
             self.retry_at.pop(context.key, None)
+            self._retry_backoff.record_success(context.key)
             candidate = self._candidate(context, self._row(context), settings_hash, at)
             if candidate is None:
                 return None
@@ -229,8 +411,18 @@ class BalanceContactEvents:
             record.reference, recipient=context.actor.subject, observed_at=at))
         marker = {"event_id": event["id"], "settings_hash": settings_hash,
                   "source": json.loads(encode(record.reference))}
+        custom_metaphor = str(event.get("metaphor") or "").strip()
+        station_label = str(event.get("station") or "").strip()
+        amount_str = display_amount(event["amount"]) if "amount" in event else ""
+        currency_str = str(event.get("currency") or "").strip() if "amount" in event else ""
         thought = Thought("balance-thought-" + digest(marker), opportunity, ThoughtKind.CONVERSATION,
-            "Bot 服务经费偏低；只有适合当前人格与关系时才自然提及，也可以跳过。",
+            allowance_thought_summary(
+                custom_metaphor or None,
+                event["level"],
+                station_label=station_label,
+                amount=amount_str,
+                currency=currency_str,
+            ),
             EvidenceSnapshot(context.scope, at, (record.reference,)), 1.0)
         return opportunity, (ContactIntent("environment", thought),), marker
 

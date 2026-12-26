@@ -173,6 +173,24 @@ class MemoryPushPortTests(MemoryPluginDeclaration, unittest.IsolatedAsyncioTestC
         self.assertEqual([call["kwargs"]["source_plugin"] for call in bridge.calls],
                          [PUSH_SOURCE_PLUGIN, PUSH_SOURCE_PLUGIN])
 
+    async def test_legacy_life_bridge_preserves_event_time_in_metadata(self):
+        class LegacyBridge(RecordingBridge):
+            async def record_persona_life(self, **kwargs):
+                return await self.record_event(**kwargs)
+
+            async def record_event(self, *, content, memory_id, source_plugin, scope, session_id,
+                                   platform, tags, metadata, visibility):
+                return await self._record("record_event", content, {"memory_id": memory_id, "metadata": metadata})
+
+        bridge = LegacyBridge()
+        sys.modules[MEMORY_OWNER_MODULE_NAMES[0]] = FakeModule(bridge)
+        record = self.record(session_id="private_companion_v2:journal:dream")
+        self.assertEqual(await memory_push_provider(None).push(record), "memory-1")
+        saved = bridge.only("record_event")["kwargs"]
+        self.assertEqual(saved["memory_id"], record.memory_id)
+        self.assertEqual(saved["metadata"]["occurred_at"], record.occurred_at)
+        self.assertNotIn("occurred_at", dict(record.metadata))
+
     async def test_two_different_records_never_collide(self):
         self.live_plugin()
         port = memory_push_provider(None)
@@ -462,7 +480,8 @@ class ProactiveMemoryPushTests(MemoryPluginDeclaration, ContactFixture, unittest
         task = (await self.contact(app)).unwrap().task
 
         self.assertEqual((task.state, task.effect), ("succeeded", "committed"))
-        await self.until(lambda: bridge.calls)
+        await self.delivery_state(app, task.task_id, "delivered")
+        await self.until(lambda: bool(bridge.calls))
         call = bridge.only("record_proactive_message")
         self.assertEqual(call["content"], f"我主动说过：{self.visible()}")
         self.assertEqual(call["kwargs"]["memory_id"],
@@ -506,7 +525,8 @@ class ProactiveMemoryPushTests(MemoryPluginDeclaration, ContactFixture, unittest
         app = await self.enabled(memory_push=port)
         task = (await self.contact(app)).unwrap().task
         self.assertEqual(task.state, "succeeded")
-        await self.until(lambda: port.records)
+        await self.delivery_state(app, task.task_id, "delivered")
+        await self.until(lambda: bool(port.records))
         record, = port.records
         self.assertIsNotNone(record.context)
         self.assertEqual(record.context.scope, SCOPE)
@@ -533,10 +553,10 @@ class ProactiveMemoryPushTests(MemoryPluginDeclaration, ContactFixture, unittest
 
         task = (await self.contact(app)).unwrap().task
 
-        await self.until(lambda: bridge.calls)
-        self.assertEqual([call["method"] for call in bridge.calls], ["record_proactive_message"])
         self.assertEqual((task.state, task.effect), ("succeeded", "committed"))
         await self.delivery_state(app, task.task_id, "delivered")
+        await self.until(lambda: bool(bridge.calls))
+        self.assertEqual([call["method"] for call in bridge.calls], ["record_proactive_message"])
         self.assertEqual(self.sent[0].text, self.visible())
 
     async def test_queued_text_waits_for_the_platform_receipt(self):

@@ -4,6 +4,8 @@ import asyncio
 from datetime import timedelta
 import json
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from companion_v2.conversation.native_observations import ASSISTANT_OWNER, INPUT_OWNER
 from companion_v2.conversation.native_history import dialogue
@@ -35,6 +37,7 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         reference = await prepared["native_source_future"]
         context = prepared["context"]
 
+        self.assertIsNotNone(reference)
         self.assertEqual(reference.owner, INPUT_OWNER)
         indexes = {row["name"] for row in self.app.runtime.read_all(
             "PRAGMA index_list(conversation_native_observations)", ())}
@@ -55,6 +58,37 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.app.runtime.read_all("SELECT batch_id FROM conversation_batches", ()), ())
         self.assertEqual(self.app.runtime.read_all("SELECT part_id FROM conversation_delivery_receipts", ()), ())
         self.assertEqual(self.native.provider.client.state.calls, [])
+
+    async def test_media_only_private_input_is_observed_without_expression_feedback(self):
+        event = self.event(identifier="native-media-only", text="")
+        event.message_obj.message = [
+            SimpleNamespace(type=kind, url="https://example.invalid/private-media")
+            for kind in ("Image", "Image", "Record", "Video", "File", "Nodes")
+        ]
+        self.app.messages.trailing_meta_active = False
+        expression = self.app.messages.expression_style_context
+        with patch.object(expression, "consume_feedback") as consume_feedback:
+            prepared = require(await self.controller.prepare_core_reply(event))
+            reference = await prepared["native_source_future"]
+            observer = self.controller.session.core_reply_observations
+            await observer.output(prepared, "收到了", state="send_returned")
+            consume_feedback.assert_not_called()
+
+        self.assertEqual(reference.owner, INPUT_OWNER)
+        self.assertEqual(prepared["text"], "")
+        row = self.app.runtime.read_one(
+            "SELECT input_observation_id FROM conversation_native_turns WHERE turn_id = ?",
+            (prepared["turn_id"],),
+        )
+        self.assertEqual(row["input_observation_id"], reference.source_id)
+        history = dialogue(self.app.messages, prepared["context"], self.clock.now(), include_turns=True)
+        self.assertEqual(
+            [(item["speaker"], item["text"], item["turn_id"]) for item in history],
+            [
+                ("user", "[图片×2] [语音] [视频] [文件] [转发]", prepared["turn_id"]),
+                ("assistant", "收到了", prepared["turn_id"]),
+            ],
+        )
 
     async def test_generated_output_is_excluded_and_only_actual_sent_text_is_recalled(self):
         prepared = await self.prepared(identifier="native-partial-send", text="读完了吗")
@@ -104,12 +138,19 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(len(queued), 1)
         input_ticket = queued[0][0]
-        await observer.output(prepared, "好，那就改到明天", state="send_returned")
+        # Multi-bubble send_returned outputs must NOT trigger per-bubble role_intervention bursts.
+        await observer.output(prepared, "好，先记一下", state="send_returned")
+        await observer.output(prepared, "那就改到明天", state="send_returned")
+        await asyncio.sleep(0)
+        self.assertEqual(len(queued), 1)
+
+        # Turn completion coalesces into a single post-reply role_intervention check after 2.5s.
+        await observer.phase(prepared, "completed")
         await asyncio.sleep(0)
 
         self.assertEqual(len(queued), 2)
         self.assertIsNot(queued[1][0], input_ticket)
-        self.assertEqual(queued[1][1], 0.2)
+        self.assertEqual(queued[1][1], 2.5)
 
     async def test_withdrawn_native_input_is_unavailable_to_memory(self):
         prepared = await self.prepared(identifier="native-recall-input")
@@ -180,6 +221,27 @@ class CoreReplyObservationTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         await observer.close()
         self.assertTrue(working["native_source_future"].done())
         self.assertEqual((await working["native_source_future"]).owner, INPUT_OWNER)
+
+    async def test_background_failure_logs_sanitized_error_detail(self):
+        observer = self.controller.session.core_reply_observations
+        raw_message = "schema mismatch\npassword=synthetic-secret " + ("x" * 200)
+
+        def fail():
+            raise ValueError(raw_message)
+
+        with self.assertLogs("astrbot_host.core_reply_observations", level="WARNING") as captured:
+            result = await observer.submit(fail)
+
+        self.assertIsNone(result)
+        self.assertEqual(len(captured.output), 1)
+        logged = captured.output[0]
+        self.assertIn("error_type=ValueError", logged)
+        self.assertIn("code=unavailable", logged)
+        self.assertIn("detail=schema mismatch ", logged)
+        detail_value = logged.split("detail=", 1)[1]
+        self.assertNotIn("\n", detail_value)
+        self.assertNotIn("synthetic-secret", detail_value)
+        self.assertLessEqual(len(detail_value), 120)
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开本页面。",
     staging_not_initialized: "角色数据尚未就绪，请在「账号与会话」保存角色映射；已保存可重新读取状态。",
     staging_host_terminated: "插件已经停止，请重新打开管理页面。",
+    storage_busy: "本地存储正在处理其他任务，请稍后重试。",
     core_access_required: "当前管理账号没有相识目录查看权限。",
     acquaintance_request_invalid: "目录请求不合法，请刷新页面重试。",
     account_config_running: "请先停止 V2，再修改群聊接入状态。",
@@ -83,11 +84,10 @@
     || person?.private_target && (person?.admin_nickname || ["core", "important"].includes(person?.identity_tier)));
   const knownPerson = person => Boolean(hasInteraction(person) || person?.private_contact
     || person?.admin_nickname || ["core", "important"].includes(person?.identity_tier));
-  const isDiscoveredPerson = person => person.private_target === true && !knownPerson(person);
   const personFilter = person => isPrivateUser(person) ? "stable"
     : person?.group_member ? "temporary" : person ? "discovered" : null;
   const accountPlatform = item => ({
-    telegram:"Telegram", wechat_native:"微信", weixin_oc:"微信",
+    telegram:"Telegram", wechat_native:"微信", weixin_oc:"微信", douyin:"抖音", webchat:"WebChat",
     default:"QQ", qq:"QQ", aiocqhttp:"QQ", onebot:"QQ", qq_official:"QQ", qq_official_webhook:"QQ",
   })[item.platform_name || item.platform_id || item.platform] || "账号";
   const peerLabel = item => {
@@ -95,8 +95,16 @@
     // QQ Official people have an opaque ID, which is not a QQ number.
     return (platform === "QQ" && !/^\d+$/.test(id) ? "账号" : platform) + " " + id;
   };
-  const accountLabel = item => item.account_name || (item.account_id && (accountPlatform(item) === "Telegram"
-    || /^\d+$/.test(String(item.account_id))) ? accountPlatform(item) + " " + item.account_id : "当前 Bot 账号");
+  const accountLabel = item => {
+    if (item.account_name) return item.account_name;
+    const platform = accountPlatform(item);
+    if (platform === "WebChat") {
+      const id = String(item.account_id || "").trim();
+      return !id || id.toLowerCase() === "webchat" ? "WebChat（内置）" : `WebChat ${id}`;
+    }
+    return item.account_id && (platform === "Telegram" || /^\d+$/.test(String(item.account_id)))
+      ? platform + " " + item.account_id : "当前 Bot 账号";
+  };
   const groupsOf = (person) => person.groups && typeof person.groups === "object" ? person.groups : {};
   const groupIdsOf = (person) => Object.keys(groupsOf(person));
   const personaIdsOf = (person) => {
@@ -243,14 +251,15 @@
   function isIdleOrdinaryUser(person) {
     return !knownPerson(person);
   }
-  function peopleForCurrentFilter() {
+  function peopleForCurrentFilter({includeHidden = false} = {}) {
     if (!data) return [];
     return data.persons.filter((person) => {
       if (!matchesSearch(person)) return false;
-      if (filter === "discovered") return isDiscoveredPerson(person);
       if (filter === "stable" && !isPrivateUser(person)) return false;
       if (filter === "temporary" && !person.group_member) return false;
-      return !isIdleOrdinaryUser(person);
+      if (filter === "discovered") return isIdleOrdinaryUser(person);
+      if (isIdleOrdinaryUser(person)) return false;
+      return true;
     });
   }
 
@@ -554,14 +563,15 @@
     const visibilitySummary = $("people-visibility-summary");
     if (visibilitySummary) {
       visibilitySummary.textContent = filter === "discovered"
-        ? "仅在 AstrBot 中发现、且已有会话或配置的用户"
+        ? "AstrBot 已发现、尚无往来或人工配置的用户"
         : "无往来用户不会显示";
     }
     if (!people.length) {
       const empty = node("div", undefined, "empty-state");
       const title = data ? searchTerm ? "没有符合的往来用户" : "这里还没有符合的用户"
         : "正在读取用户目录…";
-      empty.append(node("strong", title), node("p", "无往来的普通用户不会出现在这里。"));
+      empty.append(node("strong", title));
+      if (filter !== "discovered") empty.append(node("p", "无往来的普通用户不会出现在这里。"));
       grid.append(empty);
       return;
     }
@@ -1270,7 +1280,7 @@
     $("operator").textContent = data?.operator_name ?? "—";
     $("chip-stable").textContent = String(stableCount || 0);
     $("chip-temporary").textContent = String(temporaryCount || 0);
-    $("chip-discovered").textContent = String(data?.persons.filter(isDiscoveredPerson).length || 0);
+    $("chip-discovered").textContent = String(data?.persons.filter(person => !knownPerson(person)).length || 0);
     $("nav-people-count").textContent = `${number(counts?.total)} 位`;
     $("nav-groups-count").textContent = `${allGroups().length} 个`;
   }
@@ -1298,6 +1308,7 @@
   function renderDetail() {
     const panel = $("person-detail");
     if (!selected) {
+      window.CompanionPrivateMembers?.closeDialog?.({restoreFocus: false, immediate: true});
       panel.replaceChildren(node("div", "选择一位成员", "placeholder"));
       return;
     }
@@ -1353,6 +1364,7 @@
       void window.CompanionPrivateMembers.beforeLeave().then(ok => { if (ok) switchTab(next, true); });
       return;
     }
+    if (next !== "people") window.CompanionPrivateMembers?.closeDialog?.({restoreFocus: false, immediate: true});
     activeView = next;
     document.querySelector(".relationship-app").dataset.view = next;
     const pageMeta = {

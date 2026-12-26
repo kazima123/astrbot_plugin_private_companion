@@ -141,7 +141,10 @@ class CorePrivateConsumerTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         await observer.output(prepared, "挺好呀", state="send_returned")
         self.assertEqual(style_rotation.usage(self.app.runtime, owner, scope)[signal_id][0], 1)
         self.clock.advance(timedelta(seconds=1))
-        await self.prepared("consumer-style-feedback", "这个语气怪怪的，别这样说")
+        feedback_prepared = await self.prepared("consumer-style-feedback", "这个语气怪怪的，别这样说")
+        # Intake defers regex feedback until post-LLM when <pc_meta> is active.
+        self.assertEqual(feedback.usage(self.app.runtime, owner, scope), {})
+        await observer.output(feedback_prepared, "好，那我换个说法。", state="output_observed")
         self.assertEqual(feedback.usage(self.app.runtime, owner, scope)[signal_id]["negative_count"], 1)
         self.assert_core_only()
 
@@ -336,7 +339,7 @@ class CoreGroupConsumerTests(GroupFixture, unittest.IsolatedAsyncioTestCase):
         semantic = self.app.tools.semantic
         cfg = semantic.store.settings()
         semantic.store.configure({"enabled": True, "slang_enabled": True, "slang_learning": True,
-            "slang_web_search_enabled": False}, cfg["revision"])
+            "slang_web_search_enabled": False, "slang_contrast_filter_enabled": False}, cfg["revision"])
         entered, release = asyncio.Event(), asyncio.Event()
         prompts = []
 

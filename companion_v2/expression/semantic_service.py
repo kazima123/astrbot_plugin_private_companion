@@ -7,6 +7,8 @@ import logging
 import math
 import time
 
+from companion_v2.decision.prototype_router import PrototypeRouterCache, REACTION_EMOTION_ROUTES
+from companion_v2.decision.qq_emoji_prototypes import QQ_EMOJI_FOR_ROUTE, QQ_REACTION_ROUTES
 from companion_v2.execution.models import encode_prompt
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require
 from companion_v2.foundation.refs import RoleOwnerRef, ScopeKind
@@ -23,6 +25,7 @@ from .reaction_configuration import read_settings as read_reaction_settings
 from .reaction_configuration import read_snapshot as read_reaction_configuration
 from .reactions import ReactionLibrary, INSTRUCTION
 from .reaction_preferences import ReactionPreferences
+from .style_vector_index import StyleVectorIndex
 logger = logging.getLogger(__name__)
 
 
@@ -35,6 +38,8 @@ REACTION_CAPTURE_KEY = "reaction-capture:"
 REACTION_COLLECTION_CIRCUIT_THRESHOLD = 5
 REACTION_COLLECTION_BASE_COOLDOWN_SECONDS = 300.0
 REACTION_COLLECTION_MAX_COOLDOWN_SECONDS = 1800.0
+REACTION_WITHDRAW_CODES = frozenset({"message_withdrawn", "source_revoked", "source_expired"})
+REACTION_CANCEL_CODES = frozenset({"reaction_capture_disabled"}) | REACTION_WITHDRAW_CODES
 
 
 def _classify_reaction_error(error, *, timeout_seconds=None):
@@ -74,13 +79,16 @@ class SemanticService:
             raise ValueError("reaction role count must be a bounded non-negative integer")
         self.app = app
         self.reaction_role_count = reaction_role_count
-        self.store = SemanticStore(app.runtime.data_root)
+        self.store = SemanticStore(app.runtime.data_root, persistent_reader=True)
         cache_namespace = str(app.runtime.data_root.resolve())
         self.gateway = EmbeddingGateway(
             port,
             timeout=self.store.settings()["timeout_seconds"],
             cache=shared_query_embedding_cache(cache_namespace),
         )
+        self._qq_reaction_routers = PrototypeRouterCache()
+        self._reaction_emotion_routers = PrototypeRouterCache()
+        self.style_index = StyleVectorIndex()
         self.memory = MemorySemanticRecall(app.memory, self.gateway, self.store.settings)
         self.slang = GroupSlang(self)
         self.reactions = ReactionLibrary(self)
@@ -90,10 +98,13 @@ class SemanticService:
         self.locks, self.background, self.errors = {}, {}, {}
         self.backfill_runs = {}
         self.reaction_capture_runs = {}
+        self.inflight_fingerprints = self.reactions._inflight_fingerprints
         self._reaction_collection_failures = 0
         self._reaction_collection_cooldown_until = 0.0
         self._reaction_collection_last_error_code = ""
         self._reaction_collection_last_error_detail = ""
+        self._provider_circuit_log_ts = {}
+        self._local_provider_circuit = None
         self._reaction_catalog_ready = set()
         self._reaction_promoted_windows = set()
         self.prepared = set()
@@ -168,6 +179,115 @@ class SemanticService:
             raise TaskError("semantic_stopped", "semantic service is stopped")
         require(self.app.tasks.authorize_context(context, action=action, observed_at=self.app.now()))
 
+    async def route_qq_pre_reply_reaction(self, context, text: str, *, strict: bool):
+        """Match the authorized current message against public QQ reaction prototypes."""
+        self.check(context)
+        cfg = self.store.settings()
+        if not cfg["enabled"]:
+            raise TaskError("semantic_disabled", "semantic retrieval is disabled")
+        provider_id = cfg["embedding_provider"]
+        gateway = self.gateway
+        model_id = gateway.port.binding(provider_id, "embedding")
+        batch_size = min(32, cfg["batch_size"])
+
+        async def embed_anchors(texts):
+            async def embed_chunk(chunk):
+                binding, vectors = await gateway.embed("qq-reaction-prototypes", chunk, provider_id)
+                if binding != model_id:
+                    raise TaskError("embedding_provider_changed", "QQ reaction embedding provider changed")
+                return vectors
+
+            # The gateway bounds actual provider concurrency for all semantic callers.
+            tasks = [
+                asyncio.create_task(embed_chunk(texts[start:start + batch_size]))
+                for start in range(0, len(texts), batch_size)
+            ]
+            try:
+                batches = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return [vector for batch in batches for vector in batch]
+
+        router = await self._qq_reaction_routers.get_or_build(
+            model_id=model_id, routes=QQ_REACTION_ROUTES, embed_fn=embed_anchors, min_margin=0.02,
+        )
+        if len(router.route_names) != len(QQ_REACTION_ROUTES):
+            raise TaskError("qq_reaction_prototypes_unavailable", "QQ reaction prototypes are incomplete")
+        self.check(context)
+        binding, (vector,) = await gateway.embed(context.key, [text[:8000]], provider_id)
+        if binding != model_id or len(vector) != router.dims:
+            raise TaskError("embedding_provider_changed", "QQ reaction embedding provider changed")
+        match = router.route_vector(vector, threshold=0.64 if strict else 0.60)
+        if not match.matched:
+            return None
+        abstain_score = max(match.scores[route.name] for route in QQ_REACTION_ROUTES if route.abstain_route)
+        if match.score - abstain_score < (0.06 if strict else 0.03):
+            return None
+        return QQ_EMOJI_FOR_ROUTE[match.route], match.route
+
+    async def resolve_reaction_emotion_router(self, context=None):
+        """Lazily build/fetch the scoped embedding prototype router for reaction emotions.
+
+        Keyed by active embedding model fingerprint via ``PrototypeRouterCache`` so model
+        switches automatically invalidate stale centroids. Strictly Fails Open to ``None``
+        when semantic retrieval or the embedding provider is unavailable.
+        """
+        if self.closed:
+            return None
+        cfg = self.store.settings()
+        if not cfg["enabled"]:
+            return None
+        provider_id = cfg["embedding_provider"]
+        gateway = self.gateway
+        try:
+            model_id = gateway.port.binding(provider_id, "embedding")
+        except Exception:
+            return None
+        if not model_id:
+            return None
+        batch_size = min(32, max(1, int(cfg.get("batch_size", 24))))
+
+        async def embed_anchors(texts):
+            async def embed_chunk(chunk):
+                binding, vectors = await gateway.embed("reaction-emotion-prototypes", chunk, provider_id)
+                if binding != model_id:
+                    raise TaskError("embedding_provider_changed", "reaction emotion embedding provider changed")
+                return vectors
+
+            tasks = [
+                asyncio.create_task(embed_chunk(texts[start:start + batch_size]))
+                for start in range(0, len(texts), batch_size)
+            ]
+            try:
+                batches = await asyncio.gather(*tasks)
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            return [vector for batch in batches for vector in batch]
+
+        try:
+            router = await self._reaction_emotion_routers.get_or_build(
+                model_id=model_id,
+                routes=REACTION_EMOTION_ROUTES,
+                embed_fn=embed_anchors,
+            )
+        except Exception as exc:
+            logger.debug(
+                "[CompanionV2] reaction_emotion_router_ready=false reason=%s",
+                getattr(exc, "code", type(exc).__name__),
+            )
+            return None
+        if router is None or not router.is_ready:
+            return None
+        if context is not None:
+            self.check(context)
+        return router
+
     @staticmethod
     def reaction_enabled(context, cfg):
         scope_setting = "reactions_group_enabled" if context.scope.kind is ScopeKind.GROUP else "reactions_private_enabled"
@@ -215,7 +335,10 @@ class SemanticService:
                 return False
             if item["kind"] == "reaction" and not self.reaction_enabled(context, cfg):
                 return False
-        current = self.store.get(item["owner"], item["kind"], item["id"])
+        try:
+            current = self.store.get(item["owner"], item["kind"], item["id"], include_content=False)
+        except TypeError:
+            current = self.store.get(item["owner"], item["kind"], item["id"])
         if not current["enabled"] or current["revision"] != item["revision"]:
             return False
         return self.slang.validate(item, context) if item["kind"] == "slang" else True
@@ -401,7 +524,9 @@ class SemanticService:
             # owner lock, so a previous fill cannot hold up this turn.
             if cfg["memory_enabled"]:
                 try:
-                    rows = self.app.runtime.read_all(
+                    # Reply-path reads must never run synchronously on the
+                    # event-loop thread when the shared reader pool is busy.
+                    rows = await self.app.runtime.read_all_async(
                         "SELECT event_json FROM conversation_inputs "
                         "WHERE batch_id=? AND withdrawn=0 ORDER BY position",
                         (run.task.spec.request_ref,),
@@ -619,9 +744,146 @@ class SemanticService:
             self._reaction_collection_last_error_detail or "<none>",
         )
 
+    def _background_circuit(self):
+        """Return the single shared BackgroundProviderCircuitBreaker (gateway-owned when attached)."""
+        from companion_v2.model_gateway.background_circuit import BackgroundProviderCircuitBreaker
+
+        app = getattr(self, "app", None)
+        gateway = getattr(app, "gateway", None)
+        shared = getattr(gateway, "background_circuit", None)
+        if isinstance(shared, BackgroundProviderCircuitBreaker):
+            return shared
+        local = getattr(self, "_local_provider_circuit", None)
+        if not isinstance(local, BackgroundProviderCircuitBreaker):
+            local = BackgroundProviderCircuitBreaker(
+                failure_threshold=REACTION_COLLECTION_CIRCUIT_THRESHOLD,
+                cooldown_seconds=float(REACTION_COLLECTION_BASE_COOLDOWN_SECONDS),
+                permanent_base_cooldown_seconds=float(REACTION_COLLECTION_BASE_COOLDOWN_SECONDS),
+                permanent_max_cooldown_seconds=float(REACTION_COLLECTION_MAX_COOLDOWN_SECONDS),
+            )
+            self._local_provider_circuit = local
+        return local
+
+    @staticmethod
+    def _semantic_circuit_key(scope_name, provider_id):
+        return f"semantic:{str(scope_name or '')}:{str(provider_id or '').strip() or '<default>'}"
+
+    def _now_datetime(self, now_ts=None):
+        from datetime import datetime, timezone
+
+        if now_ts is not None:
+            return datetime.fromtimestamp(float(now_ts), tz=timezone.utc)
+        now = self.app.now()
+        return now if now.tzinfo is not None else now.replace(tzinfo=timezone.utc)
+
+    def _provider_circuit_signature(self):
+        from companion_v2.model_gateway.failures import routing_change_signature
+
+        return routing_change_signature(self.app)
+
+    def _provider_circuit_consumer_signature(self):
+        parts = []
+        store = getattr(self, "store", None)
+        settings_fn = getattr(store, "settings", None)
+        if callable(settings_fn):
+            try:
+                cfg = settings_fn() or {}
+                if isinstance(cfg, dict):
+                    parts.append(
+                        f"sem:{cfg.get('revision', '')}:"
+                        f"{cfg.get('analysis_provider', '')}:"
+                        f"{cfg.get('vision_review_engine', 'auto')}:"
+                        f"{cfg.get('vision_review_provider', '')}:"
+                        f"{cfg.get('vision_review_fallback_provider', '')}"
+                    )
+            except Exception:
+                pass
+        return "|".join(parts)
+
+    def provider_circuit_open(self, scope_name, provider_id, *, now_ts=None):
+        """Return True when the shared provider circuit breaker is open for this scope/provider."""
+        pid = str(provider_id or "").strip() or "<default>"
+        circuit = self._background_circuit()
+        at = self._now_datetime(now_ts)
+        signatures = {
+            "signature": self._provider_circuit_signature(),
+            "consumer_signature": self._provider_circuit_consumer_signature(),
+        }
+        scoped_key = self._semantic_circuit_key(scope_name, pid)
+        return (circuit.is_open(scoped_key, at=at, **signatures)
+                or pid != "<default>" and circuit.is_open(pid, at=at, **signatures))
+
+    def record_provider_success(self, scope_name, provider_id):
+        pid = str(provider_id or "").strip() or "<default>"
+        circuit = self._background_circuit()
+        at = self._now_datetime()
+        circuit.record_success(self._semantic_circuit_key(scope_name, pid), at=at)
+        if pid != "<default>":
+            circuit.record_success(pid, at=at)
+
+    def record_provider_failure(self, scope_name, provider_id, error, *, now_ts=None):
+        """Record a semantic provider failure into the single shared BackgroundProviderCircuitBreaker."""
+        from companion_v2.model_gateway.failures import is_permanent_model_config_error
+
+        pid = str(provider_id or "").strip() or "<default>"
+        at = self._now_datetime(now_ts)
+        now = at.timestamp()
+        code, detail = _classify_reaction_error(error)
+        lowered = str(error or "").casefold()
+        permanent = is_permanent_model_config_error(error) or is_permanent_model_config_error(code) or (
+            isinstance(error, ValueError) and any(
+                marker in lowered for marker in ("not found", "unavailable", "no text provider", "no image", "not loaded")
+            )
+        )
+        circuit = self._background_circuit()
+        sig = self._provider_circuit_signature()
+        # Permanent config errors (401/403/404, missing provider) trip the canonical provider key
+        # on the shared breaker immediately so both gateway and semantic callers see the same state.
+        # Transient errors track per-scope failures on the same breaker with the semantic threshold.
+        target_key = pid if (permanent and pid != "<default>") else self._semantic_circuit_key(scope_name, pid)
+        tripped = circuit.record_failure(
+            target_key,
+            at=at,
+            immediate=permanent,
+            reason=code,
+            signature=sig,
+            consumer_signature=self._provider_circuit_consumer_signature(),
+            failure_threshold=None if permanent else REACTION_COLLECTION_CIRCUIT_THRESHOLD,
+        )
+        if tripped:
+            snap = circuit.snapshot(target_key, at=at)
+            log_ts = getattr(self, "_provider_circuit_log_ts", None)
+            if not isinstance(log_ts, dict):
+                log_ts = {}
+                self._provider_circuit_log_ts = log_ts
+            log_key = (str(scope_name or ""), pid)
+            if now - log_ts.get(log_key, 0.0) >= 3600.0:
+                log_ts[log_key] = now
+                logger.warning(
+                    "[CompanionV2] 语义任务触发熔断退避 scope=%s provider=%s code=%s "
+                    "failures=%d permanent=%s detail=%s",
+                    scope_name, pid, code, int(snap.get("consecutive_failures") or 1), permanent, detail or "<none>",
+                )
+        return tripped
+
+    def _clear_provider_circuits(self):
+        circuit = self._background_circuit()
+        if circuit is getattr(self, "_local_provider_circuit", None):
+            circuit.reset()
+        else:
+            with circuit._lock:
+                for key in tuple(circuit._states):
+                    state = circuit._states.get(key)
+                    if key.startswith("semantic:") or (state is not None and state.permanent):
+                        circuit._states.pop(key, None)
+        log_ts = getattr(self, "_provider_circuit_log_ts", None)
+        if isinstance(log_ts, dict):
+            log_ts.clear()
+
     def reset_collection_failures(self, owner=None):
         """Clear in-memory circuit breaker and optionally reset persisted failed statistics."""
         self._record_reaction_collection_success()
+        self._clear_provider_circuits()
         cleared = {"cleared_totals": 0, "cleared_runs": 0}
         if owner is not None:
             cleared = self.store.reset_reaction_collection_failures(owner)
@@ -685,6 +947,14 @@ class SemanticService:
         try:
             images = (native_images if native_images is not None else
                       self.app.messages.images.read(context, (original_event,), self.app.now()))
+        except TaskError as error:
+            self.errors["reaction_collection"] = error.code
+            if error.code in REACTION_WITHDRAW_CODES:
+                self._record_reaction_collection(owner, run_key, source, "cancelled",
+                                                 code=error.code, detail="原消息已撤回或失效，已取消收录")
+            else:
+                self._record_reaction_collection(owner, run_key, source, "failed", code=error.code)
+            return
         except Exception as error:
             self.errors["reaction_collection"] = getattr(error, "code", type(error).__name__)
             self._record_reaction_collection(owner, run_key, source, "failed",
@@ -720,13 +990,27 @@ class SemanticService:
             provider_id = str(cfg_snapshot.get("analysis_provider") or "").strip()
             timeout_seconds = cfg_snapshot.get("analysis_timeout_seconds", cfg_snapshot["timeout_seconds"])
             try:
-                status, item = await self.reactions.collect_candidate(owner, candidate, source, validate_capture)
-                self._record_reaction_collection(owner, run_key, source, status,
-                                                 item_id=item["id"] if item else None)
-                self._record_reaction_collection_success()
+                report = {}
+                status, item = await self.reactions.collect_candidate(
+                    owner, candidate, source, validate_capture, report=report)
+                self._record_reaction_collection(
+                    owner,
+                    run_key,
+                    source,
+                    status,
+                    code=report.get("code"),
+                    item_id=item["id"] if item else report.get("matched_item_id"),
+                    detail=report.get("detail"),
+                )
+                if not report.get("skipped_vlm"):
+                    self._record_reaction_collection_success()
             except TaskError as error:
-                if error.code == "reaction_capture_disabled" or self.closed:
-                    self._record_reaction_collection(owner, run_key, source, "cancelled", code=error.code)
+                if error.code in REACTION_CANCEL_CODES or self.closed:
+                    if error.code in REACTION_WITHDRAW_CODES:
+                        self.errors["reaction_collection"] = error.code
+                    cancel_detail = "原消息已撤回或失效，已取消收录" if error.code in REACTION_WITHDRAW_CODES else None
+                    self._record_reaction_collection(owner, run_key, source, "cancelled",
+                                                     code=error.code, detail=cancel_detail)
                 else:
                     code, detail = _classify_reaction_error(error, timeout_seconds=timeout_seconds)
                     self._record_reaction_collection_failure(
@@ -763,9 +1047,15 @@ class SemanticService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._qq_reaction_routers.cancel_pending()
+        self._qq_reaction_routers.clear()
+        await self._reaction_emotion_routers.cancel_pending()
+        self._reaction_emotion_routers.clear()
+        self.style_index.invalidate()
         self.reactions.clear_lookups()
         self.news_context.close()
         self.gateway.clear()
+        self.store.close()
 
     async def configure(self, changes, revision):
         result = self.store.configure(changes, revision)
@@ -774,6 +1064,10 @@ class SemanticService:
             task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
+        await self._qq_reaction_routers.cancel_pending()
+        await self._reaction_emotion_routers.cancel_pending()
+        self._reaction_emotion_routers.clear()
+        self.style_index.invalidate()
         self.gateway.clear()
         self.gateway.timeout = result["timeout_seconds"]
         self.memory.continuations.clear()
@@ -782,7 +1076,50 @@ class SemanticService:
         self.reactions.clear_lookups()
         self.backfill_runs.clear()
         self._record_reaction_collection_success()
+        self._clear_provider_circuits()
         return result
+
+    def peek_style_query_vector(self, context, query_text, *, owner_key=None):
+        """Synchronously read a cached query embedding for style recall with zero API calls."""
+        if not isinstance(query_text, str) or not query_text.strip():
+            return None
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None
+        provider_id = str(cfg.get("embedding_provider") or "").strip()
+        primary_owner = owner_key or self.owner(context)
+        alternates = _style_alternate_owners(self, context, primary_owner)
+        return self.style_index.peek_cached_query_vector(
+            self.gateway,
+            primary_owner,
+            query_text,
+            provider_id=provider_id,
+            alternate_owners=alternates,
+        )
+
+    async def prepare_style_recall(self, context, rules, *, owner_key=None, query_text=""):
+        """Index adopted expression rules and resolve the query vector reusing shared cache."""
+        cfg = self.store.settings()
+        if not cfg.get("enabled"):
+            return None
+        provider_id = str(cfg.get("embedding_provider") or "").strip()
+        primary_owner = owner_key or self.owner(context)
+        indexed = await self.style_index.ensure_indexed(
+            primary_owner,
+            rules,
+            gateway=self.gateway,
+            provider_id=provider_id,
+        )
+        if not indexed or not isinstance(query_text, str) or not query_text.strip():
+            return None
+        alternates = _style_alternate_owners(self, context, primary_owner)
+        return await self.style_index.embed_query_reusing_cache(
+            self.gateway,
+            primary_owner,
+            query_text,
+            provider_id=provider_id,
+            alternate_owners=alternates,
+        )
 
     def status(self):
         cfg = self.store.settings()
@@ -795,3 +1132,28 @@ class SemanticService:
                 "metrics": dict(self.gateway.metrics), "errors": dict(self.errors),
                 "reaction_collection_circuit": self.reaction_collection_circuit_state(),
                 "background_jobs": len(self.active_handles), "providers": self.gateway.port.inventory()}
+
+
+def _style_alternate_owners(service, context, primary_owner: str) -> tuple[str, ...]:
+    """Resolve alternate query-embedding cache owners for ``SemanticService`` and stub namespaces."""
+    owners: list[str] = []
+    owner_fn = getattr(service, "owner", None)
+    if callable(owner_fn):
+        try:
+            sem_owner = owner_fn(context)
+            if sem_owner and sem_owner != primary_owner:
+                owners.append(sem_owner)
+        except Exception:
+            pass
+    try:
+        from companion_v2.foundation.refs import RoleOwnerRef
+
+        scope = getattr(context, "scope", None)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        if scope is not None and role_id:
+            role_digest = digest(RoleOwnerRef(scope.installation_id, scope.bot_id, role_id))
+            if role_digest != primary_owner and role_digest not in owners:
+                owners.append(role_digest)
+    except Exception:
+        pass
+    return tuple(owners)

@@ -9,7 +9,7 @@ from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.model_gateway.management import ModelManagement
 from companion_v2.proactive.configuration import GROUP
 from companion_v2.proactive.preferences import ContactPreferences
-from companion_v2.proactive.prompts import INSTRUCTION, request_for
+from companion_v2.proactive.prompts import CONTACT_FORMAT, CONTACT_GUIDANCE, INSTRUCTION, request_for
 from companion_v2.proactive.prompt_templates import PROMPT_DEFAULTS
 from tests.proactive_support import ContactFixture
 
@@ -49,31 +49,41 @@ class PromptTemplateTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
         task = (await self.contact(self.app)).unwrap().task
         self.assertEqual(task.state, "succeeded")
         request = self.called[0].original
-        self.assertIn(text, request.instruction)
-        self.assertNotIn(original, request.instruction)
-        self.assertIn(INSTRUCTION, request.instruction)
+        self.assertIn(text, request.user_instruction)
+        self.assertNotIn(original, request.user_instruction)
+        self.assertIn(CONTACT_GUIDANCE.strip(), request.user_instruction)
+        self.assertIn(CONTACT_FORMAT.strip(), request.user_instruction)
         self.assertEqual(request.role_instruction, "这是原角色人格，保持自然。")
 
     async def test_news_replaces_only_news_templates_and_expands_length(self):
         self.settings(self.app, {"proactive_intensity_body_chars": 280}).unwrap()
         self.patch("news_sharing", prompt="遇到新鲜事后自然分享亮点，再说具体感想。", operation="news-style").unwrap()
         self.patch("news_length", prompt="新闻全部正文 {chars} 字以内，保留自然段落。", operation="news-length").unwrap()
-        news = self.composed("news").instruction
-        chat = self.composed().instruction
-        self.assertIn("新闻全部正文 280 字以内", news)
+        news_req = self.composed("news")
+        news = news_req.instruction + "\n" + news_req.user_instruction
+        chat_req = self.composed()
+        chat = chat_req.user_instruction
+        self.assertIn("新闻全部正文 280 字以内", news_req.user_instruction)
+        self.assertIn("遇到新鲜事后自然分享亮点", news_req.user_instruction)
         self.assertNotIn(PROMPT_DEFAULTS["news_sharing_prompt"], news)
-        self.assertNotIn("遇到新鲜事后自然分享亮点", chat)
-        self.assertIn("无需压成一句", chat)
-        self.assertNotIn("一句话能说完就只说一句", chat + news)
+        self.assertNotIn("遇到新鲜事后自然分享亮点", chat_req.instruction + "\n" + chat)
+        self.assertIn("5–25", chat)
+        self.assertNotIn("无需压成一句", chat)
+        self.settings(self.app, {"proactive_expression_style": "classic_full"}).unwrap()
+        classic_req = self.composed()
+        self.assertEqual(chat_req.instruction, classic_req.instruction)
+        classic_chat = classic_req.user_instruction
+        self.assertIn("无需压成一句", classic_chat)
+        self.assertNotIn("一句话能说完就只说一句", classic_chat + news)
 
     async def test_recent_meal_answer_and_unanswered_contact_are_explicit_continuity_cues(self):
         now = self.clock.now()
         dialogue = ({"role": "user", "text": "吃了啦", "received_at": now.isoformat()},)
         request = self.composed("meal", dialogue=dialogue, automatic_origin={"meal_event": {"kind": "noon"}})
-        self.assertIn("同一餐次不要再次询问是否吃饭", request.instruction)
-        self.assertIn("最近一条角色主动消息之后用户还没有新发言", request.instruction)
-        self.assertIn("角色自己的小幅状态变化通常留在内部连续性中，不逐条播报", request.instruction)
-        self.assertIn("历史材料有限或未显示答案，不证明对方还没吃", request.instruction)
+        self.assertIn("用户已答过同一餐次时不要再换说法确认", request.user_instruction)
+        self.assertIn("contacts_since_last_input 只统计用户最近一次真实发言后已确认送达的主动联系数量", request.user_instruction)
+        self.assertIn("相同数值或小幅变化不逐条播报", request.user_instruction)
+        self.assertIn("历史支持已知信息的连续性，不因主动目的或去重窗口变化而忘掉已回答的同一件事", request.user_instruction)
         recent = [material for material in request.context.materials
                   if material.purpose == "recent_private_dialogue"]
         self.assertEqual(len(recent), 1)
@@ -99,9 +109,9 @@ class PromptTemplateTests(ContactFixture, unittest.IsolatedAsyncioTestCase):
                           if item.purpose == "recent_private_dialogue"]
                 self.assertEqual([item["text"] for item in recent[0]["messages"]],
                                  [item["text"] for item in dialogue])
-                self.assertIn("这一连续性判断适用于所有主动目的", request.instruction)
-                self.assertIn("独立于话题去重开关和时间窗", request.instruction)
-                self.assertIn("后来的明确纠正、另一餐或新的情境则要重新理解", request.instruction)
+                self.assertIn("这一连续性判断适用于所有主动目的", request.user_instruction)
+                self.assertIn("独立于话题去重开关和时间窗", request.user_instruction)
+                self.assertIn("后来的明确纠正、另一餐或新的情境则要重新理解", request.user_instruction)
 
     async def test_ambiguous_statements_keep_their_original_meaning_and_date(self):
         base = self.preferences(self.app)

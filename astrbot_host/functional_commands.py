@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 import json
@@ -20,6 +21,7 @@ class FunctionalCommand:
     surface: str
     intent: str
     argument: str = ""
+    is_slash: bool = False
 
 
 _ALIASES = {
@@ -102,7 +104,8 @@ _ALIASES = {
         "切换语言": "voice_language", "语言切换": "voice_language",
         "语种": "voice_language", "语言": "voice_language",
         "状态": "group_context", "气氛": "group_context", "话题": "group_context", "线程": "group_context",
-        "群友": "group_context", "成员": "group_context", "画像": "group_context",
+        "群友": "group_context", "成员": "group_members", "群成员": "group_members",
+        "members": "group_members", "people": "group_members", "画像": "group_context",
         "黑话": "group_slang", "梗": "group_slang", "词": "group_slang",
         "片段": "group_memory", "群聊片段": "group_memory", "记忆": "group_memory",
         "插话判定": "manage_group", "插话反馈": "manage_group", "反馈": "manage_group", "关系网": "group_context",
@@ -153,7 +156,7 @@ _HELP = (
     "陪伴画图 <描述>、陪伴合照 <修改要求>；重要日期用 陪伴 日期列表、日期添加 <名称> <日期>、日期删除 <名称>；"
     "日期列表也会列出每日反思自动记下的互动纪念日；探索笔记用 陪伴 探索笔记 查看。\n"
     "语种：陪伴 切换语种 中文/日语/英语（只改当前私聊窗口）；群聊用 陪伴群 切换语种 日语。\n"
-    "群聊：陪伴群 状态、话题、黑话 <词>、片段 <线索>、LLM状态；关闭LLM / 开启LLM 需安装管理员；"
+    "群聊：陪伴群 状态、成员 [关键词|管理|熟人|禁言]、话题、黑话 <词>、片段 <线索>、LLM状态；关闭LLM / 开启LLM 需安装管理员；"
     "生图权限用 陪伴群 开启生图 / 关闭生图，需安装管理员。\n"
     "查询依赖本轮实际授权工具；其他配置、权限、清理与重置请在陪伴小屋对应页面操作。"
 )
@@ -178,12 +181,13 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
     stripped = text.strip()
     if not stripped:
         return None
+    is_slash = stripped.startswith("/")
     parts = stripped.split(maxsplit=1)
     head = parts[0].lstrip("/").casefold()
     if channel == "private" and head == "hdsi":
         action = parts[1].strip() if len(parts) > 1 else ""
         if action.casefold() in {item.casefold() for item in _HDSI_ACTIONS}:
-            return FunctionalCommand(channel, "manage_hdsi", action)
+            return FunctionalCommand(channel, "manage_hdsi", action, is_slash=is_slash)
         return None
     roots = {item.casefold() for item in _ROOTS[channel]}
     tail = parts[1].strip() if len(parts) > 1 else ""
@@ -206,7 +210,7 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
             # The two original image entry points were top-level command names.
             if channel == "private" and head in {"陪伴画图", "陪伴合照", "陪伴图任务"}:
                 intent = {"陪伴画图": "image_generate", "陪伴合照": "image_edit", "陪伴图任务": "image_tasks"}[head]
-                return FunctionalCommand(channel, intent, parts[1].strip() if len(parts) > 1 else "")
+                return FunctionalCommand(channel, intent, parts[1].strip() if len(parts) > 1 else "", is_slash=is_slash)
             return None
     else:
         intent, argument = _match_alias(tail, _ALIASES[channel])
@@ -216,10 +220,15 @@ def parse_functional_command(text: object, *, channel: str) -> FunctionalCommand
             intent = "diagnostics_confirm"
         elif action_head in {"答疑取消", "取消答疑建议"}:
             intent = "diagnostics_cancel"
-    return FunctionalCommand(channel, intent, argument) if intent else None
+    return FunctionalCommand(channel, intent, argument, is_slash=is_slash) if intent else None
 
 
-def _base_instruction(command: FunctionalCommand | None) -> str:
+def _base_instruction(
+    command: FunctionalCommand | None,
+    *,
+    memory_delegated: bool = False,
+    external_memory_name: str = "",
+) -> str:
     if command is None:
         return ""
     intent = command.intent
@@ -232,7 +241,10 @@ def _base_instruction(command: FunctionalCommand | None) -> str:
     if intent == "capabilities":
         return "用户请求能力列表。只总结本轮实际可用工具和已启用内置能力，不声称未提供或未授权的能力可执行；设置入口指向陪伴小屋。"
     if intent == "diagnostics":
-        return "用户请求诊断。优先调用本轮提供的 companion_v2_diagnostics_inspect 或 companion_v2_diagnostics_explain；检查按明确类型和当前角色/会话范围运行。用户要求修复时，先取得当前配置检查报告，再用 companion_v2_diagnostics_propose 保存待审建议；不得自行确认。只有 inspect 产生的当前运行证据才能作为检查结论，不能把设计说明说成已检查。"
+        return ("用户请求答疑。解释设计用 companion_v2_diagnostics_explain，检查实际情况用 companion_v2_diagnostics_inspect。"
+                "请求调整配置时先查 configuration，按当前报告中对应字段的 value 调用 companion_v2_diagnostics_propose "
+                "保存待审建议，说明调整前后和影响范围，附上回执里的确认与取消指令。不得自行确认。"
+                "如果本轮找不到诊断工具，先查可用工具目录，确实未挂载时提示检查私聊工具组「自检与诊断」。")
     if intent in {"diagnostics_confirm", "diagnostics_cancel"}:
         action = "companion_v2_diagnostics_proposal_confirm" if intent == "diagnostics_confirm" else "companion_v2_diagnostics_proposal_cancel"
         operation = "diagnostics.proposal.confirm" if intent == "diagnostics_confirm" else "diagnostics.proposal.cancel"
@@ -247,6 +259,13 @@ def _base_instruction(command: FunctionalCommand | None) -> str:
     if intent == "timeline":
         return "用户请求查看角色日记、梦境或生活历史。调用本轮授权的 companion_v2_role_timeline_query；该工具只返回其实际提供的历史摘要和元数据，不补写旧正文或未记录的经历。"
     if intent == "memory":
+        if memory_delegated:
+            provider_hint = f"（当前由「{external_memory_name}」托管）" if external_memory_name else "（当前由外部记忆插件托管）"
+            return (
+                f"用户请求查询长期记忆或共同经历{provider_hint}。"
+                "请优先调用当前已挂载的外部记忆工具（如 recall_long_term_memory、memory_companion_* 等）检索，"
+                "不要调用已让位隐藏的 companion_v2_memory_query；只报告工具实际返回的结果，不因未命中断言从未发生。"
+            )
         return "用户请求查询角色记忆或共同经历。优先调用本轮授权的 companion_v2_memory_query；明确查旧版归档时使用 companion_v2_memory_legacy_query。查询词取自用户原话；只报告工具返回的结果，不因未命中断言从未发生。"
     if intent == "person":
         return "用户请求查看当前私聊对象的角色熟人资料。调用本轮授权的 companion_v2_acquaintance_recall；称呼与关系只按返回记录表达，不推断身份或权限。"
@@ -266,6 +285,9 @@ def _base_instruction(command: FunctionalCommand | None) -> str:
         return ("本轮「清空记忆」由程序判定并附独立回执。若回执显示尚未执行，只解释原因与确认方式，"
                 "不要声称已经清空；若回执显示已执行，只据实转述数量与逻辑遗忘性质——停止使用、保留修订记录、"
                 "未物理删除平台消息、日志或备份。不得改写数字，也不要再调用记忆工具重复清理。")
+    if intent == "group_members":
+        return ("用户输入的是只读群成员查询指令（陪伴群 成员）。该指令本应由程序直接执行；"
+                "若本轮没有独立回执，可调用当前群成员查询工具回答，不要编造名单。")
     if intent in GROUP_CONTROL_INTENTS:
         return ("用户输入的是群 LLM 临时封锁、恢复或状态指令。这条指令本应在模型之前由程序执行；"
                 "若本回合没有独立回执，说明拦截未生效：只说明「没有更改群开关」，不要模拟执行，"
@@ -324,8 +346,17 @@ _RECEIPT_CONTRACT = (
 )
 
 
-def command_instruction(command: FunctionalCommand | None) -> str:
-    text = _base_instruction(command)
+def command_instruction(
+    command: FunctionalCommand | None,
+    *,
+    memory_delegated: bool = False,
+    external_memory_name: str = "",
+) -> str:
+    text = _base_instruction(
+        command,
+        memory_delegated=memory_delegated,
+        external_memory_name=external_memory_name,
+    )
     if command is not None and command.intent in _TOOL_BACKED_INTENTS and text:
         return text + "\n" + _RECEIPT_CONTRACT
     return text
@@ -692,10 +723,44 @@ def inject_functional_command_instruction(event, request, *, channel: str, own_m
         command = None
     else:
         command = parse_functional_command(message_text(event), channel=channel)
+    if command is not None and command.intent in {"image_generate", "image_edit"} and not command.is_slash:
+        from .turn_intent_router import get_event_turn_intent_bundle
+        bundle = get_event_turn_intent_bundle(event)
+        if (bundle is not None and bundle.is_laya_bundle
+                and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+            command = None
     _store_core_functional_command(event, command)
     if command is not None:
         logger.info("[CompanionV2] 功能指令识别 surface=%s intent=%s", command.surface, command.intent)
-    set_turn_context(request, "functional_command", command_instruction(command))
+    memory_delegated = False
+    external_memory_name = ""
+    if command is not None and command.intent == "memory" and application is not None:
+        memory_ctx = getattr(getattr(application, "memory", None), "context", None)
+        if memory_ctx is not None:
+            try:
+                delegated_fn = getattr(memory_ctx, "delegated", None)
+                if callable(delegated_fn):
+                    try:
+                        memory_delegated = bool(delegated_fn(context))
+                    except TypeError:
+                        memory_delegated = bool(delegated_fn())
+                if memory_delegated:
+                    ownership_fn = getattr(memory_ctx, "ownership", None)
+                    info = ownership_fn() if callable(ownership_fn) else None
+                    if isinstance(info, Mapping):
+                        external_memory_name = str(info.get("display_name") or "").strip()
+            except Exception:
+                memory_delegated = False
+                external_memory_name = ""
+    set_turn_context(
+        request,
+        "functional_command",
+        command_instruction(
+            command,
+            memory_delegated=memory_delegated,
+            external_memory_name=external_memory_name,
+        ),
+    )
     set_turn_context(request, "functional_command_receipt",
                      functional_command_receipt(event, command, application=application, context=context))
     return command
@@ -709,6 +774,12 @@ def classify_functional_command(event, *, channel: str, own_module: str | None =
         command = None
     else:
         command = parse_functional_command(message_text(event), channel=channel)
+    if command is not None and command.intent in {"image_generate", "image_edit"} and not command.is_slash:
+        from .turn_intent_router import get_event_turn_intent_bundle
+        bundle = get_event_turn_intent_bundle(event)
+        if (bundle is not None and bundle.is_laya_bundle
+                and bundle.has_head("media_request") and bundle.media_request == "text_only"):
+            command = None
     _store_core_functional_command(event, command)
     return command
 

@@ -24,11 +24,16 @@ the mechanism V1 used for its review reports.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import json
 import zoneinfo
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.conversation.context_budgets import (
+    HARD_CAP_HUMANIZED_CHARS,
+    HARD_CAP_HUMANIZED_FACETS,
+    resolve_budget_value,
+)
 from companion_v2.execution.models import digest, encode, stamp
 from companion_v2.foundation.refs import normalize_utc
 from companion_v2.role_work.state.ownership import role_owner
@@ -36,14 +41,20 @@ from companion_v2.role_work.state.ownership import role_owner
 
 GROUP = "role.state"
 INTENSITY_FIELD = "humanized_state_intensity"
+MAX_HUMANIZED_FACETS = HARD_CAP_HUMANIZED_FACETS
+MAX_HUMANIZED_CHARS = HARD_CAP_HUMANIZED_CHARS
 DEFAULTS = {
     "humanized_state_intensity": 50,
+    "humanized_state_max_facets": 0,
+    "humanized_state_max_chars": 0,
     "daily_state_patrol_enabled": True,
     "daily_state_patrol_time": "04:00",
     "daily_state_patrol_retention_days": 30,
 }
 LIMITS = {
     "humanized_state_intensity": (0, 100),
+    "humanized_state_max_facets": (0, MAX_HUMANIZED_FACETS),
+    "humanized_state_max_chars": (0, MAX_HUMANIZED_CHARS),
     # V1's review-report slider ran from three days to 180.
     "daily_state_patrol_retention_days": (3, 180),
 }
@@ -74,11 +85,25 @@ def band_of(intensity):
     return "strong"
 
 
-def budget(band):
-    """``(facets, characters)`` for one band; the off band allows nothing."""
-    for name, _, facets, characters in BAND_BUDGETS:
+def budget(band, *, max_facets=0, max_chars=0):
+    """``(facets, characters)`` for one band; optional overrides stay bounded by hard caps."""
+    for name, _, default_facets, default_characters in BAND_BUDGETS:
         if name == band:
-            return facets, characters
+            resolved_facets = resolve_budget_value(
+                max_facets,
+                hard_cap=MAX_HUMANIZED_FACETS,
+                minimum=0,
+                default=0,
+                zero_means_auto_value=default_facets,
+            ).effective
+            resolved_chars = resolve_budget_value(
+                max_chars,
+                hard_cap=MAX_HUMANIZED_CHARS,
+                minimum=0,
+                default=0,
+                zero_means_auto_value=default_characters,
+            ).effective
+            return resolved_facets, resolved_chars
     return 0, 0
 
 
@@ -120,18 +145,24 @@ def _mood_text(value):
     return ""
 
 
-def facets(simulation, *, intensity):
+def facets(simulation, *, intensity, max_facets=0):
     """The state facets this band may express, most useful first."""
-    limit, _ = budget(band_of(intensity))
+    limit, _ = budget(band_of(intensity), max_facets=max_facets)
     if limit <= 0 or type(simulation) is not dict:
         return ()
     values = simulation.get("values") if isinstance(simulation.get("values"), dict) else {}
+    execution = simulation.get("sleep_execution")
+    suppress_sleep_prose = (
+        isinstance(execution, dict)
+        and execution.get("state") == "sleeping"
+        and bool(execution.get("pre_bedtime_state_stale"))
+    )
     result = []
     for text in (_energy_text(values.get("energy")), _sleep_execution_text(simulation)):
         if text:
             result.append(text)
     for text in (_mood_text(values.get("mood")),
-                 " ".join(str(values.get("sleep") or "").split())[:120],
+                 "" if suppress_sleep_prose else " ".join(str(values.get("sleep") or "").split())[:120],
                  " ".join(str(values.get("health") or "").split())[:120],
                  " ".join(str(values.get("hunger") or "").split())[:120],
                  " ".join(str(values.get("cycle") or "").split())[:120]):
@@ -143,15 +174,70 @@ def facets(simulation, *, intensity):
     return tuple(result[:limit])
 
 
-def _sleep_execution_text(simulation):
+def energy_phrase(value):
+    """Map numeric energy (0-100) to natural language without raw score leakage."""
+    return _energy_text(value)
+
+
+def _format_local_hhmm(raw_timestamp, timezone_name=None):
+    raw = str(raw_timestamp or "").strip()
+    if not raw:
+        return ""
+    tz_id = str(timezone_name or "").strip() or DEFAULT_TIMEZONE
+    try:
+        zone = zoneinfo.ZoneInfo(tz_id)
+    except (zoneinfo.ZoneInfoNotFoundError, ValueError, KeyError):
+        zone = zoneinfo.ZoneInfo(DEFAULT_TIMEZONE)
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(zone).strftime("%H:%M")
+    except ValueError:
+        return raw[11:16] if len(raw) >= 16 else raw
+
+
+def _format_minutes_brief(minutes):
+    total = max(0, int(minutes))
+    hours, rem = divmod(total, 60)
+    if hours and rem:
+        return f"{hours}小时{rem}分钟"
+    if hours:
+        return f"{hours}小时"
+    return f"{rem}分钟"
+
+
+def _sleep_execution_text(simulation, *, timezone_name=None):
     """Only an actual sleep receipt is described; a plan never becomes a claim."""
     execution = simulation.get("sleep_execution")
     if not isinstance(execution, dict):
         return ""
     state = execution.get("state")
-    if state == "sleeping" and execution.get("planned_wake_at"):
-        return "正在休息，计划 " + str(execution["planned_wake_at"])[11:16] + " 醒来"
+    if state == "sleeping":
+        slept = execution.get("slept_minutes")
+        until = execution.get("minutes_until_wake")
+        if type(slept) is int and slept >= 0:
+            slept_label = _format_minutes_brief(slept)
+            if type(until) is int and until >= 0:
+                until_label = _format_minutes_brief(until)
+                if until <= 45 and slept >= 180:
+                    return f"正在休息，已睡 {slept_label}，距计划醒来仅剩 {until_label}，快醒或半睡半醒"
+                return f"正在休息，已睡 {slept_label}，距计划醒来约 {until_label}"
+            return f"正在休息，已睡 {slept_label}"
+        if execution.get("planned_wake_at"):
+            tz = timezone_name or execution.get("timezone") or simulation.get("timezone") or DEFAULT_TIMEZONE
+            return "正在休息，计划 " + _format_local_hhmm(execution["planned_wake_at"], tz) + " 醒来"
+        return "正在休息"
     if state == "interrupted":
+        awake_minutes = execution.get("awake_minutes")
+        if type(awake_minutes) is int and awake_minutes >= 0:
+            if awake_minutes > 20:
+                return f"夜里已经醒着聊了一阵（约 {awake_minutes} 分钟），不再是刚被吵醒的状态"
+            if awake_minutes >= 6:
+                return "夜里醒了一会儿，人已经清醒些"
+            if execution.get("early_interruptions"):
+                return "刚入睡不久被唤醒，人还有点迷糊"
+            return "睡眠刚被唤醒，人还有点困意"
         if execution.get("early_interruptions"):
             return "刚入睡不久被唤醒，人还有点迷糊"
         return "睡眠刚被唤醒，人还有点困意"
@@ -170,7 +256,12 @@ def is_sleepy(simulation):
     execution = simulation.get("sleep_execution")
     if isinstance(execution, dict):
         state = execution.get("state")
-        if state in ("sleeping", "interrupted"):
+        if state == "sleeping":
+            return True
+        if state == "interrupted":
+            awake_minutes = execution.get("awake_minutes")
+            if type(awake_minutes) is int and awake_minutes > 20:
+                return False
             return True
         if state == "awake":
             awake_minutes = execution.get("awake_minutes")
@@ -179,13 +270,13 @@ def is_sleepy(simulation):
     return False
 
 
-def instruction(simulation, *, intensity):
+def instruction(simulation, *, intensity, max_facets=0, max_chars=0):
     """The bounded prompt block; empty when the dial is off or nothing is known."""
     band = band_of(intensity)
-    _, characters = budget(band)
+    _, characters = budget(band, max_facets=max_facets, max_chars=max_chars)
     if characters <= 0:
         return ""
-    texts = facets(simulation, intensity=intensity)
+    texts = facets(simulation, intensity=intensity, max_facets=max_facets)
     if not texts:
         return ""
     line = "、".join(texts)
@@ -218,6 +309,11 @@ def validate_settings(values):
     low, high = LIMITS[INTENSITY_FIELD]
     if type(intensity) is not int or not low <= intensity <= high:
         raise ConfigurationError("role_state_humanized", f"{INTENSITY_FIELD} must be an integer from {low} to {high}")
+    for field_name in ("humanized_state_max_facets", "humanized_state_max_chars"):
+        val = values.get(field_name, DEFAULTS[field_name])
+        low, high = LIMITS[field_name]
+        if type(val) is not int or not low <= val <= high:
+            raise ConfigurationError("role_state_humanized", f"{field_name} must be an integer from {low} to {high}")
     retention = values.get("daily_state_patrol_retention_days", DEFAULTS["daily_state_patrol_retention_days"])
     low, high = LIMITS["daily_state_patrol_retention_days"]
     if type(retention) is not int or not low <= retention <= high:
@@ -295,7 +391,8 @@ def patrol_due(runtime, context, *, settings, now):
     """
     if not settings.get("daily_state_patrol_enabled", DEFAULTS["daily_state_patrol_enabled"]):
         return False
-    zone = _zone(settings.get("planning_timezone"))
+    from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+    zone = _zone(effective_planning_timezone(runtime, settings.get("planning_timezone"), context=context))
     local_now = normalize_utc(now, field="state patrol time").astimezone(zone)
     if document(runtime, context).get("day") == local_now.date().isoformat():
         return False
@@ -317,7 +414,8 @@ def patrol(service, context, *, settings, now):
     state = service.read(context)  # raises when the caller has no role.state.read
     if state.get("state") == "disabled":
         return {"state": "disabled", "day": None, "kept": 0, "pruned": 0}
-    zone = _zone(settings.get("planning_timezone"))
+    from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+    zone = _zone(effective_planning_timezone(service.runtime, settings.get("planning_timezone"), context=context))
     local_now = now.astimezone(zone)
     retention = settings.get("daily_state_patrol_retention_days",
                              DEFAULTS["daily_state_patrol_retention_days"])

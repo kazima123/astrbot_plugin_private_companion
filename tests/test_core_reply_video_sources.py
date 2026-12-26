@@ -103,6 +103,14 @@ class VideoSourceCacheTests(unittest.TestCase):
                          ((3, "https://example.invalid/a.mp4"),))
         self.assertEqual(sources.take(key), (), "a second turn must not re-attach the same video")
 
+    def test_consecutive_videos_merge_deduplicate_and_expire_independently(self):
+        key = sources.key_from_context(group_context())
+        for moment, locator in enumerate(("old", "a", "b", "b")):
+            sources.remember(key, (NativeVideoLocator(0, locator),), at=moment)
+        self.assertEqual(sources.peek(key, at=4), (NativeVideoLocator(0, "a"), NativeVideoLocator(1, "b")))
+        self.assertEqual(sources.take(key, at=sources.TTL_SECONDS + 2), (NativeVideoLocator(0, "b"),))
+        self.assertEqual(sources.take(key, at=4), ())
+
     def test_another_group_sender_or_role_never_sees_this_capture(self):
         key = sources.key_from_context(group_context())
         sources.remember(key, (NativeVideoLocator(0, "a"),))
@@ -197,10 +205,18 @@ class CoreReplyVideoAttachTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(PLUGIN_SOURCES.remember(key, (NativeVideoLocator(0, "https://example.invalid/v.mp4"),)))
         return context, key
 
+    async def test_text_without_pending_video_skips_video_settings_lookup(self):
+        context = group_context()
+        extras = {CORE_REPLY_CONTEXT_EXTRA: {"prepared": {"context": context}}}
+        event = NS(message_obj=NS(message=[NS(type="Plain", text="今天怎么样")]), get_extra=extras.get)
+        with patch.object(self.plugin, "_video_understanding_settings") as settings:
+            await self.plugin._route_core_video_to_image_provider(event)
+        settings.assert_not_called()
+
     async def test_video_routes_to_loaded_image_fallback_before_request_build(self):
         context, key = self.prepare()
-        text_provider = NS(provider_config={"modalities": ["text"]})
-        image_provider = NS(provider_config={"modalities": ["text", "image"]})
+        text_provider = NS(provider_config={"id": "chat", "modalities": ["text"]})
+        image_provider = NS(provider_config={"id": "vision", "modalities": ["text", "image"]})
         providers = {"chat": text_provider, "vision": image_provider}
         host_config = {"provider_settings": {"default_image_caption_provider_id": "missing"},
                        "agent_runner": {"config": {"model": {"fallback_provider_ids": ["vision"]}}}}
@@ -220,8 +236,8 @@ class CoreReplyVideoAttachTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_video_route_works_without_legacy_astrbot_agent_module(self):
         context, _key = self.prepare()
-        text_provider = NS(provider_config={"modalities": ["text"]})
-        image_provider = NS(provider_config={"modalities": ["text", "image"]})
+        text_provider = NS(provider_config={"id": "chat", "modalities": ["text"]})
+        image_provider = NS(provider_config={"id": "vision", "modalities": ["text", "image"]})
         providers = {"chat": text_provider, "vision": image_provider}
         self.plugin.staging.context = NS(
             get_provider_by_id=providers.get,

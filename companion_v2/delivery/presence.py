@@ -1,7 +1,7 @@
 """Optional platform presentation follows the original host and conversation lifecycle."""
 
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
 import logging
 
@@ -355,6 +355,42 @@ class PresenceCoordinator:
     def intent_hash(desired):
         return digest(desired["wording"]) if "wording" in desired else digest(["online", desired["mode"]])
 
+    @staticmethod
+    def _parse_iso_datetime(value):
+        if isinstance(value, datetime):
+            return value if value.tzinfo is not None else value.replace(tzinfo=timezone.utc)
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip())
+        except ValueError:
+            return None
+        return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+    def _active_sleep_execution(self, context, state, *, now):
+        sleep_exec = state.get("sleep_execution") if isinstance(state, dict) else None
+        if not isinstance(sleep_exec, dict):
+            body_clock = getattr(getattr(self.app, "role_state", None), "body_clock", None)
+            if body_clock is not None:
+                try:
+                    sleep_exec = body_clock.read(context, now=now)
+                except Exception:
+                    sleep_exec = None
+        if not isinstance(sleep_exec, dict) or sleep_exec.get("state") != "sleeping":
+            return None
+        planned_wake = self._parse_iso_datetime(sleep_exec.get("planned_wake_at"))
+        if planned_wake is not None and planned_wake <= now:
+            return None
+        return sleep_exec
+
+    @classmethod
+    def _is_post_sleep_human_edit(cls, state, sleep_exec) -> bool:
+        if not isinstance(state, dict) or state.get("reason") != "human_edit":
+            return False
+        updated = cls._parse_iso_datetime(state.get("updated_at"))
+        started = cls._parse_iso_datetime(sleep_exec.get("started_at"))
+        return updated is not None and started is not None and updated >= started
+
     def desired_status(self, context):
         """The same public intent and reasons serve dispatch and read-only diagnostics."""
         available = set()
@@ -366,22 +402,48 @@ class PresenceCoordinator:
                 continue
         if not available:
             raise TaskError("presentation_disabled", "optional account status is unavailable")
+        now = self.app.now()
         state = self.app.role_state.read(context) if values["enabled"] else None
+        sleep_exec = self._active_sleep_execution(context, state, now=now)
+        if state is not None and sleep_exec is not None:
+            from companion_v2.role_work.state.service import frame_active_sleep_state
+            state, sleep_exec = frame_active_sleep_state(state, sleep_exec, at=now)
         if state is not None and "online_status_enabled" in available:
             reply = self.reply_status(context, state)
             if reply is not None:
                 return {"desired": reply, "reason": None}
-        now = self.app.now()
+        if (
+            "presence_enabled" in available
+            and sleep_exec is not None
+            and not self._is_post_sleep_human_edit(state, sleep_exec)
+        ):
+            # Active execution-confirmed sleep takes precedence over both stale
+            # pre-bedtime role_state wording (e.g. "睡前歇息中") and any
+            # overlapping calendar_plan occurrence until the role actually wakes.
+            return {
+                "desired": {
+                    "wording": "睡眠中",
+                    "basis": "sleep_execution",
+                    "reference": [
+                        sleep_exec.get("request_id") or "",
+                        sleep_exec.get("started_at") or "",
+                    ],
+                },
+                "reason": None,
+            }
+        calendar_partial = False
         if "presence_enabled" in available:
             try:
                 window = self.app.calendar.occurrences(context, start=now, end=now + timedelta(seconds=1))
                 current = [row for row in window["items"] if row["kind"] == "role_plan" and row["state"] == "accepted" and row["presence"]]
-                if window["partial"] or len(current) > 1:
-                    return {"desired": None, "reason": "presence_calendar_partial" if window["partial"] else "presence_plan_conflict"}
+                if len(current) > 1:
+                    return {"desired": None, "reason": "presence_plan_conflict"}
                 if current:
                     row = current[0]
                     return {"desired": {"wording": row["presence"], "basis": "calendar_plan",
-                            "reference": [row["id"], row["revision"], row["sequence"]]}, "reason": None}
+                            "reference": [row["id"], row["revision"], row["sequence"]]},
+                            "reason": "calendar_degraded" if window["partial"] else None}
+                calendar_partial = bool(window["partial"])
             except TaskError:
                 pass
         if state is not None:
@@ -402,11 +464,12 @@ class PresenceCoordinator:
                     online_choice = {
                         "desired": {"mode": mode, "basis": "role_simulation",
                                     "reference": [state["revision"]]},
-                        "reason": None,
+                        "reason": "calendar_degraded" if calendar_partial else None,
                     }
             custom_choice = (
                 {"desired": {"wording": wording, "basis": "role_simulation",
-                             "reference": [state["revision"]]}, "reason": None}
+                             "reference": [state["revision"]]},
+                 "reason": "calendar_degraded" if calendar_partial else None}
                 if "presence_enabled" in available and wording else None
             )
             priority = values.get("presence_priority", "custom_first")
@@ -414,6 +477,8 @@ class PresenceCoordinator:
             for choice in ordered:
                 if choice is not None:
                     return choice
+        if calendar_partial:
+            return {"desired": None, "reason": "presence_calendar_partial"}
         return {"desired": None, "reason": "presence_no_public_wording"}
 
     def _candidates(self):
@@ -435,7 +500,7 @@ class PresenceCoordinator:
         return False
 
     async def _sync_status(self):
-        candidates = self._candidates()
+        candidates = await asyncio.to_thread(self._candidates)
         for account, contexts in candidates.items():
             if len(contexts) != 1:
                 owned = tuple(context.key for context in self.contexts.values()
@@ -445,12 +510,32 @@ class PresenceCoordinator:
             context = contexts[0]
             same_role = tuple(item.key for item in self.contexts.values()
                               if self.result_key(item) == self.result_key(context))
-            desired = self.desired(context)
-            if desired is None:
+
+            def _prepare_dispatch():
+                desired_val = self.desired(context)
+                if desired_val is None:
+                    return ("skip", None, None, None)
+                desired_hash_val = self.intent_hash(desired_val)
+                latest_val = self.latest_status(context)
+                if latest_val and latest_val["desired_hash"] == desired_hash_val:
+                    return ("cached", desired_val, latest_val, None)
+                op_id = "presence-" + digest([
+                    account, context.key, desired_val, latest_val["operation_id"] if latest_val else None,
+                ])
+                if self.desired(context) != desired_val:
+                    return ("skip", None, None, None)
+                with self.runtime.transaction() as connection:
+                    connection.execute(
+                        "INSERT INTO platform_presence_operations VALUES (?, ?, ?, ?, 'started', ?, ?, ?)",
+                        (op_id, account, context.key, desired_hash_val, encode(desired_val),
+                         stamp(self.app.now()), encode({"state": "unknown"})),
+                    )
+                return ("dispatch", desired_val, latest_val, op_id)
+
+            stage, desired, latest, operation = await asyncio.to_thread(_prepare_dispatch)
+            if stage == "skip":
                 continue
-            desired_hash = self.intent_hash(desired)
-            latest = self.latest_status(context)
-            if latest and latest["desired_hash"] == desired_hash:
+            if stage == "cached":
                 # A previous account result still belongs to its original persona.
                 latest_context = self.contexts.get(latest["context_key"])
                 latest_same_role = (latest_context is not None
@@ -459,12 +544,6 @@ class PresenceCoordinator:
                         else (latest["context_key"],))
                 self._record_result(account, self.stored_result(latest), *keys)
                 continue  # ACK, failure and unknown are all persisted; never pulse the same account status.
-            operation = "presence-" + digest([account, context.key, desired, latest["operation_id"] if latest else None])
-            if self.desired(context) != desired:
-                continue
-            with self.runtime.transaction() as connection:
-                connection.execute("INSERT INTO platform_presence_operations VALUES (?, ?, ?, ?, 'started', ?, ?, ?)",
-                    (operation, account, context.key, desired_hash, encode(desired), stamp(self.app.now()), encode({"state": "unknown"})))
             try:
                 # The port rechecks native account, persona and grants immediately before the action.
                 def current():
@@ -481,11 +560,14 @@ class PresenceCoordinator:
                 result = await asyncio.wait_for(action, timeout=3)
             except BaseException as error:
                 result = {"state": "unknown", "code": "presence_interrupted"}
-                self._record_result(account, self._receipt(operation, result), *same_role)
                 if isinstance(error, asyncio.CancelledError):
+                    self._record_result(account, self._receipt(operation, result), *same_role)
                     raise
+                receipt = await asyncio.to_thread(self._receipt, operation, result)
+                self._record_result(account, receipt, *same_role)
             else:
-                self._record_result(account, self._receipt(operation, result), *same_role)
+                receipt = await asyncio.to_thread(self._receipt, operation, result)
+                self._record_result(account, receipt, *same_role)
 
     def _receipt(self, operation, result):
         with self.runtime.transaction() as connection:

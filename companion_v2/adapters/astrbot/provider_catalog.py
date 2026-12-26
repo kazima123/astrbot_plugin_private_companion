@@ -20,7 +20,8 @@ import json
 from logging import getLogger
 
 from companion_v2.execution.models import ProviderBinding, TaskError
-from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS
+from companion_v2.model_gateway.fallbacks import fallback_ids
+from companion_v2.model_gateway.models import MAX_MODEL_OUTPUT_TOKENS, provider_supports_task
 from .provider import AstrBotTextProvider, UsageTariff, provider_fingerprint
 
 logger = getLogger(__name__)
@@ -34,6 +35,10 @@ class TextProviderSettings:
     maximum_input_estimate: int = 131072
     output_parameter: str = "max_tokens"
     streaming: bool = False
+    # 对话温度：None 表示不写这个键、沿用 provider 默认。
+    conversation_temperature: float | None = None
+    # 后台结构化任务是否锁 temperature=0；默认关，关掉时后台任务也不写这个键。
+    background_temperature_locked: bool = False
 
     def __post_init__(self):
         if (type(self.provider_id) is not str or not self.provider_id.strip()
@@ -51,6 +56,13 @@ class TextProviderSettings:
             raise ValueError("model provider output parameter is invalid")
         if type(self.streaming) is not bool:
             raise ValueError("model provider streaming switch is invalid")
+        if self.conversation_temperature is not None and (
+                type(self.conversation_temperature) not in (int, float)
+                or isinstance(self.conversation_temperature, bool)
+                or not 0.0 <= float(self.conversation_temperature) <= 2.0):
+            raise ValueError("model provider conversation temperature is invalid")
+        if type(self.background_temperature_locked) is not bool:
+            raise ValueError("model provider background temperature switch is invalid")
 
 
 class TextVideoProvider:
@@ -157,7 +169,9 @@ def _unavailable_detail(error):
 def loaded_routing(fallback_provider_id, replacement_rules, provider_ids):
     """Keep saved default routes only while their AstrBot providers are loaded."""
     available = frozenset(provider_ids)
-    fallback = fallback_provider_id if fallback_provider_id in available else ""
+    from companion_v2.model_gateway.fallbacks import fallback_ids
+
+    fallback = "\n".join(item for item in fallback_ids(fallback_provider_id) if item in available)
     raw = json.loads(replacement_rules or "[]")
     rules = raw if type(raw) is list else [raw]
     active = [rule for rule in rules if (not isinstance(rule, dict)
@@ -166,6 +180,30 @@ def loaded_routing(fallback_provider_id, replacement_rules, provider_ids):
         logger.warning("Ignoring saved model routes for AstrBot providers that are not currently loaded")
     encoded = replacement_rules if len(active) == len(rules) else json.dumps(active, ensure_ascii=False, separators=(",", ":"))
     return fallback, encoded
+
+
+def apply_global_fallback_profiles(profiles, fallback_provider_id, local_providers):
+    """Apply capability-checked global default fallbacks to every task profile without one."""
+    backups = fallback_ids(fallback_provider_id)
+    if not backups:
+        return profiles
+    providers_by_id = dict(local_providers)
+    updated = []
+    for profile in profiles:
+        if profile.default_fallback:
+            updated.append(profile)
+            continue
+        eligible = [
+            provider_id for provider_id in backups
+            if provider_id != profile.default_provider
+            and provider_id in providers_by_id
+            and provider_supports_task(profile.kind, profile.capabilities, providers_by_id[provider_id])
+        ]
+        if eligible:
+            updated.append(replace(profile, default_fallback="\n".join(eligible)))
+        else:
+            updated.append(profile)
+    return tuple(updated)
 
 
 def assemble_providers(context, *, bridge, native_types, primary_id, additional=(), defaults=None,
@@ -234,7 +272,9 @@ def assemble_providers(context, *, bridge, native_types, primary_id, additional=
                     function_tool_type=native_types.function_tool, tool_set_type=native_types.tool_set,
                     tariff=settings.tariff, maximum_output_tokens=settings.maximum_output_tokens,
                     maximum_input_estimate=settings.maximum_input_estimate, output_parameter=settings.output_parameter,
-                    streaming=settings.streaming, tariff_resolver=tariff_resolver)
+                    streaming=settings.streaming, tariff_resolver=tariff_resolver,
+                    conversation_temperature=settings.conversation_temperature,
+                    background_temperature_locked=settings.background_temperature_locked)
                 adapter = attach_native_video(context, bridge=bridge, native_types=native_types,
                                               text=adapter, settings=settings)
             if adapter.native is not native:

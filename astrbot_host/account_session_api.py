@@ -11,9 +11,10 @@ import logging
 from astrbot.api.web import request
 from astrbot.core import sp
 
-from companion_v2.adapters.astrbot.native import native_client_connected, route_id
+from companion_v2.adapters.astrbot.native import native_client_connected, native_platform_client, route_id
 from companion_v2.execution.models import TaskError, digest
 from .management_identity import current_request_username, require_controller_management_operator
+from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
 from .multi_settings import MultiHostSettings
 from .native import remember_session_settings
 from .settings import HostControlError, repair_host_policy_sections
@@ -63,10 +64,10 @@ class AccountSessionWebAPI:
         section = config.get("model", {}) if isinstance(config, dict) else {}
         return str(section.get("provider_id", "")) if isinstance(section, dict) else ""
 
-    def _configured_fallback_provider_id(self):
+    def _configured_fallbacks(self):
         config = getattr(self.controller, "config", {})
         section = config.get("model", {}) if isinstance(config, dict) else {}
-        return str(section.get("fallback_provider_id", "")) if isinstance(section, dict) else ""
+        return configured_fallback_ids(section) if isinstance(section, dict) else ()
 
     def _model_selection(self):
         context = getattr(self.controller, "context", None)
@@ -77,7 +78,7 @@ class AccountSessionWebAPI:
 
     def _model_view(self):
         configured = self._configured_provider_id()
-        configured_fallback = self._configured_fallback_provider_id()
+        backups = self._configured_fallbacks()
         context = getattr(self.controller, "context", None)
         expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
         selection = (resolve_bootstrap_provider(context, expected_type, configured)
@@ -93,7 +94,8 @@ class AccountSessionWebAPI:
             effective_id, source = configured, "unavailable"
         return {"provider_id": effective_id, "provider_source": source,
                 "configured_provider_id": configured,
-                "fallback_provider_id": configured_fallback,
+                "fallback_provider_id": next(iter(backups), ""),
+                "fallback_provider_ids": list(backups),
                 "providers": providers}
 
     def _view(self):
@@ -146,7 +148,7 @@ class AccountSessionWebAPI:
             platform = lookup(account["platform_id"])
             if platform is None:
                 return "platform_unavailable"
-            client = platform.get_client()
+            client = native_platform_client(platform)
             if client is None:
                 return "client_unavailable"
             return ("ready" if native_client_connected(platform, account["account_id"], client)
@@ -245,7 +247,8 @@ class AccountSessionWebAPI:
             aliases = sorted({str(item).strip() for item in aliases if type(item) is str and item.strip()})
             if not aliases:
                 raise TaskError("account_config_invalid", "choose at least one alias window")
-            candidate = deepcopy(dict(self.controller.config))
+            expected = deepcopy(dict(self.controller.config))
+            candidate = deepcopy(expected)
             section = candidate.setdefault("multi_host", {})
             if mode == "role":
                 await self._share_window_roles(section, primary, aliases)
@@ -255,7 +258,7 @@ class AccountSessionWebAPI:
             links.append({"primary_target_id": primary, "alias_target_ids": aliases, "mode": mode})
             section["window_links"] = links
             await asyncio.to_thread(MultiHostSettings.parse, candidate)
-            result = await self.controller.apply_bindings(candidate)
+            result = await self.controller.apply_bindings(candidate, expected_config=expected)
             return {"status": "ok", "data": {**result, "window_links": links}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
@@ -301,16 +304,17 @@ class AccountSessionWebAPI:
                 raise TaskError("account_config_invalid", "choose the primary window to unmerge")
 
             def build_candidate():
-                candidate = deepcopy(dict(self.controller.config))
+                expected = deepcopy(dict(self.controller.config))
+                candidate = deepcopy(expected)
                 section = candidate.setdefault("multi_host", {})
                 links = [row for row in section.get("window_links", []) if isinstance(row, dict)
                          and row.get("primary_target_id") != primary]
                 section["window_links"] = links
                 MultiHostSettings.parse(candidate)
-                return candidate, links
+                return expected, candidate, links
 
-            candidate, links = await asyncio.to_thread(build_candidate)
-            result = await self.controller.apply_bindings(candidate)
+            expected, candidate, links = await asyncio.to_thread(build_candidate)
+            result = await self.controller.apply_bindings(candidate, expected_config=expected)
             return {"status": "ok", "data": {**result, "window_links": links}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
@@ -340,16 +344,18 @@ class AccountSessionWebAPI:
         try:
             self._admin()
             body = await self._body()
-            if (set(body) - {"session_key", "llm_enabled", "session_enabled", "persona_id"} or len(body) < 2
-                    or type(body.get("session_key")) is not str):
+            if (set(body) - {"session_key", "llm_enabled", "tts_enabled", "session_enabled", "persona_id"}
+                    or len(body) < 2 or type(body.get("session_key")) is not str):
                 raise TaskError("account_config_invalid", "select a native session and its settings")
-            if any(field in body and type(body[field]) is not bool for field in ("llm_enabled", "session_enabled")):
+            if any(field in body and type(body[field]) is not bool
+                   for field in ("llm_enabled", "tts_enabled", "session_enabled")):
                 raise TaskError("account_config_invalid", "session switches must be booleans")
             async with self.controller._control_lock:
                 if self.controller._terminated:
                     raise TaskError("staging_host_terminated", "the plugin has stopped")
                 topology = self.controller.session_topology
                 context = self.controller.context
+                host_version = getattr(getattr(self.controller, "native_types", None), "version", None)
             row = await topology.select(body["session_key"])
             if row is None or not row["native"]:
                 raise TaskError("account_session_unavailable", "the selected native session is no longer available")
@@ -365,20 +371,18 @@ class AccountSessionWebAPI:
                             for item in view["personas"]):
                         raise TaskError("account_session_persona_unmapped", "add this persona to the Bot bindings first")
             umo = row["unified_msg_origin"]
-            services = dict(await sp.get_async(scope="umo", scope_id=umo,
-                                               key="session_service_config", default={}) or {})
-            for field in ("llm_enabled", "session_enabled"):
-                if field in body:
-                    services[field] = body[field]
-            if "persona_id" in body:
-                if body["persona_id"]:
-                    services["persona_id"] = body["persona_id"]
-                else:
-                    services.pop("persona_id", None)
+            changes = {
+                field: body[field]
+                for field in ("llm_enabled", "tts_enabled", "session_enabled", "persona_id")
+                if field in body
+            }
             async with self.controller._control_lock:
                 if self.controller._terminated:
                     raise TaskError("staging_host_terminated", "the plugin has stopped")
-            await sp.put_async(scope="umo", scope_id=umo, key="session_service_config", value=services)
+            from .astrbot_compat import SessionOverridesCompat
+            services = await SessionOverridesCompat.write(
+                umo, changes, context=context, sp_client=sp, host_version=host_version,
+            )
             remember_session_settings(umo, services)
             return {"status": "ok", "data": {"saved": True, "requires_reload": False}}
         except (TaskError, HostControlError) as error:
@@ -458,7 +462,8 @@ class AccountSessionWebAPI:
             return {"status": "ok", "data": {"saved": True, "configured": enabled,
                                                    "target_id": target_id if enabled else None,
                                                    "requires_reload": result["requires_reload"],
-                                                   "requires_initialize": result["requires_initialize"]}}
+                                                   "requires_initialize": result["requires_initialize"],
+                                                   "waiting_accounts": list(result.get("waiting_accounts") or ())}}
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError):
@@ -476,39 +481,34 @@ class AccountSessionWebAPI:
         try:
             self._admin()
             body = await self._body()
-            has_fallback = "fallback_provider_id" in body
             if (not body or "provider_id" not in body
-                    or set(body) - {"provider_id", "fallback_provider_id"}
-                    or type(body.get("provider_id")) is not str
-                    or (has_fallback and type(body.get("fallback_provider_id")) is not str)):
+                    or set(body) - {"provider_id", "fallback_provider_id", "fallback_provider_ids"}
+                    or type(body.get("provider_id")) is not str):
                 raise TaskError("account_model_provider_invalid", "choose a valid default model provider")
             provider_id = body["provider_id"].strip()
-            if not provider_id or len(provider_id) > 512:
+            if len(provider_id) > 512:
                 raise TaskError("account_model_provider_invalid", "the shared model provider id is invalid")
-            fallback_provider_id = body["fallback_provider_id"].strip() if has_fallback else None
-            if fallback_provider_id is not None and len(fallback_provider_id) > 512:
-                raise TaskError("account_model_provider_invalid", "the fallback model provider id is invalid")
-            if fallback_provider_id and fallback_provider_id == provider_id:
-                raise TaskError("model_fallback_duplicate",
-                                "fallback model provider must differ from the primary provider")
 
             def persist_provider_sync():
                 available = {item["id"] for item in self._model_view()["providers"]}
                 expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
-                provider = (self.controller.context.get_provider_by_id(provider_id)
-                            if getattr(self.controller, "context", None) is not None else None)
-                # ``expected_type`` may be NativeAdapterTypes.is_text_provider, a bound
-                # method; never use it as the second argument of isinstance().
-                if (provider is None or provider_id not in available
-                        or not supported_text_provider(provider, expected_type)):
-                    raise TaskError("host_provider_unavailable",
-                                    "choose a loaded AstrBot text provider supported by V2")
-                if fallback_provider_id:
-                    fallback_provider = self.controller.context.get_provider_by_id(fallback_provider_id)
-                    if (fallback_provider_id not in available
-                            or not supported_text_provider(fallback_provider, expected_type)):
+                context = getattr(self.controller, "context", None)
+                effective_auto_id = ""
+                if provider_id:
+                    provider = (context.get_provider_by_id(provider_id)
+                                if context is not None else None)
+                    # ``expected_type`` may be NativeAdapterTypes.is_text_provider, a bound
+                    # method; never use it as the second argument of isinstance().
+                    if (provider is None or provider_id not in available
+                            or not supported_text_provider(provider, expected_type)):
                         raise TaskError("host_provider_unavailable",
-                                        "choose a loaded AstrBot text provider for the fallback model")
+                                        "choose a loaded AstrBot text provider supported by V2")
+                else:
+                    auto_selection = (resolve_bootstrap_provider(context, expected_type, "")
+                                      if context is not None else None)
+                    if (auto_selection is not None and auto_selection.source == "auto"
+                            and auto_selection.provider_id):
+                        effective_auto_id = auto_selection.provider_id
                 config = self.controller.config
                 if not isinstance(config, dict):
                     raise TaskError("account_config_persistence_unavailable",
@@ -522,24 +522,36 @@ class AccountSessionWebAPI:
                 if type(model_settings) is not dict:
                     raise TaskError("account_model_provider_invalid",
                                     "the plugin model settings have an invalid shape")
+                try:
+                    requested = requested_fallback_ids(body, model_settings)
+                except ValueError as error:
+                    raise TaskError("account_model_provider_invalid", "check the ordered fallback models") from error
+                if "fallback_provider_id" in body and provider_id and provider_id in requested:
+                    raise TaskError("model_fallback_duplicate",
+                                    "fallback model provider must differ from the primary provider")
+                effective_primary = provider_id or effective_auto_id
+                backups = tuple(item for item in requested if item != effective_primary)
+                saved = configured_fallback_ids(model_settings)
+                for item in backups:
+                    if item not in saved and (item not in available or not supported_text_provider(
+                            context.get_provider_by_id(item) if context is not None else None, expected_type)):
+                        raise TaskError("host_provider_unavailable",
+                                        "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
-                if type(profiles) is list:
+                if provider_id and type(profiles) is list:
                     model_settings["additional_providers"] = [
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
                     ]
-                if fallback_provider_id is not None:
-                    model_settings["fallback_provider_id"] = fallback_provider_id
-                elif model_settings.get("fallback_provider_id") == provider_id:
-                    model_settings["fallback_provider_id"] = ""
+                write_fallback_ids(model_settings, backups)
                 save(candidate)
                 refresh = getattr(self.controller, "refresh_settings", None)
                 if callable(refresh):
                     refresh()
-                return str(model_settings.get("fallback_provider_id", ""))
+                return backups
 
-            saved_fallback = await asyncio.to_thread(persist_provider_sync)
+            saved_backups = await asyncio.to_thread(persist_provider_sync)
             prepared = False
             initialization_error = None
             restart_required = False
@@ -560,7 +572,8 @@ class AccountSessionWebAPI:
                     initialization_error = getattr(error, "code", "host_initialization_failed")
             view, status = await asyncio.to_thread(lambda: (self._view(), self.controller.status()))
             return {"status": "ok", "data": {**view, "saved": True,
-                "provider_id": provider_id, "fallback_provider_id": saved_fallback, "prepared": prepared,
+                "provider_id": provider_id, "fallback_provider_id": next(iter(saved_backups), ""),
+                "fallback_provider_ids": list(saved_backups), "prepared": prepared,
                 "restart_required": restart_required,
                 "initialization_error": initialization_error,
                 "status": status}}
@@ -699,6 +712,18 @@ class AccountSessionWebAPI:
                 section.update(enabled=enabled, accounts=[{"platform_id": key[0], "account_id": key[1], "bot_id": key[2]}
                                                           for key in sorted(selected)],
                                targets=private, personas=mapped, group_targets=group_rows)
+                raw_links = section.get("window_links")
+                if isinstance(raw_links, list):
+                    kept_private_ids = {row["target_id"] for row in private}
+                    cleaned_links = []
+                    for link in raw_links:
+                        if not isinstance(link, dict):
+                            continue
+                        primary_id = link.get("primary_target_id")
+                        aliases = [aid for aid in (link.get("alias_target_ids") or []) if aid in kept_private_ids]
+                        if primary_id in kept_private_ids and aliases:
+                            cleaned_links.append({**link, "alias_target_ids": aliases})
+                    section["window_links"] = cleaned_links
                 repaired = repair_host_policy_sections(candidate)
                 if repaired:
                     logger.warning("[CompanionV2] 保存角色映射时自动修复旧策略字段：%s", repaired)

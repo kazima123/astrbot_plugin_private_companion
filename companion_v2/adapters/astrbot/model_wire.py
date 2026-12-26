@@ -3,12 +3,18 @@
 from dataclasses import dataclass, field
 import base64
 import json
+import logging
 import math
 import re
 from types import MappingProxyType
 
 from companion_v2.conversation.foreground import ClaimKind, DraftClaim, ModelDraft
 from companion_v2.device.prompt_image import PhonePromptImage
+from companion_v2.execution.json_extract import (
+    extract_unique_json_object,
+    strict_json,
+    unwrap_code_fence,
+)
 from companion_v2.execution.models import digest, encode, encode_prompt
 from companion_v2.model_gateway.cache_diagnostics import estimated_text_tokens
 from companion_v2.model_gateway.media_budget import (
@@ -20,6 +26,7 @@ from companion_v2.model_gateway.media_budget import (
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall
 from companion_v2.model_gateway.perception import capability_instruction
 from companion_v2.model_gateway.prompt_composer import compose_prompt
+from companion_v2.role_work.background_prefix import BACKGROUND_ROLE_WORK_OUTPUT_NOTE
 from companion_v2.conversation.media.animation import PromptAnimation
 from companion_v2.conversation.media.generated import OWNER as GENERATED_IMAGE_OWNER, _GeneratedPromptImage
 from companion_v2.conversation.media.reply import ImageReplyDraft, INSTRUCTION as REPLY_IMAGE_INSTRUCTION
@@ -51,48 +58,27 @@ REPLY_CONTRACT = (
 )
 
 BACKGROUND_OUTPUT_NOTES = {
-    "role_state": "本轮是后台状态维护。只输出包含 energy、hunger、health、sleep、busy、mood、location、cycle、presence、online_mode、conditions 的完整 JSON 对象；字段类型遵循本轮状态协议，不写聊天回复。",
-    "calendar_planning": "本轮是后台日程规划。仅输出本轮模式要求的 JSON 对象：daily/horizon 使用 items，refine 使用 detail，intervention 使用 changes；不写聊天回复或额外说明。",
+    "role_state": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
+    "calendar_planning": BACKGROUND_ROLE_WORK_OUTPUT_NOTE,
     "role_self_review": (
-        "本轮是后台自我复盘。只输出一个 JSON 对象，顶层只允许 summary 和 guidance 两个字段："
-        "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条必须且只能包含 "
+        "本轮是后台自我复盘。只输出一个 JSON 对象，顶层包含 summary、guidance，以及可选的 rule_feedback"
+        "（仅当本轮提供了 active_expression_rules 且有明确证据时返回，否则省略）："
+        "summary 是不超过 800 字的字符串；guidance 是最多 2 条的数组，每条包含 "
         "kind、observation、next_action、confidence、evidence_handles、expires_at。"
         "kind 只能取 try_next_time、keep、ask_user、no_change；confidence 是 0 到 1 的数字；"
-        "evidence_handles 必须只引用材料里实际出现的 evidence_handle（形如 e_…），至少一个；"
+        "evidence_handles 从本轮 evidence[].handle 中原样复制完整标识（kind 为 no_change 时可为空数组，其余至少选一个）；"
         "expires_at 是带时区的 ISO 8601 时间且晚于当前时间；next_action 写成角色给自己留心的一句短提醒。"
-        "不要输出顶层 review、candidates、safety_check 等其它结构，不要 Markdown 围栏或解释。"
+        "若返回 rule_feedback，每条包含 signal_id、verdict（positive|negative|neutral）与 evidence_handle。"
+        "不要输出顶层 review、candidates、safety_check 等其它包装结构，不要 Markdown 围栏或解释。"
+    ),
+    "poke_reply": (
+        "本轮是戳一戳即兴回复。只输出一个 JSON 对象，包含 text 字段（单行自然短句，决定跳过时写 [SKIP]），"
+        "不要 Markdown 围栏或 JSON 之外的解释。"
     ),
 }
 
 
-def strict_json(text):
-    def pairs(items):
-        result = {}
-        for key, value in items:
-            if key in result:
-                raise ValueError("duplicate JSON field")
-            result[key] = value
-        return result
-    def constant(_):
-        raise ValueError("nonfinite JSON number")
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
-
-
-_CODE_FENCE = re.compile(r"\A```[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)\r?\n?```[ \t]*\Z", re.S)
-
-
-def unwrap_code_fence(text):
-    """Strip exactly one Markdown fence that wraps the whole response.
-
-    Some relays drop ``response_format=json_object`` yet still ask the model for
-    JSON, and Claude-style replies come back as ```json … ```. Only a response
-    that is *entirely* one fence is unwrapped; any explanation outside the fence
-    still reaches the strict parser and is rejected, so the contract stays tight.
-    """
-    if not isinstance(text, str):
-        return text
-    match = _CODE_FENCE.match(text.strip())
-    return match.group(1).strip() if match is not None else text
+logger = logging.getLogger(__name__)
 
 
 def tool_alias(action):
@@ -214,15 +200,88 @@ def build_wire(envelope, *, model_name=""):
             "statement 必须是 text 的逐字连续原文，observed 使用提供的 evidence 句柄，"
             "subjective/question 的 evidence 为 null。" + stream_contract
             if request.output_format == "conversation" else BACKGROUND_OUTPUT_NOTES.get(request.output_format, "")))
-    user_document = {
-        "materials": materials,
-        "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
-        "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
-    }
-    if request.user_instruction:
-        user_document["round_guidance"] = request.user_instruction
-    messages = [*composition.system_messages,
-                {"role": "user", "content": encode_prompt(user_document)}]
+    use_shared_prefix = bool(request.shared_system_prefix) and request.output_format != "conversation"
+    if request.output_format in ("proactive_contact", "proactive_plan") or use_shared_prefix:
+        # Cache-friendly ordering: place static/semi-static profile, expression
+        # rules, memory, and slim round_guidance BEFORE volatile dynamic
+        # dialogue/trigger materials so KV-cache prefix hits stay high across
+        # proactive, state maintenance, agenda, expression learning, and journal channels.
+        static_purposes = frozenset({
+            "relationship_profile", "person_card", "expression_style_rule", "learned_style",
+            "pinned_memory", "current_memory", "external_memory", "writing_date", "recent_journal",
+        })
+        trigger_purposes = frozenset({
+            "contact_evidence", "communication_state", "contact_intent", "proactive_draft", "contact_brief",
+            "intervention_dialogue", "maintenance_basis", "planning_material", "writing_materials",
+            "material_candidates", "role_expression_samples", "role_self_review_evidence",
+            "expression_review_input",
+        })
+        static_mats = [m for m in materials if m["purpose"] in static_purposes]
+        dialogue_mats = [m for m in materials if m["purpose"] not in static_purposes and m["purpose"] not in trigger_purposes]
+        trigger_mats = [m for m in materials if m["purpose"] in trigger_purposes]
+        ordered_materials = [*static_mats, *dialogue_mats, *trigger_mats]
+        user_document = {}
+        if use_shared_prefix:
+            # Dual-zone cache-sharing path (Zone A system + Zone B user tail):
+            # keep messages[0] byte-identical to the pure sanitized role prefix
+            # across all background/structured-output channels (proactive plan /
+            # compose / judge, role.state.maintain, calendar.plan,
+            # role.expression.learn, role.journal.*), carry ALL materials and
+            # channel/output contracts in the trailing user payload (zero
+            # capability loss), and enforce strict user/assistant alternation
+            # when multi_turn_history is present.
+            shared_guidance_parts = [
+                part for part in (
+                    request.instruction,
+                    envelope.task_prompt,
+                    contract,
+                    perception,
+                    request.user_instruction,
+                    composition.final_instruction,
+                )
+                if isinstance(part, str) and part.strip()
+            ]
+            if shared_guidance_parts:
+                user_document["round_guidance"] = "\n".join(shared_guidance_parts)
+        elif request.user_instruction:
+            user_document["round_guidance"] = request.user_instruction
+        user_document["materials"] = ordered_materials
+        user_document["deferred"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred]
+        user_document["unavailable"] = [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable]
+        user_content = json.dumps(user_document, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if use_shared_prefix:
+            from companion_v2.proactive.cache_sharing import (
+                PROACTIVE_SESSION_START_ANCHOR,
+                normalize_multi_turn_messages,
+            )
+
+            messages = [{"role": "system", "content": request.shared_system_prefix}]
+            normalized_turns = normalize_multi_turn_messages(request.multi_turn_history)
+            if normalized_turns and normalized_turns[0][0] == "assistant":
+                messages.append({"role": "user", "content": PROACTIVE_SESSION_START_ANCHOR})
+            for turn_role, turn_text in normalized_turns:
+                messages.append({"role": turn_role, "content": turn_text})
+            if messages[-1]["role"] == "user":
+                messages[-1] = {
+                    "role": "user",
+                    "content": messages[-1]["content"] + "\n\n" + user_content,
+                }
+            else:
+                messages.append({"role": "user", "content": user_content})
+        else:
+            messages = [*composition.system_messages,
+                        {"role": "user", "content": user_content}]
+    else:
+        user_document = {
+            "materials": materials,
+            "deferred": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.deferred],
+            "unavailable": [{"owner": c.owner, "purpose": c.purpose} for c in request.context.unavailable],
+        }
+        if request.user_instruction:
+            user_document["round_guidance"] = request.user_instruction
+        user_content = encode_prompt(user_document)
+        messages = [*composition.system_messages,
+                    {"role": "user", "content": user_content}]
     raw_policy = getattr(envelope, "image_history_budget", None)
     image_budget_policy = raw_policy if isinstance(raw_policy, ImageHistoryBudgetPolicy) else ImageHistoryBudgetPolicy()
     inline_image_count = 0
@@ -488,17 +547,195 @@ def decode_response(response, wire):
     return decode_text_response(response.completion_text, wire)
 
 
+_CONTROL_TAG_RE = re.compile(r"<\s*(?:/?\s*[a-z_][\w.:-]*|\|)|&&[^&\r\n]{1,80}&&|\[\[", re.I)
+_BARE_SKIP_OR_META_RE = re.compile(r"\A(?:skip|none|null|no|true|false|drop|ok)\W*\Z", re.I)
+
+
+def salvage_clean_plain_text(
+    raw_text: str,
+    *,
+    mode: str,
+    refusal_terms: tuple[str, ...] = (),
+) -> ModelDraft | None:
+    """Controlled plain-text fallback strictly for post-retry natural prose.
+
+    Only accepts bounded, non-refusal, control-tag-free plain prose when
+    ``classify_wire_shape(raw_text) == "plain_text"``. Never salvages broken
+    JSON fragments, code fences, tool calls, or judge decisions.
+    """
+    if mode not in ("poke_reply", "proactive_write", "proactive_contact"):
+        return None
+    if not isinstance(raw_text, str):
+        return None
+    from companion_v2.model_gateway.refusal import matches_refusal_text
+    from companion_v2.model_gateway.response_diagnostics import classify_wire_shape
+
+    if classify_wire_shape(raw_text) != "plain_text":
+        return None
+    cleaned = raw_text.strip()
+    if not cleaned:
+        return None
+    if matches_refusal_text(cleaned, refusal_terms):
+        return None
+    if any(token in cleaned for token in ("{", "}", "```")):
+        return None
+    if _CONTROL_TAG_RE.search(cleaned) is not None:
+        return None
+    if cleaned.startswith("#"):
+        return None
+    if mode == "poke_reply":
+        if cleaned.upper() in ("[SKIP]", "SKIP"):
+            return ModelDraft("[SKIP]", ())
+        if "[" in cleaned or "]" in cleaned or len(cleaned) > 240 or cleaned.count("\n") > 2:
+            return None
+        return ModelDraft(cleaned, ())
+    if "[" in cleaned or "]" in cleaned or len(cleaned) > 400 or cleaned.count("\n") > 3:
+        return None
+    if _BARE_SKIP_OR_META_RE.match(cleaned) is not None:
+        return None
+    if mode == "proactive_write":
+        return ModelDraft(encode({"text": cleaned}), ())
+    return ModelDraft(
+        encode({"decision": "send", "text": cleaned, "decision_confidence": 0.75}),
+        (),
+    )
+
+
+def _is_truncated_empty_calendar_plan(value, *, truncated: bool) -> bool:
+    """Never mistake a length-truncated ``{"items": [`` for an intentional empty plan."""
+    if not truncated:
+        return False
+    if type(value) is list:
+        return len(value) == 0
+    if type(value) is dict:
+        if "items" in value and type(value["items"]) is list and len(value["items"]) == 0:
+            return True
+        if "changes" in value and type(value["changes"]) is list and len(value["changes"]) == 0:
+            return True
+        if set(value) == {"detail"} and not str(value.get("detail") or "").strip():
+            return True
+    return False
+
+
+def _calendar_planning_schema_hint():
+    return {
+        "type": ["object", "array"],
+        "properties": {
+            "items": {"type": "array"},
+            "changes": {"type": "array"},
+            "detail": {"type": "string"},
+            "exploration_queries": {"type": "array"},
+            "outfit_prompt": {"type": "string"},
+        },
+        "additionalProperties": False,
+    }
 def decode_text_response(raw_text, wire):
     """Decode a completed text response from a native non-OpenAI provider."""
     if not isinstance(raw_text, str) or len(raw_text) > 131072:
         raise ValueError("final result exceeds the wire limit")
-    json_text = unwrap_code_fence(raw_text)
-    value = strict_json(json_text)
+    try:
+        extracted = extract_unique_json_object(raw_text)
+        if (
+            wire.output_format == "calendar_planning"
+            and extracted.parse_state == "salvaged"
+            and type(extracted.value) is dict
+            and not any(key in extracted.value for key in ("items", "changes", "detail"))
+        ):
+            # Guard against extract_unique_json_object pulling a nested item object
+            # out of a truncated outer {"items":[{...},{"title":"... wrapper.
+            raise ValueError("salvaged calendar object missing top-level planning key")
+    except ValueError as error:
+        if wire.output_format != "calendar_planning" and not isinstance(error, json.JSONDecodeError):
+            raise
+        if wire.output_format not in {"calendar_planning", "role_state", "poke_reply"} or len(raw_text) > 65536:
+            raise
+        if wire.output_format == "calendar_planning":
+            from companion_v2.execution.sap_json_repair import parse_json_value_tolerant
+
+            sap = parse_json_value_tolerant(
+                raw_text,
+                schema_hint=_calendar_planning_schema_hint(),
+                allow_truncation_repair=True,
+                reject_duplicate_keys=False,
+                reject_nonfinite=True,
+            )
+            if (
+                sap.ok
+                and type(sap.value) is dict
+                and not any(key in sap.value for key in ("items", "changes", "detail"))
+            ):
+                # If many extra top-level commentary keys caused schema_hint to prefer
+                # an inner item dict, fall back to the outermost left-to-right object.
+                outer = parse_json_value_tolerant(
+                    raw_text,
+                    schema_hint=None,
+                    allow_truncation_repair=True,
+                    reject_duplicate_keys=False,
+                    reject_nonfinite=True,
+                )
+                if outer.ok and (
+                    type(outer.value) is list
+                    or (
+                        type(outer.value) is dict
+                        and any(key in outer.value for key in ("items", "changes", "detail"))
+                    )
+                ):
+                    sap = outer
+            if not sap.ok or type(sap.value) not in (dict, list) or not sap.raw_span:
+                raise
+            if _is_truncated_empty_calendar_plan(sap.value, truncated=sap.truncated):
+                raise ValueError("truncated empty calendar planning payload")
+            value = sap.value
+            if type(value) is list:
+                if any(type(entry) is not dict for entry in value):
+                    raise ValueError("calendar planning array must contain objects")
+                value = {"items": value}
+            json_text = encode(value)
+        else:
+            from companion_v2.execution.sap_json_repair import parse_json_dict_tolerant
+
+            sap = parse_json_dict_tolerant(
+                raw_text,
+                allow_truncation_repair=wire.output_format == "role_state",
+                reject_duplicate_keys=True,
+                reject_nonfinite=True,
+            )
+            if not sap.ok or type(sap.value) is not dict or not sap.raw_span:
+                raise
+            remaining = raw_text.replace(sap.raw_span, "", 1)
+            if any(marker in remaining for marker in "{}[]"):
+                raise
+            value = sap.value
+            json_text = encode(value)
+    else:
+        json_text = extracted.json_text
+        value = extracted.value
+        if wire.output_format == "calendar_planning" and type(value) is list:
+            if any(type(entry) is not dict for entry in value):
+                raise ValueError("calendar planning array must contain objects")
+            value = {"items": value}
+            json_text = encode(value)
+        if extracted.parse_state == "salvaged":
+            logger.warning(
+                "[CompanionV2] 模型响应包含对象外文本，已安全提取唯一 JSON 对象 "
+                "parse_state=salvaged output_format=%s raw_chars=%d json_chars=%d prose_chars=%d",
+                wire.output_format, len(raw_text), len(json_text), extracted.prose_chars,
+            )
+    if wire.output_format == "poke_reply":
+        if not isinstance(value, dict) or max(len(raw_text), len(json_text)) > 65536:
+            raise ValueError("poke reply requires a bounded JSON object")
+        action = value.get("action", "text")
+        text = value.get("text")
+        if action != "text" or not isinstance(text, str) or not text.strip() or len(text) > 65536:
+            raise ValueError("poke reply JSON object requires non-empty text")
+        return ModelDraft(text.strip(), ()), ()
     if wire.output_format != "conversation":
-        if not isinstance(value, dict) or len(raw_text) > 65536:
+        if not isinstance(value, dict) or max(len(raw_text), len(json_text)) > 65536:
             raise ValueError("private writing requires a bounded structured result")
-        # The journal owner validates fields and provenance before saving anything.
-        return ModelDraft(json_text if wire.output_format == "content_authoring" else raw_text, ()), ()
+        # Always return the clean extracted json_text so downstream json.loads()
+        # works for every non-conversation format (proactive_contact, role_state,
+        # calendar_planning, content_authoring, etc.).
+        return ModelDraft(json_text, ()), ()
     if not isinstance(value, dict) or set(value) not in (
             {"text", "claims"}, {"text", "claims", "images"},
             {"action", "text", "claims"}, {"action", "text", "claims", "images"}):

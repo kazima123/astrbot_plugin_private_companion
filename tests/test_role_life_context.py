@@ -3,13 +3,20 @@
 from dataclasses import replace
 from datetime import timedelta
 import json
+from types import SimpleNamespace as NS
 import unittest
+from unittest.mock import patch
 
+from astrbot_host.core_reply_context import build_core_reply_prompt
+from astrbot_host.core_reply_perception import _strip_hoisted_rules, build_static_contract
 from companion_v2.conversation.foreground import ClaimKind, DraftClaim, ModelDraft
-from companion_v2.conversation.life_context import ConversationLifeContext, LIFE_INSTRUCTION, MAX_ACTIVITIES, MAX_PAYLOAD_CHARS
+from companion_v2.conversation.life_context import (
+    ConversationLifeContext, LIFE_INSTRUCTION, LIFE_MATERIAL_GUIDANCE, MAX_ACTIVITIES,
+    MAX_PAYLOAD_CHARS, life_reference_instruction,
+)
 from companion_v2.conversation.messages import ConversationMessages
 from companion_v2.execution.models import Lane, TaskError, digest
-from companion_v2.foundation.refs import AudienceRef, RoleOwnerRef, SubjectKind, SubjectRef
+from companion_v2.foundation.refs import AudienceRef, RoleOwnerRef, ScopeKind, SubjectKind, SubjectRef
 from companion_v2.identity_policy.models import AuthorizationTier
 from companion_v2.model_gateway.models import Amount, ProviderResponse
 from companion_v2.role_work.journal import RoleJournalService
@@ -19,6 +26,8 @@ from companion_v2.role_work.life.context import RoleLifeContextReader
 from companion_v2.role_work.models import RoleActivity, RoleActivityState as State, RoleReadingReceipt
 from companion_v2.role_work.work_models import RoleWorkSpec
 from companion_v2.sources.models import SourceRecord
+from companion_v2.system_prompts.catalog import CORE_REPLY_LIFE_STYLE
+from companion_v2.system_prompts.context import SystemPromptContext
 from tests.test_conversation_messages import MessageFixture
 from tests.test_management_access import INSTALLATION, NOW, SCOPE
 
@@ -104,6 +113,22 @@ class LifeContextFixture(MessageFixture):
 
 
 class LifeContextTests(LifeContextFixture, unittest.IsolatedAsyncioTestCase):
+    async def test_life_style_override_preserves_material_contract_across_reply_paths(self):
+        self.diary()
+        custom = "问到日记时，先聊当天印象最深的一件小事。"
+        with patch.object(SystemPromptContext, "overrides", return_value={"reply_life": custom}):
+            await self.generate()
+        instruction = self.called[-1][1].original.instruction
+        self.assertIn(custom, instruction)
+        self.assertIn(LIFE_MATERIAL_GUIDANCE, instruction)
+        self.assertNotIn(CORE_REPLY_LIFE_STYLE, instruction)
+
+        contract, hoisted, _ = build_static_contract(ScopeKind.PRIVATE, {"custom_life_reference_style": True})
+        self.assertIn(LIFE_MATERIAL_GUIDANCE, contract)
+        self.assertNotIn(CORE_REPLY_LIFE_STYLE, contract)
+        self.assertEqual(_strip_hoisted_rules(life_reference_instruction({"reply_life": custom}), hoisted), custom)
+        self.assertEqual(_strip_hoisted_rules(life_reference_instruction({"reply_life": ""}), hoisted), "")
+
     async def test_current_activity_read_span_and_subjective_writing_reach_original_role(self):
         reading = self.reading()
         self.activity("sleep", work=RoleWorkSpec("sleep", self.context.key, "sleep-request", due_at=NOW + timedelta(minutes=1)))
@@ -294,6 +319,49 @@ class LifeContextTests(LifeContextFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(document["body"], diary.draft.body[:400])
         self.assertEqual(owner.capture(self.context, NOW, diary_mode="on_demand")["references"], [])
         self.assertEqual(owner.capture(self.context, NOW, diary_max_chars=1)["references"], [])
+
+    def test_native_private_automatic_dream_fragments_follow_the_current_topic(self):
+        reading = self.reading()
+        diary = self.diary()
+        source = self.event("dream-source", expires_at=NOW + timedelta(seconds=1)).source
+        dream = self.diary(kind=JournalKind.DREAM, body="这是完整的梦境正文。",
+                           recall=DreamRecall.FRAGMENTS, sources=(source,))
+        fragments = (
+            "细雨落在长满青苔的旧屋檐下。",
+            "旧灯塔边潮水退去，礁石上留着盐渍。",
+            "远处的树林挂着三盏昏黄的灯。",
+        )
+        summary = "醒后赶紧记下三个画面。"
+        self.journal.save_derivatives(
+            JournalDerivatives(dream.reference, summary=summary, dream_fragments=fragments),
+            expected_revision=0, operation_id="write-dream-fragments",
+        )
+
+        def life_prompt(text, mode="auto"):
+            app = NS(runtime=self.runtime, messages=self.messages, router=NS(profiles={}),
+                     perception_settings=NS(capture=lambda *_: {"settings": {"life_dream_mode": mode}}))
+            at = self.clock.now()
+            context = build_core_reply_prompt(app, self.context, NS(text=text, at=at, event_id="ask"), at=at)
+            section = next(block for block in context.context_blocks if block.get("title") == "角色生活")
+            return {row["kind"]: row["content"] for row in section["materials"]}
+
+        related = life_prompt("你还记得旧灯塔边潮水的样子吗？")
+        unrelated = life_prompt("今天下班几点？")
+        related_dream, unrelated_dream = related["role_life_dream"], unrelated["role_life_dream"]
+        self.assertEqual(related_dream["dream_fragments"], [fragments[1]])
+        self.assertEqual(unrelated_dream["dream_fragments"], [])
+        self.assertEqual(related_dream, {**unrelated_dream, "dream_fragments": [fragments[1]]})
+        self.assertEqual(related_dream["summary"], summary)
+        self.assertEqual(related_dream["local_date"], dream.reference.key.local_date)
+        self.assertEqual(related_dream["basis"], "subjective_dream")
+        self.assertEqual(related["role_life_activity"]["reading"]["reflection"], reading.reading.reflection)
+        self.assertEqual(related["role_life_diary"]["body"], diary.draft.body)
+        self.assertEqual(life_prompt("其他话题", "summary")["role_life_dream"]["dream_fragments"], list(fragments))
+        self.assertEqual(life_prompt("其他话题", "full")["role_life_dream"]["body"], dream.draft.body)
+        self.assertNotIn("role_life_dream", life_prompt("梦里的旧灯塔", "on_demand"))
+
+        self.clock.advance(timedelta(seconds=2))
+        self.assertNotIn("role_life_dream", life_prompt("梦里的旧灯塔"))
 
     async def test_persona_switch_does_not_claim_previous_life(self):
         self.activity()

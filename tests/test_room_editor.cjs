@@ -50,7 +50,7 @@ function makeNode(name) {
   return node;
 }
 
-function harness({animationDuration = "0s"} = {}) {
+function harness({animationDuration = "0s", hosted = false, request} = {}) {
   const body = makeNode("body");
   const main = makeNode("main");
   main.hidden = true;
@@ -93,6 +93,11 @@ function harness({animationDuration = "0s"} = {}) {
   const arrangement = {draft: null};
   const exitTimers = [];
   const sandbox = {
+    litePerformanceMode: false,
+    navigationIntent: 0,
+    product: {hosted: () => hosted, roomLayoutScope: () => hosted ? '["instance","bot","private","role-a"]' : null,
+      request},
+    loadRoomLayout: () => Promise.resolve(true),
     document,
     window: {
       scrollY: 120,
@@ -137,8 +142,7 @@ function harness({animationDuration = "0s"} = {}) {
     roleName: () => "角色",
     layoutKey: () => "role-a",
     closeDetail() {},
-    toast() {},
-    saved() {},
+    toast(message) { messages.push(message); },
     syncEnvironment() {},
     renderShellSide() {
       side.setAttribute("aria-label", arrangement.draft ? "布置房间工作台" : "此刻的状态与今日安排");
@@ -148,12 +152,13 @@ function harness({animationDuration = "0s"} = {}) {
     updateFurnitureDirectory() {},
     console,
   };
+  const messages = [];
   sandbox.globalThis = sandbox;
   vm.createContext(sandbox);
   vm.runInContext(SOURCE, sandbox);
   return {
     sandbox, body, main, shell, stage, stageRegion, side, editor: () => editor,
-    exitTimers,
+    exitTimers, messages,
     runExitTimers() { exitTimers.splice(0).forEach(timer => timer.callback()); },
   };
 }
@@ -225,6 +230,33 @@ test("保存布置时保留当前布局", () => {
   assert.equal(side.children.map(item => item.name).join(","), "state-band,schedule-band");
 });
 
+test("宿主确认前保持编辑，写入失败后可以重试", async () => {
+  const calls = [];
+  let finishRequest;
+  const {sandbox, messages} = harness({hosted: true, request(method, path, document) {
+    calls.push({method, path, document});
+    return new Promise((resolve, reject) => { finishRequest = {resolve, reject}; });
+  }});
+  await sandbox.openRoomEditor();
+  sandbox.voxelController.layout = {version: 1, houseStyle: "cabin", items: {desk: {x: 9}}};
+  const pending = sandbox.finishRoomEditor(true);
+  assert.ok(sandbox.arrangementDraft);
+  assert.equal(messages.length, 0);
+  finishRequest.reject(new Error("temporarily unavailable"));
+  assert.match((await pending).error, /未能保存/);
+  assert.ok(sandbox.arrangementDraft);
+  assert.equal(sandbox.state.roomLayouts["role-a"], undefined);
+
+  const retried = sandbox.finishRoomEditor(true);
+  finishRequest.resolve({saved: true});
+  assert.equal(await retried, true);
+  assert.equal(sandbox.arrangementDraft, null);
+  assert.equal(sandbox.state.roomLayouts["role-a"].houseStyle, "cabin");
+  assert.equal(calls[1].path, "page/room-layout");
+  assert.equal(calls[1].document.scope, '["instance","bot","private","role-a"]');
+  assert.equal(messages.at(-1), "房间布置已保存");
+});
+
 test("布局样式与右栏重绘共同守住工作台位置", () => {
   const css = fs.readFileSync(path.join(PAGE, "styles.css"), "utf8");
   assert.match(css, /\.room-editing \.shell-side\s*\{/);
@@ -255,8 +287,8 @@ test("布局样式与右栏重绘共同守住工作台位置", () => {
      合包把「漏引」换了个样子：styles.css 从清单里消失、或者改了规则忘了
      重新构建，页面都会静默少掉工作台的高度与网格。预览构建器按同一份清单
      内联，本地目视也看不出差别。所以三段分开断言，断在哪一段都能指名道姓。 */
-  assert.match(html, /bundle\.css\?v=[0-9a-f]{16}/,
-    "index.html 没有引用 bundle.css：工作台一张样式表都没加载");
+  assert.match(html, /home-bundle\.css\?v=[0-9a-f]{16}/,
+    "index.html 没有引用 home-bundle.css：工作台一张样式表都没加载");
   const cssSources = JSON.parse(fs.readFileSync(path.join(PAGE, "css-sources.json"), "utf8"));
   assert.ok(cssSources.includes("styles.css"),
     "css-sources.json 里没有 styles.css：重新构建后工作台布局会整段消失");
@@ -264,9 +296,9 @@ test("布局样式与右栏重绘共同守住工作台位置", () => {
      合包里留着的是旧数值，页面按旧布局排版，只比选择器名是发现不了的。 */
   const heightRule = css.match(/\.room-editing \.shell-side\s*\{[^}]*height:[^;]+;/s);
   assert.ok(heightRule, "styles.css 里找不到 .room-editing .shell-side 的高度规则");
-  const bundle = fs.readFileSync(path.join(PAGE, "bundle.css"), "utf8");
+  const bundle = fs.readFileSync(path.join(PAGE, "home-bundle.css"), "utf8");
   assert.ok(bundle.includes(heightRule[0]),
-    "bundle.css 的工作台高度规则与 styles.css 不一致：改完样式请运行 python -X utf8 tools/sync_framework_page.py 重新生成");
+    "home-bundle.css 的工作台高度规则与 styles.css 不一致：改完样式请运行 python -X utf8 tools/sync_framework_page.py 重新生成");
 });
 
 test("工作台提供 V1 式房屋与家具卡片、数值坐标和方向微调", () => {
@@ -313,11 +345,12 @@ test("房屋卡片、家具样式、数值输入和默认布局连接到控制�
 
 test("小屋右栏先显示 V2 状态，再显示今日安排", () => {
   const app = fs.readFileSync(path.join(PAGE, "app.js"), "utf8");
-  assert.match(app, /host\.innerHTML=homeStateBand\(\)\+homeScheduleBand\(\)/);
+  assert.match(app, /host\.innerHTML=(?:nextHint\+)?homeStateBand\(\)\+homeScheduleBand\(\)/);
   assert.match(app, /function homeStateBand\(\)\{return sideBand\('此刻的状态'/);
   assert.match(app, /function homeScheduleBand\(\)\{return sideBand\('今日安排'/);
   assert.match(app, /data-home-agenda-clock/);
   assert.match(app, /async function refreshHomeAgendaClock\(refresh=false\)/);
-  assert.match(app, /function armHomeAgendaClock\(\)[\s\S]*?await refreshHomeAgendaClock\(true\);[\s\S]*?armHomeAgendaClock\(\);[\s\S]*?\},15000\)/);
+  assert.match(app.slice(app.indexOf("function armHomeAgendaClock()"), app.indexOf("function panelHead(")),
+    /await refreshHomeAgendaClock\(true\);[\s\S]*?armHomeAgendaClock\(\);[\s\S]*?\},litePerformanceMode\?60000:15000\)/);
   assert.match(app, /aria-label',arrangementDraft\?'布置房间工作台':'此刻的状态与今日安排'/);
 });

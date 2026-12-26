@@ -125,7 +125,8 @@ window.CompanionMaintenancePage = (() => {
     "role.journal.derive": "书写整理", "role.journal.select": "素材选择",
     "role.self_review": "自我复盘", "role.expression.learn": "表达学习",
     "role.expression.review": "回复表达复核", "role.expression.contact_review": "主动表达复核",
-    "content.authoring.draft": "内容起草", "conversation.context_image_caption": "图片摘要",
+    "content.authoring.draft": "内容起草", "image.prompt_authoring": "文生图文案与提示词润色",
+    "conversation.context_image_caption": "图片摘要",
     "conversation.image_narration": "当前图片转述", "conversation.video_narration": "原生视频转述",
     "conversation.image_review": "图片审核", "image_review": "图片审核", "screen.interpretation": "屏幕理解",
     "screen.peek": "屏幕速览", "reality.text": "现实提醒文案", "role.state.maintenance": "状态维护",
@@ -146,7 +147,7 @@ window.CompanionMaintenancePage = (() => {
     ["生活与成长", [["calendar.plan", "日程规划", "基于已有目标规划下一步"], ["role.state.maintain", "角色状态", "维护角色的连续生活状态"], ["role.reading.consume", "阅读理解", "阅读实际提供的原文"], ["role.growth.progress", "成长进展", "根据已完成确认提出进展"], ["role.self_review", "自我复盘", "回看已完成的角色生活记录"], ["role.expression.learn", "表达学习", "从已授权表达样本提炼风格"]]],
     ["私人书写", [["role.journal.diary", "日记", "保存私人书写"], ["role.journal.dream", "梦境", "保存梦境记录"], ["role.journal.derive", "书写整理", "整理已有文字素材"], ["role.journal.select", "素材选择", "选择本次书写素材"]]],
     ["视觉与媒体", [["conversation.context_image_caption", "图片摘要", "从已授权图片提取可见事实"], ["image_review", "图片审核", "按合同检查图片内容"], ["conversation.image_review", "图片审核", "按合同检查图片内容"], ["screen.interpretation", "屏幕理解", "理解已授权屏幕画面"], ["screen.peek", "屏幕速览", "对已授权屏幕进行短摘要"], ["reality.text", "现实提醒文案", "现实提醒、唤醒回执和短回复的文字生成"]]],
-    ["内容工作", [["content.authoring.draft", "内容起草", "根据已提供素材起草内容"]]],
+    ["内容工作", [["content.authoring.draft", "内容起草", "根据已提供素材起草内容"], ["image.prompt_authoring", "文生图文案与提示词润色", "将场景意图润色为文生图提示词与画面描述"]]],
   ];
   const promptTaskNames = new Map(promptTaskGroups.flatMap(([group, items]) => items.map(([kind, label, description]) => [kind, {group, label, description}])));
   const promptTaskInfo = kind => promptTaskNames.get(kind) || {group: "其他任务", label: taskName(kind), description: "V2 注册任务"};
@@ -220,8 +221,30 @@ window.CompanionMaintenancePage = (() => {
     native_response_parse_failed: "响应解析失败", provider_recheck_failed: "Provider 状态复核失败",
     role_recheck_failed: "角色状态复核失败", response_contract_rejected: "响应未通过合同校验",
     adapter_failed: "适配器异常", provider_wait_interrupted: "Provider 等待被中断",
+    provider_wait_timed_out: "等待超时", provider_refused: "模型拒答",
     request_recheck_failed: "请求状态复核失败", runtime_interrupted: "运行时中断",
   })[value] || "调用异常";
+  function failureBadgeText(row) {
+    const code = row?.failure;
+    if (!code) return "";
+    const diag = row.response_diagnostics;
+    if (code === "provider_wait_timed_out") {
+      const match = typeof diag?.error_code === "string" ? /^timeout_(\d+)s$/.exec(diag.error_code) : null;
+      return match ? "等待超时 " + match[1] + "s" : "等待超时";
+    }
+    if (code === "provider_request_failed" && Number.isInteger(diag?.status_code)) {
+      return "中转 HTTP " + number(diag.status_code);
+    }
+    if (code === "response_contract_rejected") {
+      return "JSON 格式异常";
+    }
+    if (code === "native_response_parse_failed") {
+      const emptyOutput = diag?.error_type === "EmptyModelOutputError"
+        || (Boolean(diag?.completion_present) && (!diag.raw || diag.raw.chars === 0) && (!diag.parsed || diag.parsed.chars === 0));
+      if (emptyOutput) return "响应为空";
+    }
+    return failureName(code);
+  }
   const tokenSources = [
     ["companion", "角色总用量", "已连接"],
     ["conversation", "对话合计", "已连接"],
@@ -1110,7 +1133,7 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function promptEditorMarkup(task) {
-    if (!task) return '<div class="maint-prompt-editor-empty"><i data-lucide="list-checks"></i><strong>选择一个任务</strong><span>从左侧目录选择要调整的 V2 模型任务。</span></div>';
+    if (!task) return '<div class="maint-prompt-editor-empty"><i data-lucide="list-checks"></i><strong>选择一个任务</strong><span>从左侧目录选择要调整的模型任务。</span></div>';
     const selectedTask = task;
     task = promptEditTarget(task);
     const dirty = promptDirty();
@@ -1124,10 +1147,10 @@ window.CompanionMaintenancePage = (() => {
     const inheritedSource = task.promptField?.inherited_source || "default";
     const metadata = '<details class="maint-prompt-default"><summary>配置来源与版本</summary><dl class="maint-prompt-meta"><div><dt>任务键</dt><dd><code>' + escapeHtml(task.kind) + '</code></dd></div><div><dt>当前来源</dt><dd><code>' + escapeHtml(source) + '</code></dd></div><div><dt>' + (task.sectionKey === "task_prompt" ? "角色级继承来源" : "上级继承来源") + '</dt><dd><code>' + escapeHtml(inheritedSource) + '</code></dd></div><div><dt>内置版本</dt><dd><code>v' + escapeHtml(task.promptVersion) + '</code></dd></div><div><dt>版本令牌</dt><dd><code>' + (state.promptEditToken ? escapeHtml(state.promptEditToken.slice(0, 12)) + "…" : "未读取") + '</code></dd></div></dl></details>';
     const dynamicFields = task.dynamicFields.length
-      ? '<div class="maint-prompt-dynamics"><div class="maint-prompt-subhead"><strong>动态字段</strong><span>由 V2 运行端注入</span></div><div class="maint-prompt-dynamic-list">' +
+      ? '<div class="maint-prompt-dynamics"><div class="maint-prompt-subhead"><strong>动态字段</strong><span>由陪伴运行端注入</span></div><div class="maint-prompt-dynamic-list">' +
         task.dynamicFields.map(field => '<div><code>{{' + escapeHtml(field.name) + '}}</code><span>' + escapeHtml(field.description) + '</span></div>').join("") + '</div></div>'
       : '<div class="maint-prompt-dynamics"><div class="maint-prompt-subhead"><strong>动态字段</strong><span>当前正文未声明模板变量</span></div><p>' +
-        (task.execution_path === "astrbot_core" ? "AstrBot 提供当前人格和会话历史，V2 附加获准的陪伴背景；本页不读取单次消息。" :
+        (task.execution_path === "astrbot_core" ? "AstrBot 提供当前人格和会话历史，陪伴插件附加获准的陪伴背景；本页不读取单次消息。" :
           "运行时上下文由任务运行端注入，本页不会展示消息正文或动态值。") + '</p></div>';
     const header = '<div class="maint-prompt-editor-head"><div class="maint-prompt-task-identity"><div class="maint-prompt-task-meta"><span>' + escapeHtml(task.group) + '</span><code>' + escapeHtml(task.kind) + '</code></div><h4>' + escapeHtml(task.label) + '</h4><p>' + escapeHtml(task.description) + '</p></div><span class="maint-prompt-badge" data-state="' + (task.customized ? "custom" : "default") + '"><i data-lucide="' + (task.customized ? "circle-check" : "circle-dot") + '"></i><span>' + (task.customized ? "已自定义" : "继承默认") + '</span></span></div>';
     const tabs = promptViewMarkup();
@@ -1148,7 +1171,7 @@ window.CompanionMaintenancePage = (() => {
       (state.promptStale ? '<button type="button" class="maint-prompt-secondary" data-prompt-discard ' + (state.promptReloading ? 'disabled' : '') + '><i data-lucide="rotate-ccw"></i><span>' + (state.promptReloading ? "正在读取最新配置" : "以最新配置重载") + '</span></button>' : '') +
       '<button type="button" class="maint-prompt-secondary" data-prompt-reset title="' + "恢复上级继承值" + '" ' + (canReset ? '' : 'disabled') + '><i data-lucide="rotate-ccw"></i><span>恢复继承值</span></button><button type="button" class="maint-prompt-primary" data-prompt-save ' + (canSave ? '' : 'disabled') + '><i data-lucide="save"></i><span>' + (state.promptSaving ? "正在保存" : "保存提示词") + '</span></button></div></div>' +
       metadata +
-      '<details class="maint-prompt-default"><summary>查看内置默认模板</summary><section class="maint-prompt-preview" aria-label="模型任务内置默认提示"><div class="maint-prompt-subhead"><strong>模型任务内置默认提示</strong><span>V2 运行端 · v' + escapeHtml(task.promptVersion) + '</span></div><pre>' + escapeHtml(task.builtinPromptAvailable ? task.builtinPrompt || "（内置任务提示为空）" : "（内置提示未返回）") + '</pre></section></details>' +
+      '<details class="maint-prompt-default"><summary>查看内置默认模板</summary><section class="maint-prompt-preview" aria-label="模型任务内置默认提示"><div class="maint-prompt-subhead"><strong>模型任务内置默认提示</strong><span>陪伴运行端 · v' + escapeHtml(task.promptVersion) + '</span></div><pre>' + escapeHtml(task.builtinPromptAvailable ? task.builtinPrompt || "（内置任务提示为空）" : "（内置提示未返回）") + '</pre></section></details>' +
       (task.sectionKey === "task_prompt" ? dynamicFields + '<details class="maint-prompt-default"><summary>运行时提示组成</summary>' + promptCompositionMarkup(selectedTask) + '</details>' : ""));
   }
 
@@ -1157,7 +1180,7 @@ window.CompanionMaintenancePage = (() => {
     reconcilePromptState();
     const selected = promptSelectedTask();
     const visible = promptVisibleTasks(tasks);
-    const empty = !state.modelStatus ? "正在读取模型任务目录……" : !tasks.length ? "当前没有可管理的 V2 模型任务。" : !visible.length ? "当前筛选下没有匹配的任务。" : "";
+    const empty = !state.modelStatus ? "正在读取模型任务目录……" : !tasks.length ? "当前没有可管理的模型任务。" : !visible.length ? "当前筛选下没有匹配的任务。" : "";
     const customizedCount = tasks.filter(task => task.customized).length;
     const taskRows = visible.map(task => '<button type="button" class="maint-prompt-task' + (task.kind === state.promptSelectedKind ? ' is-active' : '') + '" data-prompt-task="' + escapeHtml(task.kind) + '" aria-pressed="' + (task.kind === state.promptSelectedKind) + '" title="' + escapeHtml(task.description) + '" ' + (state.promptSaving ? 'disabled' : '') + '><span class="maint-prompt-task-copy"><strong>' + escapeHtml(task.label) + '</strong><small>' + escapeHtml(task.description) + '</small><code>' + escapeHtml(task.kind) + '</code></span><span class="maint-prompt-task-state" data-state="' + (task.customized ? 'custom' : 'default') + '"><i aria-hidden="true"></i><small>' + (task.customized ? '已自定义' : '默认') + '</small></span></button>').join("");
     return '<section class="maint-prompt-section" aria-labelledby="maint-prompt-heading"><div class="maint-panel-heading"><div><span class="maint-eyebrow">运行配置</span><h3 id="maint-prompt-heading">任务提示词</h3><p class="maint-scope-note"><i data-lucide="shield-check"></i>角色默认</p></div><div class="maint-prompt-summary"><span><strong>' + tasks.length + '</strong> 个任务</span><span><strong>' + customizedCount + '</strong> 个已自定义</span><button type="button" class="maint-text-action" data-maint-nav="system-prompts">系统提示词</button></div></div><div class="maint-prompt-workspace"><aside class="maint-prompt-catalog" aria-label="任务提示词目录"><div class="maint-prompt-catalog-tools"><label><i data-lucide="search"></i><span class="sr-only">搜索任务</span><input type="search" data-prompt-search value="' + escapeHtml(state.promptQuery) + '" placeholder="搜索任务或提示内容" ' + (state.promptSaving ? 'disabled' : '') + '></label><div class="maint-prompt-mode" role="group" aria-label="提示词状态筛选"><button type="button" data-prompt-mode="all" aria-pressed="' + (state.promptMode === 'all') + '" class="' + (state.promptMode === 'all' ? 'is-active' : '') + '" ' + (state.promptSaving ? 'disabled' : '') + '>全部</button><button type="button" data-prompt-mode="customized" aria-pressed="' + (state.promptMode === 'customized') + '" class="' + (state.promptMode === 'customized' ? 'is-active' : '') + '" ' + (state.promptSaving ? 'disabled' : '') + '>已自定义</button></div></div><nav class="maint-prompt-groups" aria-label="任务分组">' + promptGroupMarkup(tasks) + '</nav><div class="maint-prompt-task-list">' + (empty ? '<div class="maint-prompt-list-state">' + escapeHtml(empty) + '</div>' : taskRows) + '</div></aside><section class="maint-prompt-editor" aria-label="提示词编辑器">' + promptEditorMarkup(selected) + '</section></div></section>';
@@ -1170,6 +1193,9 @@ window.CompanionMaintenancePage = (() => {
     {key: "voice_drama", label: "FishAudio Drama 3 表演指令", group: "语音规则",
       description: "告诉模型 Drama 3 可用的方括号表演指令、成对语气标签和唱/哼实验写法。",
       risk: "只影响语音合成；改错可能让方括号标签被念出来、情绪失效，或把普通台词当歌词。"},
+    {key: "voice_s3_pro", label: "Fish Audio S3 Pro 朗读指令", group: "语音规则",
+      description: "为 S3 Pro 设置聊天语气、局部语气标签和日语语种标记。",
+      risk: "改动会影响 S3 Pro 的语气和日期、数字等内容的读法。"},
     {key: "voice_indextts", label: "IndexTTS2 情绪指令", group: "语音规则",
       description: "告诉模型 IndexTTS2 只接受开头一个 [情绪：…]，以及如何写朗读正文。",
       risk: "只影响 IndexTTS2；换成其它引擎的标签写法会被当正文念出或完全不生效。"},
@@ -1233,97 +1259,456 @@ window.CompanionMaintenancePage = (() => {
     return Math.max(1, Math.round(cjk * 1.15 + other / 3.8));
   }
 
+  const PREVIEW_SLOT_LABELS = {
+    task_prompt: "任务与人格前缀",
+    system: "全局人设与规则",
+    user_context: "当前这一轮的补充提醒",
+    round_guidance: "主动本轮指导",
+  };
+  const PREVIEW_SLOT_ORDER = ["task_prompt", "system", "user_context", "round_guidance"];
+  function humanizePromptPreviewCopy(raw) {
+    const text = String(raw || "");
+    if (!text) return "";
+    return text
+      .replace(/（默认开启，\s*Zone\s*A\s*静态层）/g, "（默认开启，每次对话常驻生效）")
+      .replace(/Zone\s*A\s*静态层/g, "每次对话常驻生效")
+      .replace(/（round_guidance）/g, "")
+      .replace(/System\s*规则/g, "全局人设与规则")
+      .replace(/本轮\s*User\s*上下文/g, "当前这一轮的补充提醒");
+  }
+
   function resolvePreviewBlocks(section, scene) {
     const blocks = Array.isArray(scene?.blocks) ? scene.blocks : [];
-    return blocks.map(block => {
+    const purposeOptions = Array.isArray(scene?.purpose_guidance_options) ? scene.purpose_guidance_options : [];
+    const selectedPurposeKey = state.systemPromptProactivePurpose || scene?.proactive_purpose || "chat";
+    const selectedPurpose = purposeOptions.find(opt => opt.key === selectedPurposeKey) || purposeOptions[0] || null;
+    return blocks.map(rawBlock => {
+      let block = rawBlock;
+      if (selectedPurpose && rawBlock.dynamic_kind === "proactive_purpose_guidance") {
+        block = {
+          ...rawBlock,
+          purpose: selectedPurpose.key,
+          purpose_label: selectedPurpose.label,
+          guidance_mode: selectedPurpose.mode,
+          label: "本轮目的表达指导 · " + selectedPurpose.label,
+          state: selectedPurpose.state,
+          active: selectedPurpose.active,
+          feature_active: selectedPurpose.feature_active,
+          text: selectedPurpose.text,
+          trigger_condition: selectedPurpose.trigger_condition,
+          inactive_reason: selectedPurpose.inactive_reason,
+          source_field: selectedPurpose.source_field,
+          edit_target: selectedPurpose.edit_target,
+          jump_target: selectedPurpose.jump_target,
+        };
+      } else if (selectedPurpose && rawBlock.dynamic_kind === "proactive_rhythm_guidance") {
+        block = {
+          ...rawBlock,
+          purpose: selectedPurpose.key,
+          purpose_label: selectedPurpose.label,
+          guidance_mode: selectedPurpose.mode,
+          state: selectedPurpose.rhythm_state,
+          active: true,
+          feature_active: true,
+          text: selectedPurpose.rhythm_text,
+          trigger_condition: selectedPurpose.rhythm_trigger_condition,
+          inactive_reason: "",
+          source_field: selectedPurpose.source_field,
+          edit_target: selectedPurpose.edit_target,
+          jump_target: selectedPurpose.jump_target,
+        };
+      }
       const field = block.key ? section.fields?.[block.key] : null;
       if (block.key && !field) return null;
       const editing = Boolean(block.key && block.key === state.systemPromptKey);
       const value = field ? (editing ? state.systemPromptDraft : section.settings?.[block.key]) : "";
       const text = field ? systemPromptPreviewText(block.key, field, value) : String(block.fixed || block.placeholder || block.text || "");
       const featureActive = block.feature_active !== false;
-      const disabled = Boolean(field && !text);
-      const active = field ? (featureActive && !disabled) : (block.fixed ? featureActive : true);
-      const isPlaceholder = !field && !block.fixed;
+      const isRuntimeGuidance = block.kind === "runtime_guidance";
+      const isPlaceholder = block.kind === "placeholder" || (!field && !block.fixed && !isRuntimeGuidance);
+      const disabled = field
+        ? !text
+        : (block.state === "disabled" || (isRuntimeGuidance && !text));
+      const active = field
+        ? (featureActive && !disabled)
+        : block.fixed
+          ? featureActive
+          : isRuntimeGuidance
+            ? (block.active !== false && featureActive && Boolean(text))
+            : (block.active !== false && featureActive);
       const defaultText = field ? String(field.default || "").trim() : "";
       const stateKind = field
         ? (editing && systemPromptDirty() ? "editing" : disabled ? "disabled" : text === defaultText ? "default" : "custom")
-        : block.fixed ? "fixed" : "placeholder";
+        : block.fixed
+          ? "fixed"
+          : (block.state || (isPlaceholder ? "placeholder" : "default"));
       const sourceLabel = !active && !disabled
         ? "条件未触发"
         : stateKind === "editing" ? "编辑中的替换文本"
           : stateKind === "disabled" ? "已停用"
             : stateKind === "default" ? "内置默认"
-              : stateKind === "custom" ? "角色替换"
-                : stateKind === "fixed" ? "程序协议" : "材料占位";
+              : stateKind === "custom" ? (field ? "角色替换" : "自定义配置")
+                : stateKind === "fixed" ? "程序协议" : "动态上下文";
+      const slot = block.injection_slot || (field || block.fixed ? "system" : "user_context");
+      const slotLabel = humanizePromptPreviewCopy(block.injection_slot_label || PREVIEW_SLOT_LABELS[slot] || slot);
+      const triggerCondition = humanizePromptPreviewCopy(block.trigger_condition || block.condition || "");
+      const sourceField = block.source_field || block.edit_target || (block.key ? "system.prompts." + block.key : "");
+      const jumpTarget = block.jump_target || (field ? {kind: "system_prompt", key: block.key, field: sourceField, label: sourceField} : null);
       const chars = active ? text.length : 0;
       const tokens = active && !isPlaceholder ? estimatePromptTokens(text) : 0;
       return {
-        block, field, editing, text, active, featureActive, disabled, isPlaceholder,
-        stateKind, sourceLabel, chars, rawChars: text.length, tokens,
-        inactiveReason: !active ? (disabled ? "此段已停用" : (block.inactive_reason || "当前角色设置未触发此段")) : "",
+        block, field, editing, text, active, featureActive, disabled, isPlaceholder, isRuntimeGuidance,
+        stateKind, sourceLabel, slot, slotLabel, triggerCondition, sourceField, jumpTarget,
+        chars, rawChars: text.length, tokens,
+        inactiveReason: !active ? (block.inactive_reason || (disabled ? "此段已停用" : "当前角色设置未触发此段")) : "",
       };
     }).filter(Boolean);
   }
 
+  function previewJumpAttrs(jumpTarget) {
+    if (!jumpTarget || typeof jumpTarget !== "object") return {isSystem: false, isSetting: false, attrs: ""};
+    if (jumpTarget.kind === "system_prompt" && jumpTarget.key) {
+      return {
+        isSystem: true,
+        isSetting: false,
+        key: String(jumpTarget.key),
+        attrs: ' data-system-prompt="' + escapeHtml(jumpTarget.key) +
+          '" data-system-preview-jump="' + escapeHtml(jumpTarget.key) + '"',
+      };
+    }
+    if (jumpTarget.kind === "setting" && jumpTarget.group && jumpTarget.field) {
+      return {
+        isSystem: false,
+        isSetting: true,
+        attrs: ' data-preview-setting-jump data-jump-group="' + escapeHtml(jumpTarget.group) +
+          '" data-jump-section="' + escapeHtml(jumpTarget.section || "") +
+          '" data-jump-field="' + escapeHtml(jumpTarget.field) + '"',
+      };
+    }
+    return {isSystem: false, isSetting: false, attrs: ""};
+  }
+
+  function formatLiveClock(isoText) {
+    const raw = String(isoText || "").trim();
+    if (!raw) return "刚刚";
+    const parsed = new Date(raw);
+    if (Number.isNaN(parsed.getTime())) return raw.slice(0, 19).replace("T", " ");
+    const pad = n => String(n).padStart(2, "0");
+    return `${pad(parsed.getMonth() + 1)}-${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}:${pad(parsed.getSeconds())}`;
+  }
+
+  function renderLiveInjectionView() {
+    if (!state.liveInjection && !state.liveInjectionLoading && !state.liveInjectionError) {
+      window.setTimeout(loadLiveInjection, 0);
+    }
+    const header = '<div class="maint-live-head">' +
+      '<div class="maint-live-assurance" role="note">' +
+      '<strong>最近 3 轮注入</strong>' +
+      '<span>在陪伴感知写入时采样，内存仅保留统计与系统前缀指纹。</span></div>' +
+      '<button type="button" class="maint-text-action" data-live-injection-reload' +
+      (state.liveInjectionLoading ? ' disabled' : '') + '>' +
+      (state.liveInjectionLoading ? '读取中……' : '刷新实况') + '</button></div>';
+    if (state.liveInjectionLoading && !state.liveInjection) {
+      return '<div class="maint-live-panel" data-live-injection-panel>' + header +
+        '<div class="maint-prompt-list-state">正在读取当前窗口最近 3 轮真实注入快照……</div></div>';
+    }
+    if (state.liveInjectionError && !state.liveInjection) {
+      return '<div class="maint-live-panel" data-live-injection-panel>' + header +
+        '<div class="maint-prompt-list-state">' + escapeHtml(state.liveInjectionError) +
+        ' <button type="button" class="maint-text-action" data-live-injection-reload>重试</button></div></div>';
+    }
+    const turns = Array.isArray(state.liveInjection?.turns) ? state.liveInjection.turns : [];
+    if (!turns.length) {
+      return '<div class="maint-live-panel" data-live-injection-panel>' + header +
+        '<div class="maint-live-empty">当前窗口还没有注入记录。发送一条消息后，点「刷新实况」查看。</div></div>';
+    }
+    const selectedIdx = Math.max(0, Math.min(Number(state.liveInjectionTurnIndex) || 0, turns.length - 1));
+    const turn = turns[selectedIdx];
+    const prevTurn = turns[selectedIdx + 1] || null;
+    const kvSame = prevTurn?.system_prompt_sha256 && turn.system_prompt_sha256
+      ? prevTurn.system_prompt_sha256 === turn.system_prompt_sha256 : null;
+    const channelLabel = turn.channel === "group" || turn.scope_kind === "group" ? "群聊" : "私聊";
+    const turnTabs = '<div class="maint-live-turns" role="tablist" aria-label="选择最近轮次">' +
+      turns.map((item, idx) => {
+        const ch = item.channel === "group" || item.scope_kind === "group" ? "群聊" : "私聊";
+        const tag = ["最新一轮", "上一轮", "前两轮"][idx];
+        const main = item.perception_parts?.context || item.perception_parts?.scene;
+        const size = main ? "感知主块 " + number(main.chars) : "材料 " + number(item.total_chars);
+        return '<button type="button" class="maint-live-turn-btn' + (idx === selectedIdx ? ' is-active' : '') +
+          '" role="tab" aria-selected="' + (idx === selectedIdx) + '" data-live-injection-turn="' + idx + '">' +
+          '<strong>' + tag + '</strong>' +
+          '<small>' + escapeHtml(ch) + ' · ' + escapeHtml(formatLiveClock(item.recorded_at)) +
+          ' · ' + size + ' 字</small></button>';
+      }).join('') + '</div>';
+    const kvBadge = kvSame === true
+      ? '<span class="maint-live-kv is-ok" data-live-kv-status="stable">系统前缀与上一轮相同 · SHA-256 <code>' +
+        escapeHtml(turn.system_prompt_fingerprint || String(turn.system_prompt_sha256 || "").slice(0, 12)) + '</code></span>'
+      : kvSame === false
+        ? '<span class="maint-live-kv is-warn" data-live-kv-status="changed">系统前缀与上一轮不同 · SHA-256 <code>' +
+          escapeHtml(turn.system_prompt_fingerprint || String(turn.system_prompt_sha256 || "").slice(0, 12)) + '</code></span>'
+        : '<span class="maint-live-kv" data-live-kv-status="single">系统前缀指纹 · SHA-256 <code>' +
+          escapeHtml(turn.system_prompt_fingerprint || String(turn.system_prompt_sha256 || "").slice(0, 12)) + '</code></span>';
+    const staticZone = turn.zone_summary?.system_static || {chars: 0, estimated_tokens: 0, block_count: 0, share_pct: 0};
+    const dynamicZone = turn.zone_summary?.user_dynamic || {chars: 0, estimated_tokens: 0, block_count: 0, share_pct: 0};
+    const staticPct = Math.max(0, Math.min(100, Number(staticZone.share_pct) || 0));
+    const dynamicPct = Math.max(0, Math.min(100, Number(dynamicZone.share_pct) || 0));
+    const measured = [
+      ["context", "感知主块 · JSON"], ["scene", "感知主块 · 自然场景"],
+      ["external_scene", "附加场景"], ["temperature", "情绪提示"],
+    ].map(([key, label]) => {
+      const part = turn.perception_parts?.[key];
+      if (!part) return "";
+      return '<span>' + label + ' <strong>' + number(part.chars) + '</strong> 字 · ' +
+        number(part.utf8_bytes) + ' 字节（UTF-8）</span>';
+    }).join("");
+    const zoneBar = '<div class="maint-live-zone-card">' +
+      (measured ? '<div class="maint-live-summary-stats" data-live-perception-parts>' + measured + '</div>' : '') +
+      '<div class="maint-live-summary-row">' +
+      '<div class="maint-live-summary-stats">' +
+      '<span>场景 <strong>' + escapeHtml(channelLabel) + '</strong></span>' +
+      '<span>材料合计 <strong>' + number(turn.total_chars || 0) + '</strong> 字</span>' +
+      '<span>约 <strong>' + number(turn.total_estimated_tokens || 0) + '</strong> Token</span>' +
+      '<span>分块 <strong>' + number(turn.block_count || (turn.blocks || []).length) + '</strong> 个</span>' +
+      (turn.truncated_count ? '<span class="is-warn">触发截断 <strong>' + number(turn.truncated_count) + '</strong> 块</span>' : '') +
+      '</div>' + kvBadge + '</div>' +
+      '<div class="maint-live-zone-bar" role="img" aria-label="静态前缀占 ' + staticPct + '%，动态材料占 ' + dynamicPct + '%">' +
+      (staticPct > 0 ? '<span class="is-static" style="flex:' + staticPct + ' 0 0%"></span>' : '') +
+      (dynamicPct > 0 ? '<span class="is-dynamic" style="flex:' + dynamicPct + ' 0 0%"></span>' : '') +
+      '</div>' +
+      '<div class="maint-live-zone-legend">' +
+      '<span><i class="is-static" aria-hidden="true"></i>静态前缀（可缓存） <b>' + number(staticZone.chars) +
+      ' 字</b> · 约 ' + number(staticZone.estimated_tokens) + ' Token · ' + staticPct + '%（' + number(staticZone.block_count) + ' 块）</span>' +
+      '<span><i class="is-dynamic" aria-hidden="true"></i>动态材料 <b>' + number(dynamicZone.chars) +
+      ' 字</b> · 约 ' + number(dynamicZone.estimated_tokens) + ' Token · ' + dynamicPct + '%（' + number(dynamicZone.block_count) + ' 块）</span>' +
+      '</div></div>';
+    const blocks = Array.isArray(turn.blocks) ? turn.blocks : [];
+    const blockRows = blocks.length ? '<div class="maint-live-blocks">' + blocks.map(block => {
+      const jump = previewJumpAttrs(block.jump_target);
+      const zoneClass = block.zone === "system_static" ? "is-static" : "is-dynamic";
+      const zoneLabel = block.zone === "system_static" ? "静态前缀" : "动态材料";
+      const share = Math.max(0, Math.min(100, Number(block.share_pct) || 0));
+      const titleEl = (jump.isSystem || jump.isSetting)
+        ? '<button type="button" class="maint-text-action maint-live-block-title"' + jump.attrs +
+          ' title="点击前往对应配置项">' + escapeHtml(block.label || block.block_id) + '</button>'
+        : '<strong class="maint-live-block-title">' + escapeHtml(block.label || block.block_id) + '</strong>';
+      const jumpBtn = jump.isSystem
+        ? '<button type="button" class="maint-system-preview-edit"' + jump.attrs + '>去编辑提示词</button>'
+        : jump.isSetting
+          ? '<button type="button" class="maint-system-preview-edit"' + jump.attrs + '>去调配置</button>'
+          : '';
+      const truncBadge = block.truncated
+        ? '<span class="maint-live-trunc-pill" title="' + escapeHtml(block.truncation_reason || "触发预算截断") + '">' +
+          escapeHtml(block.truncation_reason || "已截断") + '</span>'
+        : '';
+      return '<article class="maint-live-block ' + zoneClass + '" data-live-block="' + escapeHtml(block.block_id || "") + '">' +
+        '<div class="maint-live-block-head">' +
+        '<span class="maint-live-zone-tag ' + zoneClass + '">' + escapeHtml(zoneLabel) + '</span>' +
+        titleEl + truncBadge +
+        '<span class="maint-live-block-metrics"><b>' + number(block.chars || 0) + ' 字</b> · 约 ' +
+        number(block.estimated_tokens || 0) + ' Token · ' + share + '%' +
+        (block.item_count != null ? ' · ' + number(block.item_count) + ' 项' : '') + '</span>' +
+        jumpBtn + '</div>' +
+        '<div class="maint-live-block-bar" aria-hidden="true"><span class="' + zoneClass + '" style="width:' +
+        Math.max(share > 0 ? 1.5 : 0, share) + '%"></span></div></article>';
+    }).join('') + '</div>' : '<div class="maint-live-empty">本轮未记录到注入分块。</div>';
+    return '<div class="maint-live-panel" data-live-injection-panel>' + header + turnTabs + zoneBar + blockRows + '</div>';
+  }
+
+  function renderContextBudgetsView(section) {
+    const budgetData = section?.context_budgets;
+    const modules = Array.isArray(budgetData?.modules) ? budgetData.modules : [];
+    if (!modules.length) {
+      return '<div class="maint-budget-overview" data-context-budgets-panel>' +
+        '<div class="maint-live-empty">当前接口暂未返回上下文预算总览，请点击「重新读取」刷新。</div></div>';
+    }
+    const clampedTotal = Number(budgetData.clamped_count) || 0;
+    const header = '<div class="maint-budget-overview-head">' +
+      '<div><strong>12 项背景模块预算总览（策略值 vs 安全硬上限）</strong>' +
+      '<p>你的设置与程序硬上限严格分离；超出安全上限或父级总预算时自动安全收敛为 <code>effective = min(你的设置, 安全上限)</code>。</p></div>' +
+      '<div class="maint-budget-overview-kpis">' +
+      '<span>模块 <strong>' + number(budgetData.module_count || modules.length) + '</strong> 个</span>' +
+      '<span>参数 <strong>' + number(budgetData.entry_count || 0) + '</strong> 项</span>' +
+      '<span' + (clampedTotal > 0 ? ' class="is-warn"' : '') + '>触发收敛 <strong>' + number(clampedTotal) + '</strong> 项</span>' +
+      '</div></div>';
+    const cards = '<div class="maint-budget-module-grid">' + modules.map(mod => {
+      const entries = Array.isArray(mod.entries) ? mod.entries : (Array.isArray(mod.items) ? mod.items : []);
+      const rows = entries.map(entry => {
+        const jump = previewJumpAttrs(entry.jump_target);
+        const unit = entry.unit || "";
+        const labelEl = (jump.isSystem || jump.isSetting)
+          ? '<button type="button" class="maint-text-action"' + jump.attrs + '>' + escapeHtml(entry.label) + '</button>'
+          : '<span>' + escapeHtml(entry.label) + '</span>';
+        const statusPill = entry.clamped
+          ? '<span class="maint-live-trunc-pill">' + escapeHtml(entry.clamp_reason_label || "已安全收敛") + '</span>'
+          : entry.effective === 0
+            ? '<span class="maint-budget-zero-pill">' + escapeHtml(
+                (entry.zero_semantics === "auto_band" || entry.zero_semantics === "band_default") ? "0=跟随强度默认"
+                  : entry.zero_semantics === "unlimited" ? "0=不限"
+                  : "0=停用") + '</span>'
+            : '';
+        return '<li class="maint-budget-entry' + (entry.clamped ? ' is-clamped' : '') + '" data-budget-field="' + escapeHtml(entry.field_id || entry.key) + '">' +
+          '<div class="maint-budget-entry-top">' + labelEl + statusPill + '</div>' +
+          '<div class="maint-budget-entry-nums">' +
+          '<span>你的设置 <b>' + number(entry.configured) + '</b> ' + escapeHtml(unit) + '</span>' +
+          '<span>安全上限 <b>' + number(entry.hard_cap) + '</b> ' + escapeHtml(unit) + '</span>' +
+          '<span class="is-effective">实际生效 <b>' + number(entry.effective) + '</b> ' + escapeHtml(unit) + '</span>' +
+          '</div></li>';
+      }).join('');
+      return '<article class="maint-budget-module-card' + (mod.clamped_count ? ' has-clamped' : '') + '" data-budget-module="' + escapeHtml(mod.module_id) + '">' +
+        '<header><div><h5>' + escapeHtml(mod.label) + '</h5><small>' + escapeHtml(mod.description || "") + '</small></div>' +
+        '<span class="maint-budget-scope-tag">' + escapeHtml(mod.scope_label || "") + '</span></header>' +
+        '<ul>' + rows + '</ul></article>';
+    }).join('') + '</div>';
+    return '<div class="maint-budget-overview" data-context-budgets-panel>' + header + cards + '</div>';
+  }
+
   function systemPromptPreview(section) {
     const scenes = section.prompt_preview;
-    if (!Array.isArray(scenes) || !scenes.length) return "";
+    const hasScenes = Array.isArray(scenes) && scenes.length > 0;
+    const hasBudgets = Boolean(Array.isArray(section?.context_budgets?.modules) && section.context_budgets.modules.length);
+    if (!hasScenes && !hasBudgets) return "";
+    const activeTab = ["scene", "live", "budgets"].includes(state.systemPromptPreviewTab)
+      ? state.systemPromptPreviewTab : "scene";
+    const liveCount = Array.isArray(state.liveInjection?.turns) ? state.liveInjection.turns.length : null;
+    const budgetModuleCount = section?.context_budgets?.module_count || section?.context_budgets?.modules?.length || 12;
+    const clampedCount = Number(section?.context_budgets?.clamped_count) || 0;
+    const modeTabs = '<div class="maint-preview-mode-tabs" role="tablist" aria-label="提示词透视模式">' +
+      '<button type="button" class="maint-preview-mode-tab' + (activeTab === "scene" ? ' is-active' : '') +
+      '" role="tab" aria-selected="' + (activeTab === "scene") + '" data-system-preview-tab="scene">' +
+      '<span>按场景配置预览</span></button>' +
+      '<button type="button" class="maint-preview-mode-tab' + (activeTab === "live" ? ' is-active' : '') +
+      '" role="tab" aria-selected="' + (activeTab === "live") + '" data-system-preview-tab="live">' +
+      '<span>最近 3 轮真实注入透视</span>' + (liveCount !== null ? '<b>' + number(liveCount) + '</b>' : '') + '</button>' +
+      '<button type="button" class="maint-preview-mode-tab' + (activeTab === "budgets" ? ' is-active' : '') +
+      '" role="tab" aria-selected="' + (activeTab === "budgets") + '" data-system-preview-tab="budgets">' +
+      '<span>' + number(budgetModuleCount) + ' 项上下文预算总览</span>' +
+      (clampedCount > 0 ? '<b class="is-warn">' + number(clampedCount) + ' 收敛</b>' : '') + '</button></div>';
+    if (activeTab === "live") {
+      return '<section class="maint-prompt-preview maint-system-preview" aria-label="提示词透视">' +
+        modeTabs + renderLiveInjectionView() + '</section>';
+    }
+    if (activeTab === "budgets") {
+      return '<section class="maint-prompt-preview maint-system-preview" aria-label="上下文预算总览">' +
+        modeTabs + renderContextBudgetsView(section) + '</section>';
+    }
+    if (!hasScenes) {
+      return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
+        modeTabs + '<div class="maint-prompt-list-state">当前角色暂无场景预览数据。</div></section>';
+    }
     const current = scenes.find(scene => scene.key === state.systemPromptScene) || scenes[0];
     const resolved = resolvePreviewBlocks(section, current);
     const totalChars = resolved.reduce((sum, item) => sum + (item.active && !item.isPlaceholder ? item.chars : 0), 0);
     const totalTokens = resolved.reduce((sum, item) => sum + (item.active && !item.isPlaceholder ? item.tokens : 0), 0);
     const customizedCount = resolved.filter(item => item.stateKind === "custom" || item.stateKind === "editing").length;
     const inactiveCount = resolved.filter(item => !item.active).length;
-    const visible = state.systemPromptActiveOnly ? resolved.filter(item => item.active) : resolved;
+    const slotCounts = {};
+    for (const item of resolved) {
+      if (item.active) slotCounts[item.slot] = (slotCounts[item.slot] || 0) + 1;
+    }
+    const presentSlots = PREVIEW_SLOT_ORDER.filter(slot => resolved.some(item => item.slot === slot));
+    const activeSlotFilter = presentSlots.includes(state.systemPromptSlotFilter) ? state.systemPromptSlotFilter : "all";
+    const visible = resolved.filter(item =>
+      (!state.systemPromptActiveOnly || item.active)
+      && (activeSlotFilter === "all" || item.slot === activeSlotFilter)
+    );
+    const purposeOptions = Array.isArray(current.purpose_guidance_options) ? current.purpose_guidance_options : [];
+    const selectedPurposeKey = state.systemPromptProactivePurpose || current.proactive_purpose || "chat";
+    const purposeSelector = purposeOptions.length
+      ? '<label class="maint-prompt-field maint-system-preview-purpose"><span><strong>预览联系目的</strong><small>切换契机核对本轮指导与节奏提示</small></span>' +
+        '<select data-system-preview-purpose>' + purposeOptions.map(opt => {
+          const modeTag = opt.mode === "off" ? " · 已关引导" : opt.mode === "custom" ? " · 自定义" : "";
+          return '<option value="' + escapeHtml(opt.key) + '"' + (opt.key === selectedPurposeKey ? ' selected' : '') + '>' +
+            escapeHtml(opt.label + " (" + opt.key + ")" + modeTag) + '</option>';
+        }).join('') + '</select></label>'
+      : '';
+    const slotFilters = presentSlots.length > 1
+      ? '<div class="maint-system-preview-slots" role="group" aria-label="按注入位置筛选">' +
+        '<button type="button" class="maint-system-preview-slot-btn' + (activeSlotFilter === "all" ? ' is-active' : '') +
+        '" data-system-preview-slot-filter="all" aria-pressed="' + (activeSlotFilter === "all") + '">全部槽位 <b>' +
+        number(resolved.filter(item => item.active).length) + '</b></button>' +
+        presentSlots.map(slot => '<button type="button" class="maint-system-preview-slot-btn' +
+          (activeSlotFilter === slot ? ' is-active' : '') + '" data-slot="' + escapeHtml(slot) +
+          '" data-system-preview-slot-filter="' + escapeHtml(slot) + '" aria-pressed="' + (activeSlotFilter === slot) + '">' +
+          escapeHtml(PREVIEW_SLOT_LABELS[slot] || slot) + ' <b>' + number(slotCounts[slot] || 0) + '</b></button>').join('') +
+        '</div>'
+      : '';
     const rows = visible.length ? visible.map(item => {
-      const {block, field, editing, text, active, isPlaceholder, stateKind, sourceLabel, rawChars, tokens, inactiveReason} = item;
-      const editTarget = block.edit_target || (block.key ? "system.prompts." + block.key : "");
+      const {block, field, editing, text, active, isPlaceholder, stateKind, sourceLabel,
+             slot, slotLabel, triggerCondition, sourceField, jumpTarget, rawChars, tokens, inactiveReason} = item;
+      const editTarget = sourceField || block.edit_target || (block.key ? "system.prompts." + block.key : "");
+      const isSettingJump = Boolean(!field && jumpTarget && jumpTarget.kind === "setting" && jumpTarget.group && jumpTarget.field);
+      const settingJumpAttrs = isSettingJump
+        ? ' data-preview-setting-jump data-jump-group="' + escapeHtml(jumpTarget.group) +
+          '" data-jump-section="' + escapeHtml(jumpTarget.section || "") +
+          '" data-jump-field="' + escapeHtml(jumpTarget.field) + '"'
+        : '';
+      const blockLabel = humanizePromptPreviewCopy(block.label);
       const heading = field
         ? '<button type="button" class="maint-text-action" data-system-prompt="' + escapeHtml(block.key) +
           '" data-system-preview-jump="' + escapeHtml(block.key) + '" title="点击跳转到 ' + escapeHtml(editTarget) + ' 编辑">' +
-          escapeHtml(block.label) + '</button>'
-        : '<strong>' + escapeHtml(block.label) + '</strong>';
-      const conditionText = inactiveReason || block.condition || "";
+          escapeHtml(blockLabel) + '</button>'
+        : isSettingJump
+          ? '<button type="button" class="maint-text-action"' + settingJumpAttrs +
+            ' title="点击前往 ' + escapeHtml(editTarget) + ' 调整设置">' + escapeHtml(blockLabel) + '</button>'
+          : '<strong>' + escapeHtml(blockLabel) + '</strong>';
+      const conditionText = humanizePromptPreviewCopy(inactiveReason || triggerCondition || block.condition || "");
       const metrics = isPlaceholder
-        ? '<span class="maint-system-preview-metric">动态占位</span>'
+        ? '<span class="maint-system-preview-metric">动态上下文</span>'
         : '<span class="maint-system-preview-metric"><b' + (editing ? ' data-system-preview-count' : '') + '>' +
           number(rawChars) + ' 字</b>' + (active ? ' · 约 <b' + (editing ? ' data-system-preview-tokens' : '') + '>' +
           number(tokens) + ' Token</b>' : '') + '</span>';
       const jumpHint = field
         ? '<button type="button" class="maint-system-preview-edit" data-system-prompt="' + escapeHtml(block.key) +
           '" data-system-preview-jump="' + escapeHtml(block.key) + '">去编辑 <code>' + escapeHtml(editTarget) + '</code></button>'
+        : isSettingJump
+          ? '<button type="button" class="maint-system-preview-edit"' + settingJumpAttrs +
+            '>去设置 <code>' + escapeHtml(editTarget) + '</code></button>'
+          : '';
+      const slotBadge = '<span class="maint-system-preview-slot" data-slot="' + escapeHtml(slot) + '">' + escapeHtml(slotLabel) + '</span>';
+      const triggerMeta = conditionText || sourceField
+        ? '<span class="maint-system-preview-trigger">' +
+          (conditionText ? '<small>' + escapeHtml(conditionText) + '</small>' : '') +
+          (sourceField ? '<code class="maint-system-preview-source-code">' + escapeHtml(sourceField) + '</code>' : '') +
+          '</span>'
         : '';
       return '<details class="maint-prompt-default maint-system-preview-block' + (active ? '' : ' is-inactive') + '"' +
-        (editing ? ' open' : '') + ' data-preview-state="' + escapeHtml(active ? stateKind : 'inactive') + '"><summary>' +
-        '<span class="maint-system-preview-head">' + heading +
+        (editing ? ' open' : '') + ' data-preview-slot="' + escapeHtml(slot) +
+        '" data-preview-state="' + escapeHtml(active ? stateKind : 'inactive') + '"><summary>' +
+        '<span class="maint-system-preview-head">' + slotBadge + heading +
         '<span class="maint-system-preview-pill" data-state="' + escapeHtml(active ? stateKind : 'inactive') + '"' +
         (editing ? ' data-system-preview-source' : '') + '>' + escapeHtml(sourceLabel) + '</span>' + metrics + '</span>' +
-        (conditionText ? '<small>' + escapeHtml(conditionText) + '</small>' : '') + '</summary>' +
-        '<div class="maint-prompt-subhead"><span>' + escapeHtml(sourceLabel) + (inactiveReason ? ' · ' + escapeHtml(inactiveReason) : '') +
+        triggerMeta + '</summary>' +
+        '<div class="maint-prompt-subhead"><span>' + escapeHtml(slotLabel) + ' · ' + escapeHtml(sourceLabel) +
+        (inactiveReason ? ' · ' + escapeHtml(inactiveReason) : '') +
         '</span>' + jumpHint + '</div><pre' + (editing ? ' data-system-preview-draft' : '') + '>' +
-        escapeHtml(text || "此段已停用") + '</pre></details>';
-    }).join('') : '<div class="maint-prompt-list-state">当前场景没有生效段落。</div>';
+        escapeHtml(text || inactiveReason || "此段已停用") + '</pre></details>';
+    }).join('') : '<div class="maint-prompt-list-state">当前筛选下没有匹配的预览段落。</div>';
     return '<section class="maint-prompt-preview maint-system-preview" aria-label="按场景预览">' +
-      '<label class="maint-prompt-field"><span><strong>按场景预览（角色实况）</strong><small>按当前角色生效配置计算字数与 Token，点击段落名直接跳回编辑框</small></span>' +
+      modeTabs +
+      '<div class="maint-system-preview-controls">' +
+      '<label class="maint-prompt-field"><span><strong>按场景预览（角色实况）</strong><small>标注注入位置、触发条件与来源设置，点击段落直接跳往对应配置</small></span>' +
       '<select data-system-prompt-scene>' + scenes.map(scene => '<option value="' + escapeHtml(scene.key) + '"' +
         (scene === current ? ' selected' : '') + '>' + escapeHtml(scene.label) + '</option>').join('') + '</select></label>' +
+      purposeSelector + '</div>' +
+      slotFilters +
       '<div class="maint-system-preview-bar"><div class="maint-system-preview-stats">' +
       '<span>生效 <strong data-system-preview-total-chars>' + number(totalChars) + '</strong> 字</span>' +
       '<span>约 <strong data-system-preview-total-tokens>' + number(totalTokens) + '</strong> Token</span>' +
       '<span>已修改 <strong>' + number(customizedCount) + '</strong> 段</span>' +
       '<span>未生效 <strong>' + number(inactiveCount) + '</strong> 段</span></div>' +
+      '<div class="maint-system-preview-bar-actions">' +
+      '<button type="button" class="maint-text-action" data-system-prompt-reload>刷新实况</button>' +
       '<label class="maint-system-preview-filter"><input type="checkbox" data-system-preview-active-only' +
-      (state.systemPromptActiveOnly ? ' checked' : '') + '><span>仅看生效段落</span></label></div>' +
+      (state.systemPromptActiveOnly ? ' checked' : '') + '><span>仅看生效段落</span></label></div></div>' +
       rows + '</section>';
   }
 
-  function configEndpoint() {
+  function configEndpoint({windowScoped = false} = {}) {
     const role = window.CompanionProduct?.role?.();
     /* Older inventories exposed only config_api, and a group-only role used to
        have none. role_config_api is the role-owned fallback for exactly that
        case; prefer the target-scoped route when both exist. */
-    const endpoint = role?.config_api || role?.role_config_api;
+    const endpoint = (windowScoped ? role?.role_config_api : null) || role?.config_api || role?.role_config_api;
     /* Single-host exposes the installation route `/config`; a multi-host role
        exposes `/targets/<id>/roles/<hash>/config`. Both end in `/config`, so do
        not require the single-host prefix literally. */
@@ -1339,8 +1724,13 @@ window.CompanionMaintenancePage = (() => {
     return endpoint;
   }
 
-  function configPath() {
-    return configEndpoint().slice("/astrbot_plugin_private_companion".length);
+  function configPath(options) {
+    const endpoint = configEndpoint(options);
+    const product = window.CompanionProduct;
+    const relative = typeof product?.relative === "function"
+      ? product.relative(endpoint)
+      : endpoint.slice("/astrbot_plugin_private_companion/".length);
+    return String(relative || "").replace(/^\/+/, "");
   }
 
   async function configRequest(method, suffix = "", body = null, query = null) {
@@ -1349,19 +1739,47 @@ window.CompanionMaintenancePage = (() => {
        as the bridge.  configEndpoint() is the absolute catalog value, so it
        must be shortened before it reaches product.request; otherwise the host
        receives the plugin name twice and rejects it. */
-    const path = configPath();
+    const path = configPath({windowScoped: suffix === "/live-injection"});
+    const cleanSuffix = suffix ? "/" + String(suffix).replace(/^\/+/, "") : "";
     if (typeof product?.request === "function") {
       return method === "GET"
-        ? product.request("GET", path, query || undefined)
-        : product.request("POST", path + suffix, body || {});
+        ? product.request("GET", path + cleanSuffix, query || undefined)
+        : product.request("POST", path + cleanSuffix, body || {});
     }
+    const httpPath = "/" + path + cleanSuffix;
     if (method === "GET") {
       const queryText = Object.entries(query || {})
         .map(([key, value]) => encodeURIComponent(key) + "=" + encodeURIComponent(String(value)))
         .join("&");
-      return api("GET", path + (queryText ? "?" + queryText : ""));
+      return api("GET", httpPath + (queryText ? "?" + queryText : ""));
     }
-    return api("POST", path + suffix, body || {});
+    return api("POST", httpPath, body || {});
+  }
+
+  async function loadLiveInjection() {
+    if (!state || state.liveInjectionLoading) return;
+    const current = state;
+    const ticket = generation;
+    current.liveInjectionLoading = true;
+    current.liveInjectionError = "";
+    render();
+    try {
+      const data = await configRequest("GET", "/live-injection");
+      if (ticket !== generation || state !== current) return;
+      if (!data || !Array.isArray(data.turns)) {
+        throw new Error("实况注入快照格式异常。");
+      }
+      current.liveInjection = data;
+      current.liveInjectionTurnIndex = 0;
+    } catch (error) {
+      if (ticket !== generation || state !== current) return;
+      current.liveInjectionError = error?.code ? routeError(error.code) : (error?.message || "读取最近 3 轮真实注入失败。");
+    } finally {
+      if (ticket === generation && state === current) {
+        current.liveInjectionLoading = false;
+        render();
+      }
+    }
   }
 
   function systemPromptSection() {
@@ -1416,6 +1834,33 @@ window.CompanionMaintenancePage = (() => {
 
   function systemPromptDirty() {
     return Boolean(state?.systemPrompts && state.systemPromptDraft !== state.systemPromptInitial);
+  }
+
+  function selectSystemPrompt(key, {focus = false} = {}) {
+    if (!state || state.systemPromptSaving || !systemPromptEntries().some(entry => entry.key === key)) return false;
+    if (key !== state.systemPromptKey) {
+      if (systemPromptDirty()) {
+        state.systemPromptMessage = "当前提示词有未保存更改，请先保存或恢复默认。";
+        state.systemPromptMessageKind = "warn";
+        render();
+        if (focus) root?.querySelector?.("[data-system-prompt-draft]")?.focus?.();
+        return false;
+      }
+      loadSystemPromptDraft(key);
+      render();
+    }
+    if (focus) {
+      const draft = root?.querySelector?.("[data-system-prompt-draft]");
+      const motion = typeof document !== "undefined" ? document.documentElement?.dataset?.motion : "";
+      const reduced = motion === "off" || motion === "low"
+        || Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+      root?.querySelector?.(".maint-prompt-editor")?.scrollIntoView?.({
+        behavior: reduced ? "instant" : "smooth",
+        block: "start",
+      });
+      draft?.focus?.();
+    }
+    return true;
   }
 
   function systemPromptOperationKey() {
@@ -1491,44 +1936,62 @@ window.CompanionMaintenancePage = (() => {
     const overLimit = state.systemPromptDraft.length > SYSTEM_PROMPT_LIMIT;
     const disabled = entry.optional && typeof value === "string" && !value.trim();
     const message = state.systemPromptMessage || (dirty ? "有未保存更改" : disabled ? "此段已停用" : customized ? "当前角色使用自定义规则" : "使用内置默认");
-    const messageKind = state.systemPromptMessageKind || (dirty ? "dirty" : customized ? "custom" : "ok");
+    const messageKind = state.systemPromptMessageKind || (dirty ? "dirty" : disabled ? "disabled" : customized ? "custom" : "ok");
     const available = systemPromptEntries();
     const groups = [...new Set(available.map(item => item.group))];
     const catalog = groups.map(group => {
       const items = available.filter(item => item.group === group);
-      return '<div class="maint-prompt-group-label">' + escapeHtml(group) + '</div>' +
+      return '<div class="maint-prompt-group-block"><div class="maint-prompt-group-label">' + escapeHtml(group) + '</div><div class="maint-prompt-group-items">' +
         items.map(item => {
           const itemValue = section.settings?.[item.key];
           const itemDefault = section.fields?.[item.key]?.default;
           const changed = typeof itemValue === "string" && itemValue !== String(itemDefault || "");
           const stopped = item.optional && typeof itemValue === "string" && !itemValue.trim();
+          const itemState = stopped ? 'disabled' : changed ? 'custom' : 'default';
+          const itemStateLabel = stopped ? '已停用' : changed ? '已自定义' : '默认';
           return '<button type="button" class="maint-prompt-task' +
             (item.key === entry.key ? ' is-active' : '') + '" data-system-prompt="' + escapeHtml(item.key) +
             '" aria-pressed="' + (item.key === entry.key) + '"' + (state.systemPromptSaving ? ' disabled' : '') + '>' +
             '<span class="maint-prompt-task-copy"><strong>' + escapeHtml(item.label) + '</strong><small>' +
             escapeHtml(item.description) + '</small><code>system.prompts.' + escapeHtml(item.key) + '</code></span>' +
-            '<span class="maint-prompt-task-state" data-state="' + (changed ? 'custom' : 'default') + '"><i aria-hidden="true"></i><small>' +
-            (stopped ? '已停用' : changed ? '已修改' : '默认') + '</small></span></button>';
-        }).join('');
+            '<span class="maint-prompt-task-state" data-state="' + itemState + '"><i aria-hidden="true"></i><small>' +
+            itemStateLabel + '</small></span></button>';
+        }).join('') + '</div></div>';
     }).join('');
     const defaultText = String(field.default || "");
+    const lockedProtocol = String(entry.locked_protocol || field?.prompt?.locked_protocol || "").trim();
+    const dualZoneBanner = lockedProtocol
+      ? '<div class="maint-dual-zone-banner" role="note">' +
+        '<span><strong>双区物理隔离保护</strong>：上方风格区可自由修改或停用，下方输出协议区由程序只读锁定，防止误改关键协议字段。</span>' +
+        '<span class="maint-dual-zone-pills"><span class="maint-zone-pill is-editable">一区 · 风格可编辑</span>' +
+        '<span class="maint-zone-pill is-locked">二区 · 协议只读锁定</span></span></div>'
+      : '';
+    const lockedProtocolBox = lockedProtocol
+      ? '<section class="maint-dual-zone-locked" aria-label="程序锁定输出协议只读区">' +
+        '<div class="maint-dual-zone-locked-head"><strong>二区 · 程序锁定输出协议（只读）</strong>' +
+        '<small>由运行代码自动附加 · 无法编辑 · 保障解析稳定</small></div>' +
+        '<pre class="maint-dual-zone-locked-body" data-dual-zone-locked-protocol>' + escapeHtml(lockedProtocol) + '</pre></section>'
+      : '';
     const canSave = dirty && !state.systemPromptSaving && !overLimit && Boolean(state.systemPromptToken);
     const canReset = !state.systemPromptSaving && (customized || dirty) && Boolean(state.systemPromptToken);
     return '<section class="maint-prompt-section" aria-labelledby="maint-system-prompt-heading">' +
-      '<div class="maint-panel-heading"><div><h3 id="maint-system-prompt-heading">固定规则与默认值</h3>' +
-      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色</p></div>' +
-      '<div class="maint-prompt-summary"><button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
+      '<div class="maint-panel-heading"><div><h3 id="maint-system-prompt-heading">固定规则与双区提示词</h3>' +
+      '<p class="maint-scope-note"><i data-lucide="shield-check"></i>当前角色 · 共 ' + available.length + ' 项（100% 真实生效）</p></div>' +
+      '<div class="maint-prompt-summary"><a class="maint-text-action" href="#manage/maintenance/soul-sandbox">打开灵性对比沙盒</a>' +
+      '<button type="button" class="maint-text-action" data-system-prompt-reload>重新读取</button></div></div>' +
       '<div class="maint-system-risk" role="note"><i data-lucide="triangle-alert"></i><div><strong>修改风险</strong>' +
       '<p>' + escapeHtml(entry.risk) + '</p></div></div>' +
+      dualZoneBanner +
       '<div class="maint-prompt-workspace"><aside class="maint-prompt-catalog" aria-label="系统提示词目录">' +
       '<nav class="maint-prompt-groups" aria-label="系统提示词分组">' + catalog + '</nav></aside>' +
       '<section class="maint-prompt-editor" aria-label="系统提示词编辑器">' +
       '<div class="maint-prompt-editor-head"><div class="maint-prompt-task-identity"><div class="maint-prompt-task-meta"><span>' +
-      escapeHtml(entry.group) + '</span><code>system.prompts.' + escapeHtml(entry.key) + '</code></div><h4>' +
+      escapeHtml(entry.group) + '</span><code>system.prompts.' + escapeHtml(entry.key) + '</code>' +
+      (lockedProtocol ? '<span class="maint-zone-pill is-locked">双区保护</span>' : '') + '</div><h4>' +
       escapeHtml(entry.label) + '</h4><p>' + escapeHtml(entry.description) + '</p></div>' +
-      '<span class="maint-prompt-badge" data-state="' + (customized ? 'custom' : 'default') + '"><i data-lucide="' +
-      (customized ? 'circle-check' : 'circle-dot') + '"></i><span>' + (disabled ? '已停用' : customized ? '已修改' : '内置默认') + '</span></span></div>' +
-      '<label class="maint-prompt-field"><span><strong>系统提示词正文</strong><small>最多 ' + SYSTEM_PROMPT_LIMIT +
+      '<span class="maint-prompt-badge" data-state="' + (disabled ? 'disabled' : customized ? 'custom' : 'default') + '"><i data-lucide="' +
+      (disabled ? 'circle-minus' : customized ? 'circle-check' : 'circle-dot') + '"></i><span>' + (disabled ? '已停用' : customized ? '已自定义' : '内置默认') + '</span></span></div>' +
+      '<label class="maint-prompt-field"><span><strong>' + (lockedProtocol ? '一区 · 可自定义风格与语感正文' : '系统提示词正文') + '</strong><small>最多 ' + SYSTEM_PROMPT_LIMIT +
       (entry.optional ? ' 字 · 留空保存会停用此段' : ' 字 · 留空保存等于恢复默认') + '</small></span>' +
       '<textarea data-system-prompt-draft rows="12" maxlength="' + SYSTEM_PROMPT_LIMIT + '" spellcheck="false"' +
       (state.systemPromptSaving ? ' disabled' : '') + '>' + escapeHtml(state.systemPromptDraft) + '</textarea></label>' +
@@ -1540,6 +2003,7 @@ window.CompanionMaintenancePage = (() => {
         (state.systemPromptSaving ? 'disabled' : '') + '><i data-lucide="circle-minus"></i><span>停用此段</span></button>' : '') +
       '<button type="button" class="maint-prompt-primary" data-system-prompt-save ' + (canSave ? '' : 'disabled') + '><i data-lucide="save"></i><span>' +
       (state.systemPromptSaving ? '正在保存' : '保存提示词') + '</span></button></div></div>' +
+      lockedProtocolBox +
       '<details class="maint-prompt-default"><summary>查看内置默认文本</summary><section class="maint-prompt-preview" aria-label="系统提示词内置默认">' +
       '<div class="maint-prompt-subhead"><strong>内置默认</strong><span>代码内置 · 恢复默认时使用</span></div><pre>' + escapeHtml(defaultText) + '</pre></section></details>' +
       systemPromptPreview(section) + '</section></div></section>';
@@ -1916,12 +2380,16 @@ window.CompanionMaintenancePage = (() => {
       '</tbody></table></div>';
   }
 
-  function recentRows(data) {
+  function recentRows(data, options = {}) {
     const rows = Array.isArray(data.recent) ? data.recent : [];
-    if (state.period === "total") return rows;
-    if (state.period === "date") return rows.filter(row => String(row.at || "").slice(0, 10) === selectedDay(data));
+    const period = options.period || state.period;
+    if (period === "all" || period === "total") return rows;
+    if (period === "date") {
+      const targetDay = options.day || selectedDay(data);
+      return rows.filter(row => String(row.at || "").slice(0, 10) === targetDay);
+    }
     const today = localDay(data.generated_at);
-    const days = state.period === "7d" ? 7 : state.period === "30d" ? 30 : 1;
+    const days = period === "7d" ? 7 : period === "30d" ? 30 : 1;
     const start = new Date(today + "T00:00:00");
     start.setDate(start.getDate() - days + 1);
     const startDay = localDay(start);
@@ -1932,7 +2400,10 @@ window.CompanionMaintenancePage = (() => {
   }
 
   function matchingRecent(data) {
-    let rows = recentRows(data);
+    let rows = recentRows(data, {
+      period: state.recentPeriod || "all",
+      day: state.recentDate || localDay(data.generated_at),
+    });
     if (state.traceFilter?.kind === "providers") rows = rows.filter(row => row.provider === state.traceFilter.key);
     if (state.traceFilter?.kind === "tasks") rows = rows.filter(row => row.kind === state.traceFilter.key);
     if (state.callFilter === "failed") rows = rows.filter(row => row.failure);
@@ -1940,7 +2411,7 @@ window.CompanionMaintenancePage = (() => {
     if (state.callFilter === "cache-low") rows = rows.filter(row => row.cache_hit_rate != null && Number(row.input_tokens) >= 1000 && Number(row.cache_hit_rate) < 20);
     if (state.callQuery) {
       const query = state.callQuery.trim().toLocaleLowerCase();
-      rows = rows.filter(row => (String(row.provider || "") + " " + taskName(row.kind) + " " + failureName(row.failure) + " " + String(row.failure || "") + " " + String(row.at || ""))
+      rows = rows.filter(row => (String(row.provider || "") + " " + taskName(row.kind) + " " + failureName(row.failure) + " " + failureBadgeText(row) + " " + String(row.failure || "") + " " + String(row.at || ""))
         .toLocaleLowerCase().includes(query));
     }
     if (state.selectedHour) rows = rows.filter(row => String(row.at || "").slice(0, 13) === state.selectedHour);
@@ -1959,7 +2430,7 @@ window.CompanionMaintenancePage = (() => {
       const cache = row.cached_input_tokens != null && row.input_tokens != null
         ? "缓存命中 " + number(row.cached_input_tokens) + " · " + (row.cache_hit_rate == null ? "无可计算比例" : row.cache_hit_rate + "%")
         : row.cache_creation_tokens != null ? "缓存写入 " + number(row.cache_creation_tokens) + " · 命中字段不完整" : "Provider 未报告缓存用量";
-      const failure = row.failure ? '<span class="maint-call-failure">' + escapeHtml(failureName(row.failure)) + "</span>" : "";
+      const failure = row.failure ? '<span class="maint-call-failure">' + escapeHtml(failureBadgeText(row)) + "</span>" : "";
       const diagnostic = row.response_diagnostics;
       const states = {not_received: "未收到完整响应", raw_observed: "原始响应已取得", native_parsed: "宿主已解析",
         native_rejected: "宿主解析失败", stream_rejected: "流式校验失败", contract_rejected: "回复格式校验失败",
@@ -1990,6 +2461,16 @@ window.CompanionMaintenancePage = (() => {
     }).join("") + "</div>";
   }
 
+  function providerSupportsTask(task, provider) {
+    if (!provider) return false;
+    const caps = Array.isArray(provider.capabilities) ? provider.capabilities : [];
+    const required = Array.isArray(task?.capabilities) ? task.capabilities : [];
+    if (required.every(capability => caps.includes(capability))) return true;
+    return task?.kind === "conversation.video_narration"
+      && provider.supports_video_relay === true
+      && caps.includes("text");
+  }
+
   function diagnosticItems(data, stats) {
     const items = [];
     const add = (severity, category, title, detail, action) => items.push({severity, category, title, detail, action: action || ""});
@@ -2010,12 +2491,20 @@ window.CompanionMaintenancePage = (() => {
       for (const task of modelStatus.tasks) {
         const primary = task.fields?.provider?.value || "";
         const fallback = task.fields?.fallback?.value || "";
-        const required = Array.isArray(task.capabilities) ? task.capabilities : [];
         const primaryModel = byId.get(primary);
         const title = taskName(task.kind) + "路由";
-        if (!primary) add("warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "没有主 Provider", "请检查下方模型任务配置中的主路由。", "route");
+        const optionalVideo = task.kind === "conversation.video_narration";
+        const hasCapableProvider = providers.some(item => providerSupportsTask(task, item));
+        const compatible = providerSupportsTask(task, primaryModel);
+        if (optionalVideo && (!primary || !primaryModel || !compatible) && !hasCapableProvider) {
+          add("info", "tasks", taskName(task.kind) + "已自动跳过",
+            "当前未配置支持视频理解的模型；无视频模型时自动跳过该可选任务，不影响日常聊天与测试。", "route");
+          continue;
+        }
+        if (!primary) add(optionalVideo ? "info" : "warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "没有主 Provider",
+          optionalVideo ? "可选任务：未配置视频模型时自动跳过，不影响日常聊天与测试。" : "请检查下方模型任务配置中的主路由。", "route");
         else if (!primaryModel) add("warn", task.kind === "conversation.reply" ? "model" : "tasks", title + "的 Provider 不可用", primary + " 未出现在当前 V2 模型路由中。", "route");
-        else if (!required.every(capability => (primaryModel.capabilities || []).includes(capability))) {
+        else if (!compatible) {
           add("error", task.kind === "conversation.reply" ? "model" : "tasks", title + "能力不匹配", primary + " 缺少此任务要求的能力。", "route");
         }
         const outputLimit = Number(task.fields?.max_output_tokens?.value) || 0;
@@ -2278,7 +2767,7 @@ window.CompanionMaintenancePage = (() => {
     const events = [];
     for (const row of recentRows(data)) {
       const rowCategory = row.kind === "conversation.reply" ? "model" : "tasks";
-      if (row.failure) events.push({severity: "error", category: rowCategory, title: failureName(row.failure), row});
+      if (row.failure) events.push({severity: "error", category: rowCategory, title: failureBadgeText(row), row});
       else if (row.state === "unknown" || row.tokens == null) events.push({severity: "warn", category: rowCategory, title: "用量或结果未确认", row});
       else if (["reserved", "dispatched"].includes(row.state)) events.push({severity: "warn", category: rowCategory, title: "调用尚未收束", row});
       if (row.cache_hit_rate != null && Number(row.input_tokens) >= 1000 && Number(row.cache_hit_rate) < 20) {
@@ -2430,15 +2919,18 @@ window.CompanionMaintenancePage = (() => {
       const fallback = String(task.fields?.fallback?.value || "");
       const route = providers.get(primary);
       const required = Array.isArray(task.capabilities) ? task.capabilities : [];
-      const compatible = route && required.every(capability => (route.capabilities || []).includes(capability));
+      const optionalVideo = task.kind === "conversation.video_narration";
+      const compatible = providerSupportsTask(task, route);
+      const hasCapableProvider = Array.from(providers.values()).some(item => providerSupportsTask(task, item));
       const outputLimit = Number(task.fields?.max_output_tokens?.value) || 0;
       /* A registry default never fails the route: routing clamps it to the
          Provider at send time. Only an explicitly saved value can be too big. */
       const limitDefault = task.fields?.max_output_tokens?.source === "default";
       const outputFits = !route || !outputLimit || limitDefault
         || outputLimit <= Number(route.max_output_tokens || 0);
-      const result = !primary || !route ? "warn" : !compatible || !outputFits ? "error" : "ok";
-      const label = result === "ok" ? "路由正常" : result === "error" ? "能力或上限不匹配" : "Provider 不可用";
+      const optionalVideoSkipped = optionalVideo && (!primary || !route || !compatible) && !hasCapableProvider;
+      const result = optionalVideoSkipped ? "info" : (!primary || !route ? "warn" : !compatible || !outputFits ? "error" : "ok");
+      const label = optionalVideoSkipped ? "可选 · 自动跳过" : (result === "ok" ? "路由正常" : result === "error" ? "能力或上限不匹配" : "Provider 不可用");
       const routeText = primary ? primary + (fallback ? " · 备用 " + fallback : " · 无备用") : "未设置主 Provider";
       const meta = [required.join(" + ") || "无额外能力", task.application_state || "应用状态未知"].join(" · ");
       return fmt('<article data-state="{{0}}"><div><strong>{{1}}</strong><small>{{2}} · {{3}}</small></div><span>{{4}}</span></article>',
@@ -3966,7 +4458,8 @@ window.CompanionMaintenancePage = (() => {
         queued: "排队中", running: "执行中", succeeded: "完成", failed: "失败", skipped: "跳过", unknown: "结果未知", started: "执行中", returned: "已返回",
       };
       const callFailureLabels = {
-        provider_request_failed: "Provider 请求失败", provider_wait_timed_out: "Provider 等待超时",
+        provider_request_failed: "Provider 请求失败", provider_wait_timed_out: "等待超时",
+        provider_refused: "模型拒答",
         native_response_parse_failed: "宿主响应解析失败", response_contract_rejected: "响应校验未通过",
         request_preparation_failed: "请求准备失败", provider_recheck_failed: "Provider 状态复核失败",
         role_recheck_failed: "角色状态复核失败", provider_wait_interrupted: "Provider 等待中断",
@@ -3978,8 +4471,18 @@ window.CompanionMaintenancePage = (() => {
         validated: "回复已通过校验", tools: "工具请求已通过校验", captured: "已交给记忆解析", refusal: "模型拒绝",
       };
       const callDetails = [];
-      const preparationLabels = {context_build: "素材准备", request_authorization: "请求授权", prompt_injection: "提示词注入",
-        tool_injection: "工具注入", send_tool_injection: "发送工具注入"};
+      const preparationLabels = {
+        context_build: "素材准备",
+        request_authorization: "请求授权",
+        prompt_injection: "提示词注入",
+        parallel_prefetch: "并行预取",
+        tool_injection: "工具注入",
+        passive_cadence: "对话节奏检测",
+        group_turn_notes: "群聊轮次语境",
+        send_tool_injection: "发送工具注入",
+        perception_injection: "感知信息注入",
+        telemetry_capture: "遥测快照采集",
+      };
       (Array.isArray(trace.preparation_steps) ? trace.preparation_steps : []).forEach(step => {
         callDetails.push({at: step.started_at, kind: "preparation", label: "插件准备 · " + (preparationLabels[step.name] || "准备阶段"),
           state: step.state, elapsed: step.elapsed_ms});
@@ -4177,7 +4680,7 @@ window.CompanionMaintenancePage = (() => {
         '<option value="' + value + '"' + (state.logLevel === value ? " selected" : "") + '>' + label + '</option>').join("") + '</select>' +
       '<input type="search" data-log-query aria-label="搜索日志" placeholder="搜索消息或 logger" value="' + escapeHtml(state.logQuery) + '">' +
       '<button type="button" class="maint-text-action" data-log-search>搜索</button>' +
-      '<button type="button" class="maint-refresh" data-log-refresh ' + (state.logsLoading ? "disabled" : "") + '><i data-lucide="refresh-cw"></i><span>' + (state.logsLoading ? "读取中" : "刷新") + '</span></button></div>';
+      '<button type="button" class="maint-refresh" data-log-refresh aria-label="刷新最近日志" ' + (state.logsLoading ? "disabled" : "") + '><i data-lucide="refresh-cw"></i><span>' + (state.logsLoading ? "读取中" : "刷新") + '</span></button></div>';
     const body = state.logsError ? '<div class="maint-error" role="alert"><i data-lucide="cloud-off"></i><div><strong>日志暂不可用</strong><p>' + escapeHtml(state.logsError) + '</p></div></div>'
       : !records.length ? '<div class="maint-log-empty">当前筛选下没有日志。插件运行后再刷新即可看到最近记录。</div>'
         : '<div class="maint-log-list" role="log">' + records.map(row =>
@@ -4218,6 +4721,11 @@ window.CompanionMaintenancePage = (() => {
     }
   }
 
+  function hydrateMaintIcons() {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const nodes = [...(root?.querySelectorAll?.("[data-lucide]:not(svg)") || [])];
+    window.lucide.createIcons({ nodes, root: { querySelectorAll: s => (s === "[data-lucide]" ? nodes : []) }, attrs: { "aria-hidden": "true" } });
+  }
   function render() {
     if (!root || !state) return;
     const samples = root.querySelectorAll?.("details[data-reply-sample]");
@@ -4227,7 +4735,7 @@ window.CompanionMaintenancePage = (() => {
       root.innerHTML = '<div class="maint-loading" data-maint-waiting role="status"><span class="maint-loading-mark"><i data-lucide="activity"></i></span><div class="maint-source-copy"><strong>' +
         escapeHtml(state.readiness.title || "正在连接角色与会话目录") + '</strong><small>' +
         escapeHtml(state.readiness.detail || "等待宿主完成角色目录读取后自动加载维护面板…") + '</small></div><span class="maint-loading-line"></span></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.readiness?.kind === "group_only") {
@@ -4239,7 +4747,7 @@ window.CompanionMaintenancePage = (() => {
         '<div class="maint-source-boundary"><span><i data-lucide="shield-check"></i>群聊窗口运行不受影响</span><span><i data-lucide="layers-3"></i>群聊模型与任务配置可在「模型与连接」查看</span></div>' +
         '<button type="button" class="maint-source-return" data-go="manage" data-manage="host"><i data-lucide="settings-2"></i><span>前往账号与会话</span></button> ' +
         '<button type="button" class="maint-source-return" data-refresh><i data-lucide="refresh-cw"></i><span>重新检查</span></button></div></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.readiness?.kind === "waiting_hint") {
@@ -4248,17 +4756,17 @@ window.CompanionMaintenancePage = (() => {
         escapeHtml(state.readiness.detail || "请先完成账号与会话连接后再读取维护面板。") + '</p>' +
         '<button type="button" class="maint-source-return" data-workspace-retry data-refresh><i data-lucide="refresh-cw"></i><span>重新读取</span></button> ' +
         '<button type="button" class="maint-source-return" data-go="manage" data-manage="host"><i data-lucide="settings-2"></i><span>前往账号与会话</span></button></div></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.loading) {
       root.innerHTML = '<div class="maint-loading"><span class="maint-loading-mark"><i data-lucide="activity"></i></span><strong>正在读取角色账本与运行快照</strong><span class="maint-loading-line"></span></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     if (!state.data && state.error) {
       root.innerHTML = '<div class="maint-error" role="alert"><i data-lucide="cloud-off"></i><div><strong>维护面板暂时离线</strong><p>' + escapeHtml(state.error) + '</p></div><button class="maint-probe-button" type="button" data-refresh>重新读取</button></div>';
-      window.lucide?.createIcons?.();
+      hydrateMaintIcons();
       return;
     }
     const roleData = state.data || {};
@@ -4303,7 +4811,11 @@ window.CompanionMaintenancePage = (() => {
       ["logs", "日志"],
     ];
     const navMarkup = '<nav class="maint-subnav" aria-label="治理与维护二级导航">' + navItems.map(item =>
-      '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") + '</nav>';
+      '<button type="button" data-maint-nav="' + item[0] + '" aria-current="' + (state.activeMaintenanceNav === item[0] ? "page" : "false") + '">' + item[1] + '</button>').join("") +
+      '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="delivery-audit">投递账本</button>' +
+      '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="soul-sandbox">灵性沙盒</button>' +
+      '<button type="button" data-go="manage" data-manage="maintenance" data-manage-subtab="context-editor">上下文编辑器</button>' +
+      '</nav>';
     const boardTitles = {overview: "Token 管理", diagnostics: "运行排障", cache: "缓存诊断", efficiency: "近期回复效率",
       recent: "最近调用", prompts: "任务提示词", "system-prompts": "系统提示词", logs: "最近日志"};
     const boardDescriptions = {efficiency: "近 7 日 · 核心发送耗时与历史投递耗时",
@@ -4334,7 +4846,9 @@ window.CompanionMaintenancePage = (() => {
       '<section class="maint-view" data-maint-view="efficiency"' + (state.activeMaintenanceNav === "efficiency" ? "" : " hidden") + '>' +
       replyEfficiencyMarkup(roleData.reply_efficiency) + '</section>' +
       '<section class="maint-view" data-maint-view="recent"' + (state.activeMaintenanceNav === "recent" ? "" : " hidden") + '><section class="maint-recent-panel" id="maint-recent" aria-labelledby="maint-recent-heading"><div class="maint-panel-heading"><div><span class="maint-eyebrow">追踪 / 03</span><h3 id="maint-recent-heading">最近调用</h3></div><div class="maint-trace-controls"><span class="maint-recent-count">' +
-      escapeHtml(recentSourceLabel) + ' · ' + number(recentMatches.length) + ' / ' + number(recentData?.recent?.length || 0) + ' 条</span><input type="search" data-call-search aria-label="搜索 Provider、任务、失败类型或日期" placeholder="筛 Provider / 任务 / 失败" value="' + escapeHtml(state.callQuery) + '"><select data-call-filter aria-label="筛选最近调用"><option value="all" ' + (state.callFilter === "all" ? "selected" : "") + '>全部记录</option><option value="failed" ' + (state.callFilter === "failed" ? "selected" : "") +
+      escapeHtml(recentSourceLabel) + ' · ' + number(recentMatches.length) + ' / ' + number(recentData?.recent?.length || 0) + ' 条</span><select data-recent-period aria-label="最近调用时间范围"><option value="all" ' + ((state.recentPeriod || "all") === "all" ? "selected" : "") + '>全部最近 80 条</option><option value="today" ' + (state.recentPeriod === "today" ? "selected" : "") + '>今日</option><option value="7d" ' + (state.recentPeriod === "7d" ? "selected" : "") + '>近 7 日</option><option value="date" ' + (state.recentPeriod === "date" ? "selected" : "") + '>按日期</option></select>' +
+      (state.recentPeriod === "date" ? '<input type="date" data-recent-date aria-label="选择最近调用日期" value="' + escapeHtml(state.recentDate || today) + '">' : "") +
+      '<input type="search" data-call-search aria-label="搜索 Provider、任务、失败类型或日期" placeholder="筛 Provider / 任务 / 失败" value="' + escapeHtml(state.callQuery) + '"><select data-call-filter aria-label="筛选最近调用"><option value="all" ' + (state.callFilter === "all" ? "selected" : "") + '>全部记录</option><option value="failed" ' + (state.callFilter === "failed" ? "selected" : "") +
       '>失败</option><option value="uncertain" ' + (state.callFilter === "uncertain" ? "selected" : "") + '>未确认</option><option value="cache-low" ' + (state.callFilter === "cache-low" ? "selected" : "") + '>低缓存命中</option></select>' +
       (state.traceFilter ? '<button type="button" class="maint-text-action" data-clear-trace>清除排行筛选</button>' : "") + '<button type="button" class="maint-text-action" data-toggle-calls>' + (state.showAllCalls ? "收起" : "查看更多") +
       '</button></div></div>' + (state.traceFilter ? '<div class="maint-trace-filter-note">已按排行筛选：' + escapeHtml(state.traceFilter.kind === "tasks" ? taskName(state.traceFilter.key) : state.traceFilter.key) + '</div>' : "") +
@@ -4345,7 +4859,7 @@ window.CompanionMaintenancePage = (() => {
     if (!state.provider && data.providers?.[0]) state.provider = data.providers[0].id;
     if (!state.voiceProvider && state.integrations?.voice?.providers?.[0]) state.voiceProvider = state.integrations.voice.providers[0].id;
     if (!state.imageAction && state.integrations?.image?.actions?.[0]) state.imageAction = state.integrations.image.actions[0].action;
-    window.lucide?.createIcons?.();
+    hydrateMaintIcons();
   }
 
   function usageBucketFingerprint(bucket) {
@@ -5085,38 +5599,60 @@ window.CompanionMaintenancePage = (() => {
       void loadLogs();
       return;
     }
-    const systemPromptItem = target.closest("[data-system-prompt]");
-    if (systemPromptItem && state) {
-      if (state.systemPromptSaving) return;
-      const next = systemPromptItem.dataset.systemPrompt || "";
-      const jump = Boolean(systemPromptItem.dataset.systemPreviewJump);
-      if (!next) return;
-      if (next !== state.systemPromptKey) {
-        if (systemPromptDirty()) {
-          state.systemPromptMessage = "当前提示词有未保存更改，请先保存或恢复默认。";
-          state.systemPromptMessageKind = "warn";
-          render();
+    const settingJump = target.closest("[data-preview-setting-jump]");
+    if (settingJump && state) {
+      const group = settingJump.dataset.jumpGroup || "";
+      const section = settingJump.dataset.jumpSection || "";
+      const field = settingJump.dataset.jumpField || "";
+      if (group && field && typeof window.CompanionSettingJump === "function") {
+        window.CompanionSettingJump({group, section, field});
+      }
+      return;
+    }
+    const previewTab = target.closest("[data-system-preview-tab]");
+    if (previewTab && state) {
+      const nextTab = previewTab.dataset.systemPreviewTab || "scene";
+      if (["scene", "live", "budgets"].includes(nextTab)) {
+        state.systemPromptPreviewTab = nextTab;
+        if (nextTab === "live" && !state.liveInjection && !state.liveInjectionLoading) {
+          void loadLiveInjection();
           return;
         }
-        loadSystemPromptDraft(next);
         render();
       }
-      if (jump) {
-        const draft = root?.querySelector?.("[data-system-prompt-draft]");
-        const motion = typeof document !== "undefined" ? document.documentElement?.dataset?.motion : "";
-        const reduced = motion === "off" || motion === "low"
-          || Boolean(typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
-        root?.querySelector?.(".maint-prompt-editor")?.scrollIntoView?.({
-          behavior: reduced ? "instant" : "smooth",
-          block: "start",
-        });
-        draft?.focus?.();
+      return;
+    }
+    if (target.closest("[data-live-injection-reload]") && state) {
+      state.liveInjectionError = "";
+      void loadLiveInjection();
+      return;
+    }
+    const liveTurnBtn = target.closest("[data-live-injection-turn]");
+    if (liveTurnBtn && state) {
+      const idx = Number(liveTurnBtn.dataset.liveInjectionTurn);
+      if (Number.isInteger(idx) && idx >= 0) {
+        state.liveInjectionTurnIndex = idx;
+        render();
       }
+      return;
+    }
+    const slotFilter = target.closest("[data-system-preview-slot-filter]");
+    if (slotFilter && state) {
+      state.systemPromptSlotFilter = slotFilter.dataset.systemPreviewSlotFilter || "all";
+      render();
+      return;
+    }
+    const systemPromptItem = target.closest("[data-system-prompt]");
+    if (systemPromptItem && state) {
+      selectSystemPrompt(systemPromptItem.dataset.systemPrompt, {focus: Boolean(systemPromptItem.dataset.systemPreviewJump)});
       return;
     }
     if (target.closest("[data-system-prompt-reload]") && state) {
       state.systemPrompts = null;
       state.systemPromptsError = "";
+      state.liveInjection = null;
+      state.liveInjectionError = "";
+      state.liveInjectionTurnIndex = 0;
       void loadSystemPrompts();
       return;
     }
@@ -5203,6 +5739,8 @@ window.CompanionMaintenancePage = (() => {
     if (hour && state) {
       state.period = "date";
       state.selectedDate = hour.dataset.selectDay;
+      state.recentPeriod = "date";
+      state.recentDate = hour.dataset.selectDay;
       state.selectedHour = hour.dataset.selectHour;
       state.callFilter = "all";
       state.showAllCalls = true;
@@ -5302,8 +5840,15 @@ window.CompanionMaintenancePage = (() => {
     if (!state) return;
     if (target.matches("[data-system-prompt-scene]")) {
       state.systemPromptScene = target.value;
+      state.systemPromptSlotFilter = "all";
       render();
       root?.querySelector?.("[data-system-prompt-scene]")?.focus();
+      return;
+    }
+    if (target.matches("[data-system-preview-purpose]")) {
+      state.systemPromptProactivePurpose = target.value || "chat";
+      render();
+      root?.querySelector?.("[data-system-preview-purpose]")?.focus();
       return;
     }
     if (target.matches("[data-system-preview-active-only]")) {
@@ -5360,6 +5905,14 @@ window.CompanionMaintenancePage = (() => {
     else if (target.matches("[data-image-action]")) { state.imageAction = target.value; state.imageTest = null; scheduleDiagnosticAutoClear(); }
     else if (target.matches("[data-proactive-purpose]")) { state.proactivePurpose = target.value; state.proactiveTest = null; state.proactiveNotice = ""; render(); }
     else if (target.matches("[data-call-filter]")) { state.callFilter = target.value; state.showAllCalls = target.value !== "all"; render(); }
+    else if (target.matches("[data-recent-period]")) {
+      state.recentPeriod = ["all", "today", "7d", "date"].includes(target.value) ? target.value : "all";
+      if (state.recentPeriod !== "date") state.selectedHour = "";
+      if (state.recentPeriod === "date" && !state.recentDate) state.recentDate = localDay(state.data?.generated_at);
+      render();
+    } else if (target.matches("[data-recent-date]")) {
+      if (target.value) { state.recentDate = target.value; state.recentPeriod = "date"; state.selectedHour = ""; render(); }
+    }
   }
 
   function input(event) {
@@ -5367,6 +5920,7 @@ window.CompanionMaintenancePage = (() => {
     if (!state) return;
     if (target.matches("[data-log-query]")) { state.logQuery = target.value || ""; return; }
     if (target.matches("[data-prompt-search]")) {
+      if (event.isComposing) return;
       const selection = [target.selectionStart, target.selectionEnd];
       state.promptQuery = target.value || "";
       render();
@@ -5377,14 +5931,28 @@ window.CompanionMaintenancePage = (() => {
     }
     if (target.matches("[data-prompt-draft]")) {
       if (state.promptSaving || state.promptReloading) return;
-      const selection = [target.selectionStart, target.selectionEnd];
       state.promptDraft = normalizePrompt(target.value);
       state.promptMessage = "";
       state.promptMessageKind = "";
-      render();
-      const replacement = root?.querySelector?.("[data-prompt-draft]");
-      replacement?.focus?.();
-      if (selection.every(Number.isInteger)) replacement?.setSelectionRange?.(...selection);
+      const selected = promptSelectedTask();
+      const task = selected ? promptEditTarget(selected) : null;
+      const dirty = promptDirty();
+      const overLimit = state.promptDraft.length > PROMPT_LIMIT;
+      const canSave = Boolean(task) && dirty && !state.promptSaving && !state.promptStale && !overLimit && Boolean(state.promptEditToken);
+      const canReset = Boolean(task) && !state.promptSaving && !state.promptReloading && !state.promptStale && (task.customized || dirty);
+      const statusEl = root?.querySelector?.(".maint-prompt-status");
+      if (statusEl) {
+        statusEl.dataset.state = state.promptStale ? "warn" : dirty ? "dirty" : "ok";
+        const msgEl = statusEl.querySelector("span");
+        if (msgEl) msgEl.textContent = state.promptStale ? "配置已过期，请重新读取后再保存。" : dirty ? "有未保存更改" : task?.customized ? "已自定义提示" : "使用内置默认值";
+        const countEl = statusEl.querySelector("b");
+        if (countEl) countEl.textContent = number(state.promptDraft.length) + " / " + PROMPT_LIMIT + " 字";
+      }
+      const saveBtn = root?.querySelector?.("[data-prompt-save]");
+      if (saveBtn) saveBtn.disabled = !canSave;
+      const resetBtn = root?.querySelector?.("[data-prompt-reset]");
+      if (resetBtn) resetBtn.disabled = !canReset;
+      if (!statusEl) render();
       return;
     }
     if (target.matches("[data-system-prompt-draft]")) {
@@ -5425,6 +5993,7 @@ window.CompanionMaintenancePage = (() => {
       return;
     }
     if (!target.matches("[data-call-search]")) return;
+    if (event.isComposing) return;
     const selection = [target.selectionStart, target.selectionEnd];
     state.callQuery = target.value || "";
     state.showAllCalls = Boolean(state.callQuery);
@@ -5459,6 +6028,9 @@ window.CompanionMaintenancePage = (() => {
       const nextScope = currentMaintenanceScope();
       if (nextScope !== maintenanceScope) {
         maintenanceScope = nextScope;
+        state.liveInjection = null;
+        state.liveInjectionError = "";
+        state.liveInjectionTurnIndex = 0;
         const cached = maintenanceCache.get(maintenanceScope);
         if (cached?.data && !state.data) Object.assign(state, cached);
       }
@@ -5490,6 +6062,7 @@ window.CompanionMaintenancePage = (() => {
       root.removeEventListener("click", click);
       root.removeEventListener("change", change);
       root.removeEventListener("input", input);
+      root.removeEventListener("compositionend", input);
       root.removeEventListener("pointerover", cachePartHover);
       root.removeEventListener("pointerout", cachePartHover);
     }
@@ -5523,7 +6096,7 @@ window.CompanionMaintenancePage = (() => {
       tokenSource: "companion", tokenTrendMode: "daily", tokenBreakdown: "providers", tokenDetailView: "daily",
       activeMaintenanceNav: requestedNav || "overview",
       onViewChange: typeof options.onViewChange === "function" ? options.onViewChange : null,
-      period: "today", selectedDate: localDay(), selectedHour: "", category: isDeliveryTarget ? "delivery" : "all", severity: "all", callFilter: "all",
+      period: "today", selectedDate: localDay(), recentPeriod: "all", recentDate: localDay(), selectedHour: "", category: isDeliveryTarget ? "delivery" : "all", severity: "all", callFilter: "all",
       callQuery: "", traceFilter: null, showAllCalls: false, modelStatus: null, openReplySamples: new Set(),
       promptQuery: "", promptMode: "all", promptGroup: "all", promptSelectedKind: "",
       promptSelectedSection: "task_prompt", promptView: "edit", promptRuleKey: "",
@@ -5531,7 +6104,11 @@ window.CompanionMaintenancePage = (() => {
       promptSaving: false, promptReloading: false, promptStale: false, promptMessage: "", promptMessageKind: "",
       promptOperationKey: "", promptOperationKind: "",
       systemPrompts: null, systemPromptsLoading: false, systemPromptsError: "",
-      systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptActiveOnly: false, systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
+      systemPromptKey: "voice_rules", systemPromptScene: "reply", systemPromptActiveOnly: false,
+      systemPromptPreviewTab: "scene",
+      liveInjection: null, liveInjectionLoading: false, liveInjectionError: "", liveInjectionTurnIndex: 0,
+      systemPromptSlotFilter: "all", systemPromptProactivePurpose: "chat",
+      systemPromptDraft: "", systemPromptInitial: "", systemPromptToken: "",
       systemPromptMessage: "", systemPromptMessageKind: "", systemPromptSaving: false,
       systemPromptOperationKey: "", systemPromptOperationKind: "",
       logs: null, logsLoaded: false, logsLoading: false, logsError: "", logLevel: "", logQuery: ""};
@@ -5544,6 +6121,7 @@ window.CompanionMaintenancePage = (() => {
     root.addEventListener("click", click);
     root.addEventListener("change", change);
     root.addEventListener("input", input);
+    root.addEventListener("compositionend", input);
     root.addEventListener("pointerover", cachePartHover);
     root.addEventListener("pointerout", cachePartHover);
     window.addEventListener?.("companion:scope-changed", onScopeChanged);
@@ -5566,7 +6144,21 @@ window.CompanionMaintenancePage = (() => {
     }
   }
 
-  return {mount, unmount, formatCurrencyAmount};
+  window.CompanionSearchRegistry?.register?.("module.maintenance", () => [
+    {
+      group: "maintenance.surface",
+      groupTitle: "治理与维护 · 观测与排障",
+      section: "observability",
+      sectionTitle: "阶段观测与延迟分布",
+      field: "maintenance_stage_p50_latency",
+      label: "阶段观测覆盖与 P50 响应延迟分布（含 P50 Laya 决策耗时）",
+      help: "查看每轮消息上下文构建、工具注入、Laya 决策与模型生成的 P50 延迟与观测覆盖率。",
+      aliases: ["阶段观测", "阶段观测覆盖", "阶段耗时", "回复效率", "P50", "P50 延迟", "响应延迟", "耗时分布", "P50 Laya 决策"],
+      location: { next: "manage", tab: "maintenance", subtab: "efficiency", root: "#maintenanceWorkspace", selector: ".maint-efficiency-panel, .maint-efficiency-page, #maintenanceWorkspace" },
+    },
+  ]);
+
+  return {mount, unmount, formatCurrencyAmount, setMaintenanceView, selectSystemPrompt};
 })();
 
 

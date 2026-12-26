@@ -184,6 +184,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
                 expected_revision=0, observed_at=now).unwrap()
         budget = BudgetPolicy(*(Amount(100000, 100000) for _ in range(5)), enabled=False)
         app = await self.enabled_reactions(proactive=False, judge=True, tool_port=registry, budget=budget)
+        self.settings(app, {"automatic_enabled": True}).unwrap()
         execute = self.image_backend.execute
 
         async def generate(invocation, references, before_dispatch):
@@ -191,8 +192,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
                 lambda dispatch: execute(invocation, references, dispatch), before_dispatch)
 
         async def respond(envelope):
-            if ("点评一条已写好的主动消息" in envelope.task_prompt
-                    or "score" in envelope.original.instruction):
+            if any(item.purpose == "proactive_draft" for item in envelope.original.context.materials):
                 self.assertEqual(self.image_backend.calls, [])
                 return answered('{"decision":"send","score":92,"reason":"语气自然"}')
             self.assertIn("image_prompt", envelope.original.user_instruction)
@@ -389,7 +389,7 @@ class ProactiveReactionTests(NativeImageFixture, ContactFixture, unittest.Isolat
         texts = ("我在这里。", "陪你一会儿。")
 
         async def respond(envelope):
-            if "主动消息复核" in envelope.task_prompt or "点评一条已写好的主动消息" in envelope.task_prompt or "score" in envelope.original.instruction:
+            if any(item.purpose == "proactive_draft" for item in envelope.original.context.materials):
                 return answered('{"decision":"send","score":92,"reason":"语气自然"}')
             return answered(json.dumps({"decision": "send", "text": "<<PRIVATE_COMPANION_SPLIT>>".join(texts),
                                         "reaction_intent": "安慰"}, ensure_ascii=False))

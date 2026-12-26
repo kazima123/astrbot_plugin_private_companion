@@ -27,7 +27,10 @@ from .pricing import (
 from .pricing_catalog import PriceCatalogStore
 from .reply_efficiency import reply_efficiency_report
 from .refusal import canonical_refusal_terms
-from .replacement_rules import checked_rules, output_capabilities, validate_targets
+from .fallbacks import fallback_ids
+from .replacement_rules import (
+    checked_rules, match_route, output_capabilities, replacement_applies_to_task, validate_targets,
+)
 from .usage import MAIN_CHAIN_KIND, ModelUsageReport, usage_source
 from .maintenance_cache import (
     CORE_USAGE_KEYS,
@@ -72,6 +75,7 @@ def _resolve_provider_pricing_meta(router_providers, provider_metadata):
     provider_models = {item.binding.provider: item.model for item in router_providers}
     provider_clusters = {}
     provider_own_sources = {}
+    provider_official_vendors = {}
     for pid_key, info in meta_map.items():
         if type(pid_key) is not str or not isinstance(info, dict):
             continue
@@ -81,7 +85,9 @@ def _resolve_provider_pricing_meta(router_providers, provider_metadata):
             provider_clusters[pid_key] = info["cluster_id"]
         if isinstance(info.get("own_source_ids"), (set, frozenset, list, tuple)):
             provider_own_sources[pid_key] = frozenset(str(x) for x in info["own_source_ids"] if x)
-    return provider_models, provider_clusters, provider_own_sources
+        if type(info.get("official_vendor")) is str and info["official_vendor"].strip():
+            provider_official_vendors[pid_key] = info["official_vendor"].strip()
+    return provider_models, provider_clusters, provider_own_sources, provider_official_vendors
 
 
 def _make_pricing_resolver(
@@ -90,7 +96,9 @@ def _make_pricing_resolver(
     provider_models,
     provider_clusters,
     provider_own_sources,
+    provider_official_vendors=None,
 ):
+    official_vendors = provider_official_vendors if isinstance(provider_official_vendors, dict) else {}
     usd_cny_rate = effective_usd_cny_rate(pricing_settings)
     raw_base_pair_cache = {}
     has_schedule_pair_cache = {}
@@ -110,6 +118,7 @@ def _make_pricing_resolver(
                 pricing_settings,
                 catalog=pricing_catalog,
                 own_source_ids=provider_own_sources.get(pid, frozenset()),
+                official_vendor=official_vendors.get(pid, ""),
             )
         return raw_base_pair_cache[pair]
 
@@ -129,6 +138,7 @@ def _make_pricing_resolver(
                     catalog=pricing_catalog,
                     cluster_id=provider_clusters.get(pid),
                     own_source_ids=provider_own_sources.get(pid, frozenset()),
+                    official_vendor=official_vendors.get(pid, ""),
                     precomputed_base=_raw_base_for_pair(pid, cmodel),
                 )
             return static_eff_pair_cache[pair]
@@ -140,6 +150,7 @@ def _make_pricing_resolver(
             cluster_id=provider_clusters.get(pid),
             timestamp=call_ts,
             own_source_ids=provider_own_sources.get(pid, frozenset()),
+            official_vendor=official_vendors.get(pid, ""),
             precomputed_base=_raw_base_for_pair(pid, cmodel),
         )
 
@@ -456,14 +467,12 @@ class ModelManagement:
         parent_fallback = inherited_saved.fields[profile.group + ".fallback"]
         # Only a real row is a stored value; without one the field carries the
         # registry default, while dispatch resolves the host route instead.
-        stored_provider = (self.app.router.providers.get(parent_fallback.value)
-                           if parent_fallback.source is not None and parent_fallback.value
-                           else None)
-        fields["fallback"]["parent_stored"] = (
-            parent_fallback.value if parent_fallback.source is not None else "")
-        fields["fallback"]["parent_stored_usable"] = bool(
-            stored_provider is not None
-            and set(profile.capabilities).issubset(stored_provider.capabilities))
+        stored_ids = fallback_ids(parent_fallback.value) if parent_fallback.source is not None else ()
+        usable_ids = tuple(item for item in stored_ids if self.app.router._resolves(item, profile))
+        if usable_ids and parent_fallback.source.layer is ConfigLayer.INSTALLATION:
+            stored_ids = usable_ids
+        fields["fallback"]["parent_stored"] = "\n".join(stored_ids)
+        fields["fallback"]["parent_stored_usable"] = bool(stored_ids and usable_ids == stored_ids)
         for name in ("fallback",):
             raw = saved.fields[profile.group + "." + name]
             routed = current.fields[profile.group + "." + name]
@@ -486,18 +495,111 @@ class ModelManagement:
                 fields[name]["stored_value"] = raw.value
                 fields[name]["recovered_value"] = (
                     profile.default_fallback or provider_default or profile.default_provider)
+        # Flag any saved/effective provider or fallback that no longer exists in
+        # the live AstrBot provider catalog (without mutating user choices).
+        def _is_stale_provider(pid: str) -> bool:
+            try:
+                return self.app.router.provider_for(pid) is None
+            except TaskError:
+                return True
+
+        for name in ("provider", "fallback"):
+            value = fields[name]["value"]
+            if isinstance(value, str) and value.strip():
+                tokens = (
+                    [part.strip() for part in value.replace("\n", ",").split(",") if part.strip()]
+                    if name == "fallback" else [value.strip()]
+                )
+                stale_ids = [pid for pid in tokens if _is_stale_provider(pid)]
+                if stale_ids:
+                    fields[name]["stale"] = True
+                    fields[name]["stale_reason"] = "AstrBot 中已删除或停用该模型"
+                    if name == "fallback" and len(tokens) > 1:
+                        fields[name]["stale_ids"] = stale_ids
+        observed_at = self.app.now()
         application = require(self.app.configuration.application_status(operator,
-            target=_target(self.context, layer), group_id=profile.group, observed_at=self.app.now()))
+            target=_target(self.context, layer), group_id=profile.group, observed_at=observed_at))
         sections = self._prompt_sections(operator, profile, layer)
         layers = [dict(layer) for layer in PROMPT_LAYERS]
         if any(section["editable"] for section in sections):
             layers[1].update(editable=True, description="完整业务模板在下方按场景查看；表达模板可编辑，事实与协议规则固定保留。")
+        active_rule = self._evaluate_active_rule(fields, observed_at, kind=profile.kind)
         return {"kind": profile.kind, "configuration_layer": layer.value,
                 "lane": profile.lane.value, "capabilities": list(profile.capabilities),
                 "default_prompt": profile.default_prompt, "prompt_version": profile.version,
                 "prompt_layers": layers, "prompt_sections": sections,
-                "fields": fields, "edit_token": current.edit_token, "application_state": application.state,
+                "fields": fields, "active_rule": active_rule,
+                "edit_token": current.edit_token, "application_state": application.state,
                 "apply_mode": current.apply_mode.value, "revision": current.revision}
+
+    @staticmethod
+    def _evaluate_active_rule(fields, observed_at, *, kind="conversation.reply"):
+        """Evaluate whether a time-window or day-scope replacement rule hits right now."""
+        scope = fields.get("replacement_scope", {}).get("value", "all")
+        if not replacement_applies_to_task(scope, kind):
+            return None
+        raw_rules = fields.get("replacement_rules", {}).get("value", "[]")
+        if not isinstance(raw_rules, str) or not raw_rules.strip() or raw_rules.strip() == "[]":
+            return None
+        try:
+            rules = checked_rules(raw_rules)
+            if not rules:
+                return None
+            at = observed_at if observed_at.tzinfo is not None else observed_at.replace(tzinfo=timezone.utc)
+            matched = match_route(rules, "", at)
+        except (ValueError, TypeError):
+            return None
+        if matched is None:
+            return None
+        rule_obj = next((item for item in rules if item.rule_id == matched.rule_id), None)
+        return {
+            "rule_id": matched.rule_id,
+            "provider_id": matched.provider_id,
+            "model": matched.model,
+            "reason": matched.reason,
+            "day_scope": rule_obj.day_scope if rule_obj is not None else "all",
+            "holiday_country": rule_obj.holiday_country if rule_obj is not None else "CN",
+            "evaluated_at": at.isoformat(),
+        }
+
+    @staticmethod
+    def _calendar_context(observed_at):
+        """Return today's CN workday/holiday classification so the UI previews day_scope accurately."""
+        try:
+            from zoneinfo import ZoneInfo
+            from companion_v2.conversation.date_context import project_local_date
+
+            at = observed_at if observed_at.tzinfo is not None else observed_at.replace(tzinfo=timezone.utc)
+            local = at.astimezone(ZoneInfo("Asia/Shanghai"))
+            projection = project_local_date(
+                local,
+                "Asia/Shanghai",
+                holiday_enabled=True,
+                holiday_country="CN",
+                lunar_enabled=False,
+                automatic_solar_terms_enabled=False,
+            )
+            holiday = projection.get("holiday") if isinstance(projection, dict) else None
+            kind = str(holiday.get("kind") or "") if isinstance(holiday, dict) else ""
+            name = str(holiday.get("label") or holiday.get("name") or "") if isinstance(holiday, dict) else ""
+            label_map = {
+                "workday": "工作日",
+                "makeup_workday": "调休上班日",
+                "weekend": "周末",
+                "holiday": name or "法定节假日",
+            }
+            return {
+                "evaluated_at": at.isoformat(),
+                "timezone": "Asia/Shanghai",
+                "local_date": str(projection.get("local_date") or local.date().isoformat()),
+                "weekday": local.weekday(),
+                "holiday_kind": kind or ("weekend" if local.weekday() >= 5 else "workday"),
+                "holiday_label": label_map.get(kind, "周末" if local.weekday() >= 5 else "工作日"),
+                "is_cn_workday": kind in {"workday", "makeup_workday"} if kind else local.weekday() < 5,
+                "is_cn_holiday": kind in {"holiday", "weekend"} if kind else local.weekday() >= 5,
+            }
+        except Exception:
+            return None
 
     def _runtime_diagnostics(self):
         runtime = self.app.runtime
@@ -617,6 +719,71 @@ class ModelManagement:
                 "proactive": {"calls": proactive["calls"] if proactive else 0,
                               "latest_at": proactive["latest_at"] if proactive else None}}
 
+    def _project_route_overview(self, operator, profile, layer=ConfigLayer.ROLE):
+        now = self.app.now()
+        current = require(self.app.configuration.read(
+            operator, target=_target(self.context, layer),
+            group_id=profile.group, observed_at=now,
+        ))
+        try:
+            provider_default = self.app.router.provider_default(self.context, profile, current)
+            current = self.app.router.apply_provider_default(profile, current, provider_default)
+        except TaskError:
+            provider_default = None
+        route_fields = {}
+        for name in ("provider", "fallback"):
+            eff = current.fields[profile.group + "." + name]
+            source = eff.source.layer.value if eff.source is not None else "default"
+            if not (name == "fallback" and profile.default_fallback):
+                if provider_default is not None and eff.value and source == "default":
+                    source = "host_conversation"
+            route_fields[name] = {"value": eff.value, "source": source}
+        return {
+            "kind": profile.kind,
+            "configuration_layer": layer.value,
+            "fields": route_fields,
+        }
+
+    @outcome
+    def overview_status(self, operator, *, layer="role", task_kinds=None):
+        """Fast overview projection returning only route fields without prompt sections."""
+        if layer not in (ConfigLayer.ROLE.value, ConfigLayer.WINDOW.value):
+            raise TaskError("model_configuration_invalid", "select role defaults or this conversation window")
+        selected_layer = ConfigLayer(layer)
+        allowed_kinds = set(task_kinds) if task_kinds is not None else None
+        config_store = getattr(self.app.configuration, "store", None)
+        use_store_snap = (
+            config_store is not None
+            and config_store is not self.app.runtime
+            and callable(getattr(config_store, "read_snapshot", None))
+        )
+        with self.app.runtime.read_snapshot():
+            if use_store_snap:
+                with config_store.read_snapshot():
+                    self._authorize(operator)
+                    profiles = [
+                        profile for profile in self.app.router.profiles.values()
+                        if allowed_kinds is None or profile.kind in allowed_kinds
+                    ]
+                    tasks = [self._project_route_overview(operator, profile, selected_layer) for profile in profiles]
+            else:
+                self._authorize(operator)
+                profiles = [
+                    profile for profile in self.app.router.profiles.values()
+                    if allowed_kinds is None or profile.kind in allowed_kinds
+                ]
+                tasks = [self._project_route_overview(operator, profile, selected_layer) for profile in profiles]
+            return {
+                "configuration_layer": selected_layer.value,
+                "tasks": tasks,
+                "providers": [
+                    {"id": provider.binding.provider, "capabilities": list(provider.capabilities),
+                     "model": provider.model}
+                    for provider in self.app.router.providers.values()
+                ],
+                "host_state": self.app.state,
+            }
+
     @outcome
     def status(self, operator, *, layer="role"):
         if layer not in (ConfigLayer.ROLE.value, ConfigLayer.WINDOW.value):
@@ -624,6 +791,8 @@ class ModelManagement:
         selected_layer = ConfigLayer(layer)
         with self.app.runtime.read_snapshot():
             self._authorize(operator)
+            live_providers = self.app.router.live_providers()
+            observed_at = self.app.now()
             return {"configuration_layer": selected_layer.value,
                     "tasks": [self._project(operator, profile, selected_layer)
                               for profile in self.app.router.profiles.values()],
@@ -632,7 +801,8 @@ class ModelManagement:
                                    "supports_model_override": provider.supports_model_override,
                                    "supports_video_relay": provider.supports_video_relay,
                                    "model": provider.model}
-                                   for provider in self.app.router.providers.values()],
+                                   for provider in live_providers.values()],
+                    "calendar_context": self._calendar_context(observed_at),
                     "host_state": self.app.state}
 
     @outcome
@@ -664,12 +834,13 @@ class ModelManagement:
                 pre_pricing_file_key = pricing_fingerprint(runtime, pricing_revision)
                 pre_pricing_settings = PricingSettingsStore(runtime.data_root).read_safe()
                 pre_pricing = pricing_summary(pre_pricing_settings, now=pre_now)
-                pre_models, pre_clusters, pre_own_sources = _resolve_provider_pricing_meta(
+                pre_models, pre_clusters, pre_own_sources, pre_official_vendors = _resolve_provider_pricing_meta(
                     self.app.router.providers.values(), provider_metadata
                 )
                 pre_pricing_key = (
                     pre_pricing_file_key, pre_pricing["revision"], tuple(sorted(pre_models.items())),
                     tuple(sorted(pre_clusters.items())), tuple(sorted(pre_own_sources.items())),
+                    tuple(sorted(pre_official_vendors.items())),
                 )
                 pre_cache_ver = (pre_pricing_key, pre_gen)
                 if pre_cache.needs_core_history_prewarm(
@@ -687,6 +858,7 @@ class ModelManagement:
                         pre_models,
                         pre_clusters,
                         pre_own_sources,
+                        pre_official_vendors,
                     )
                     preloaded_hist = pre_cache.prewarm_core_history(
                         runtime,
@@ -735,13 +907,14 @@ class ModelManagement:
                 preloaded_hist = None
                 pre_pricing_catalog = None
             pricing = pricing_summary(pricing_settings, now=now)
-            provider_models, provider_clusters, provider_own_sources = _resolve_provider_pricing_meta(
+            provider_models, provider_clusters, provider_own_sources, provider_official_vendors = _resolve_provider_pricing_meta(
                 self.app.router.providers.values(), provider_metadata
             )
 
             pricing_key = (
                 file_key, pricing["revision"], tuple(sorted(provider_models.items())),
                 tuple(sorted(provider_clusters.items())), tuple(sorted(provider_own_sources.items())),
+                tuple(sorted(provider_official_vendors.items())),
             )
             cache = None
             disk_clear_epoch = None
@@ -795,6 +968,7 @@ class ModelManagement:
                 provider_models,
                 provider_clusters,
                 provider_own_sources,
+                provider_official_vendors,
             )
 
             base_rule_cache = {}
@@ -816,6 +990,7 @@ class ModelManagement:
                         catalog=pricing_catalog,
                         cluster_id=provider_clusters.get(pid),
                         own_source_ids=provider_own_sources.get(pid, frozenset()),
+                        official_vendor=provider_official_vendors.get(pid, ""),
                     )
                 return complex_cache[pid]
 
@@ -1487,6 +1662,14 @@ class ModelManagement:
             raise TaskError("model_configuration_invalid", "check the refusal match terms") from error
         if "refusal_terms" in changes:
             changes = {**changes, "refusal_terms": values["refusal_terms"]}
+        if "fallback" in changes:
+            try:
+                if not isinstance(changes["fallback"], (str, list)):
+                    raise ValueError("expected a model ID or list")
+                values["fallback"] = "\n".join(fallback_ids(changes["fallback"], strict=True))
+                changes = {**changes, "fallback": values["fallback"]}
+            except ValueError as error:
+                raise TaskError("model_configuration_invalid", "check the ordered fallback providers") from error
         if (type(values["provider"]) is not str or type(values["fallback"]) is not str
                 or type(values["prompt"]) is not str
                 or len(values["prompt"]) > 8000 or type(values["max_output_tokens"]) is not int
@@ -1524,13 +1707,13 @@ class ModelManagement:
                              # it inherits is a real value, dispatch will use it,
                              # so a collision with the saved fallback is real.
                              or current.fields[profile.group + ".provider"].source is not None)
-        if (checking_provider and fallback_explicit and routed_fallback
-                and routed_fallback == routed_provider):
+        backups = fallback_ids(routed_fallback)
+        if checking_provider and fallback_explicit and routed_provider in backups:
             raise TaskError("model_fallback_duplicate", "fallback must differ from the primary provider")
         # Check the route this save leaves behind, including a recovered row that
         # becomes live again: its capabilities and ceiling were never checked by
         # the projection, which had replaced or emptied it.
-        selected = [routed_provider] + ([routed_fallback] if routed_fallback else [])
+        selected = [routed_provider, *(item for item in backups if item != routed_provider)]
         for provider_id in selected:
             provider = self.app.router.provider_for(provider_id)
             if provider is None:
@@ -1548,11 +1731,12 @@ class ModelManagement:
                                 " by provider " + provider_id)
         try:
             rules = checked_rules(values["replacement_rules"])
+            live_ids = self.app.router._current_live_ids()
             for rule in rules:
                 self.app.router.provider_for(rule.provider_id)
             validate_targets(rules, self.app.router.providers, capabilities=profile.capabilities,
                              max_output_tokens=values["max_output_tokens"] if limit_explicit else None,
-                             task_kind=profile.kind)
+                             task_kind=profile.kind, live_provider_ids=live_ids)
         except TaskError:
             raise
         except ValueError as error:

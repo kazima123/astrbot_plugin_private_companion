@@ -22,13 +22,15 @@ class PrivateDebounceConfigurationTests(unittest.TestCase):
         default = private_debounce_settings({})
         self.assertTrue(default.enabled)
         self.assertFalse(default.semantic_enabled)
+        self.assertEqual(default.preset, "balanced")
         self.assertEqual((default.min_seconds, default.max_seconds, default.total_seconds),
-                         (1.5, 4.0, 8.0))
+                         (1.2, 3.0, 10.0))
         custom = private_debounce_settings({
             "private_debounce_min_ms": 2000, "private_debounce_max_ms": 3500,
             "private_debounce_total_ms": 7000})
         self.assertEqual((custom.min_seconds, custom.max_seconds, custom.total_seconds),
                          (2.0, 3.5, 7.0))
+        self.assertEqual(custom.preset, "custom")
         self.assertFalse(private_debounce_settings({"private_debounce_enabled": False}).enabled)
 
     def test_out_of_range_or_inverted_values_are_rejected(self):
@@ -125,6 +127,14 @@ class PrivateDebounceStateTests(unittest.IsolatedAsyncioTestCase):
     def make_manager(self):
         return PrivateDebounce(Policy(enabled=True, min_seconds=0.05,
                                       max_seconds=0.08, total_seconds=0.2))
+
+    async def test_reply_decision_wait_expires_without_losing_the_input(self):
+        manager = self.make_manager()
+        self.addAsyncCleanup(manager.close)
+        event = object()
+        reservation = manager.reserve("target", event, "我刚想到一件事……")
+        self.assertEqual(await manager.wait_for_reply_input(reservation, event, seconds=0.01), "ready")
+        self.assertEqual(manager.combined(reservation, await manager.finish(reservation, event)), "我刚想到一件事……")
 
     async def test_semantic_hold_uses_latest_input_and_obeys_total_deadline(self):
         judged = asyncio.Event()
@@ -290,33 +300,35 @@ class PrivateDebounceStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(manager.closed)
         self.assertIsNone(manager.reserve("target", object(), "在吗"))
 
-    async def test_trailing_single_image_coalesces_into_pending_text_and_seals(self):
+    async def test_trailing_image_joins_the_window_without_sealing_it(self):
         manager = self.make_manager()
         text_event = object()
         image_event = object()
         later_text_event = object()
+        image = SimpleNamespace(type="Image")
+
+        # Standalone image can now start a short debounce window so follow-up captions merge.
+        img_start = manager.reserve("img-only", object(), "", attachments=(image,))
+        self.assertIsNotNone(img_start)
+        self.assertEqual(img_start.pending.attachments, [image])
+        await manager.abort(img_start, event=img_start.pending.owner)
 
         first = manager.reserve("target", text_event, "看这个表情")
-        self.assertTrue(manager.has_pending_text("target"))
         waiter = asyncio.create_task(manager.wait_for_quiet(first, text_event))
         await asyncio.sleep(0)
 
-        sealed = manager.reserve("target", image_event, "", seal_media=True)
-        self.assertIs(sealed.pending, first.pending)
-        self.assertTrue(sealed.pending.sealed_media)
-        self.assertFalse(manager.has_pending_text("target"))
-
-        # First text owner is superseded cleanly; image owner becomes ready immediately.
+        joined = manager.reserve("target", image_event, "", attachments=(image,))
+        self.assertIs(joined.pending, first.pending)
+        self.assertFalse(joined.pending.force_ready)
         self.assertEqual(await waiter, "superseded")
-        self.assertEqual(await manager.wait_for_quiet(sealed, image_event), "ready")
 
-        # Any later text message starts a fresh pending batch instead of dropping the image.
-        next_batch = manager.reserve("target", later_text_event, "下一句")
-        self.assertIsNot(next_batch.pending, sealed.pending)
-
-        merged = await manager.finish(sealed, image_event)
-        self.assertEqual([item[1] for item in merged], ["看这个表情", ""])
-        self.assertTrue(await manager.abort(next_batch, event=later_text_event))
+        last = manager.reserve("target", later_text_event, "下一句")
+        self.assertIs(last.pending, joined.pending)
+        self.assertEqual(await manager.wait_for_quiet(joined, image_event), "superseded")
+        self.assertEqual(await manager.wait_for_quiet(last, later_text_event), "ready")
+        merged = await manager.finish(last, later_text_event)
+        self.assertEqual([item[1] for item in merged], ["看这个表情", "", "下一句"])
+        self.assertEqual(last.pending.attachments, [image])
 
 
 class PrivateDeliveryDedupTests(unittest.TestCase):

@@ -55,9 +55,10 @@ def calendar_data(**changes):
 
 class StateInterventionPromptTests(unittest.TestCase):
     def test_authorized_context_can_update_state_without_role_echo(self):
-        self.assertIn("不要求特定说法或角色复述", STATE_INTERVENTION_INSTRUCTION)
-        self.assertIn("把握较高的主观状态可以适度、短时变化", STATE_INTERVENTION_INSTRUCTION)
-        self.assertIn("睡眠、休息和现实活动仍须对应执行回执", STATE_INTERVENTION_INSTRUCTION)
+        self.assertIn("绝不按消息条数快进", STATE_INTERVENTION_INSTRUCTION)
+        self.assertIn("准确归属主体，不把用户处境移给角色", STATE_INTERVENTION_INSTRUCTION)
+        self.assertIn("正式入睡/醒来、服药与现实外部约定仍须对应回执", STATE_INTERVENTION_INSTRUCTION)
+        self.assertIn("review_after_minutes", STATE_INTERVENTION_INSTRUCTION)
         self.assertNotIn("关心、建议、邀请", STATE_MAINTENANCE_PROMPT)
 
 
@@ -336,6 +337,18 @@ class CalendarTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((current["state"], current["accepted_by"]), ("proposed", []))
         with self.assertRaises(TaskError):
             self.event_command(app, context, revision=1, action="cancel")
+        with self.assertRaises(TaskError) as stale:
+            app.calendar.accept_private_commitment(context, identifier="event", expected_revision=1, event_id="stale")
+        self.assertEqual(stale.exception.code, "record_revision_conflict")
+        self.assertEqual(app.calendar.read(context, "event"), current)
+
+        confirmation = dict(identifier="event", expected_revision=current["revision"], event_id="confirmation")
+        accepted = app.calendar.accept_private_commitment(context, **confirmation)
+        replay = app.calendar.accept_private_commitment(context, **confirmation)
+        self.assertEqual(replay, {**accepted, "replayed": True})
+        record = app.calendar.read(context, "event")
+        self.assertEqual((record["state"], record["revision"]), ("accepted", current["revision"] + 1))
+        self.assertEqual(record["accepted_by"], [json.loads(encode(context.actor.subject))])
 
     async def test_recurrence_month_end_and_moved_or_skipped_occurrence(self):
         schedule = Schedule(datetime(2026, 1, 31, 4, tzinfo=timezone.utc), "Asia/Shanghai", Frequency.MONTHLY, count=4)
@@ -424,7 +437,7 @@ class StateMaintenanceTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(envelope.original.role_instruction, "原角色人格提示")
         self.assertEqual(envelope.original.output_format, "role_state")
         self.assertEqual(envelope.original.response_format, "json_object")
-        self.assertIn("不能根据时间经过", envelope.original.instruction)
+        self.assertIn("不可仅凭时间流逝推断完成", envelope.original.user_instruction)
         replay = await app.state_maintenance.run(context, "原角色人格提示", "manual")
         self.assertTrue(replay["replayed"])
         self.assertEqual(len(self.called), 1)
@@ -845,7 +858,7 @@ class StateSkillMaterialTests(StateMaintenanceTests):
         self.assertFalse(partial)
 
     def instruction_of(self, envelope):
-        return envelope.original.instruction
+        return envelope.original.instruction + "\n" + envelope.original.user_instruction
 
     def growth_materials(self, envelope):
         return [item for item in envelope.original.context.materials

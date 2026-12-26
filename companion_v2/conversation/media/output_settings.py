@@ -6,6 +6,7 @@ import re
 from companion_v2.configuration.models import ConfigLayer, ConfigTarget
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle
 from companion_v2.execution.models import TaskError
 from companion_v2.foundation.refs import ScopeKind
 
@@ -16,23 +17,42 @@ CHOICES = {
     "prompt_format": {"traditional", "natural", "nai"},
     "style": {"realistic", "anime", "custom"},
     "negative_mode": {"safe_default", "merge", "replace"},
+    "fixed_prompt_mode": {"prepend", "guide"},
     "request_permission": {"core_only", "everyone"},
+    "image_delivery_mode": {"auto_send", "model_review"},
 }
 SUBJECT_MODES = ("character", "scene_only", "edit_preserve")
 DEFAULT_MAX_CALLS_PER_TURN = 3
 _CHARACTER_REFERENCE_ROLES = frozenset({"identity", "outfit", "pose"})
 _EDIT_ONLY_REFERENCE_ROLES = frozenset({"edit_source", "edit_mask"})
-_SELFIE_OR_ROLE_RE = re.compile(
+SELFIE_ONLY_RE = re.compile(r"自拍|selfie|self[\s._-]*portrait", re.IGNORECASE)
+SELFIE_OR_ROLE_RE = re.compile(
     r"自拍|selfie|self[\s._-]*portrait|合照|同框",
     re.IGNORECASE,
 )
-_NON_CHARACTER_PROMPT_RE = re.compile(
+NON_CHARACTER_PROMPT_RE = re.compile(
     r"\bno[\s_-]*humans?\b|\bno[\s_-]*people\b|\bno[\s_-]*person\b"
     r"|\b(?:scenery|landscape|still[\s_-]*life|object|background)[\s_-]*only\b"
     r"|无人物|没有人物|没有人|不含人物|不含角色|纯风景|纯景物|纯静物|纯物件|纯背景"
     r"|不要人物|不要角色|别画人|别画角色|不要画人|不要画角色",
     re.IGNORECASE,
 )
+# Backward-compatible private aliases (single-source definitions live above).
+_SELFIE_OR_ROLE_RE = SELFIE_OR_ROLE_RE
+_NON_CHARACTER_PROMPT_RE = NON_CHARACTER_PROMPT_RE
+
+
+def is_selfie_prompt(text: str, *, include_group_shot: bool = True) -> bool:
+    """Return whether *text* explicitly asks for a selfie / self-portrait."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    pattern = SELFIE_OR_ROLE_RE if include_group_shot else SELFIE_ONLY_RE
+    return bool(pattern.search(text))
+
+
+def is_non_character_prompt(text: str) -> bool:
+    """Return whether *text* explicitly requests a scenery/object-only image without characters."""
+    return isinstance(text, str) and bool(text.strip()) and bool(NON_CHARACTER_PROMPT_RE.search(text))
 _EXCLUDE_CHARACTER_NEGATIVE_RE = re.compile(
     r"\b(?:1girl|1boy|human|humans|people|person|persons|character|characters|girl|girls|boy|boys|portrait)\b"
     r"|人物|角色|人像",
@@ -60,31 +80,36 @@ _IMAGE_RULE_ENGLISH = re.compile(
 )
 _IMAGE_RULE_DIRECT = re.compile(
     r"(?:^|[，。！？!?；;\s])(?:我)?(?:给我|帮我|请|麻烦|可以|能不能|能|想|要)?\s*"
-    r"(?:画|绘制|拍|生成|做|来|发|整|搞)(?:一|个|张|只|幅|下|些|点)?"
-    r"|来(?:张|一张|幅)|生成(?:一|个|张|只|幅)"
+    r"(?:画|绘制)(?:一|个|张|只|幅|下)?"
+    rf"|来(?:张|一张|幅)\s*{_IMAGE_RULE_NOUNS}"
+    rf"|生成(?:一|个|张|只|幅)\s*{_IMAGE_RULE_NOUNS}"
     r"|(?:生图|画图|改图|修图|出图|做图|合照)"
     r"|(?:想看|看看|让我看|给我看|看下|看一下).{0,12}"
-    r"(?:自拍|照片|图片|头像|穿搭|样子|你)"
+    r"(?:自拍|照片|图片|头像|穿搭)"
     r"|(?:自拍|照片|头像|穿搭)(?:呢|吗|看看|发来|给我)",
     re.IGNORECASE,
 )
 _IMAGE_RULE_FOLLOWUP = re.compile(
     r"(?:再来一张|再画|继续画|重画|重新生成|再试试|再试一下|重试|"
     r"换个(?:姿势|背景|风格|衣服)|换一套衣服|"
-    r"刚才那张|上一张|改成|修一下|去掉|加上|"
-    r"(?:^|[，。！？!?；;\s])(?:继续|接着|再来|还要|想看|看看|当然|好啊|好呀|可以)"
-    r"(?:$|[，。！？!?；;\s]))",
+    r"刚才那张|上一张)",
     re.IGNORECASE,
 )
 
 
-def is_rule_image_request(value, *, has_images=False):
+def is_rule_image_request(value, *, has_images=False, turn_intent_bundle=None, explicit_only=False):
     """Return whether a rule-mode turn should get the direct-call hint.
 
-    This is a coarse, bounded prefilter, not a model substitute. False
-    positives leave the final decision with the model; false negatives omit
-    the hint but do not remove the enabled image tools.
+    When a Laya ``TurnIntentBundle`` evaluated ``media_request``, trust it
+    authoritatively so bare confirmations ("继续", "好啊", "可以", "帮我做一下")
+    never false-positive as image requests. When the bundle is absent (Laya
+    disabled / ``rules_only`` / failed), fall back to bounded offline rules;
+    when ``explicit_only`` is True (for example group silent-override checks),
+    require an explicit image/photo/drawing noun or attached image.
     """
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_laya_bundle and bundle.has_head("media_request"):
+        return bundle.media_request in {"image_gen", "image_edit"}
 
     text = " ".join(str(value or "").split())
     if not text:
@@ -92,20 +117,28 @@ def is_rule_image_request(value, *, has_images=False):
     if (_IMAGE_RULE_PATTERN.search(text) or _IMAGE_RULE_DIRECT.search(text)
             or _IMAGE_RULE_ENGLISH.search(text)):
         return True
-    if _IMAGE_RULE_FOLLOWUP.search(text):
+    if not explicit_only and _IMAGE_RULE_FOLLOWUP.search(text):
         return True
     return bool(has_images and re.search(r"(?:改|修|换|去掉|去除|添加|加上|调整)", text))
 
 
 DEFAULTS = {
+    "chat_image_enabled": True,
     # 默认走规则引导：明确的图片请求会追加直接调用提示，工具目录保持稳定。
     "allow_user_requests": True, "trigger_mode": "rules",
     "group_enabled": True, "request_permission": "everyone",
     "max_calls_per_turn": DEFAULT_MAX_CALLS_PER_TURN,
+    "fixed_prompt_mode": "prepend",
     "apply_fixed_prompt_only_for_character": True,
+    "enrichment_enabled": False, "enrichment_provider_id": "",
+    "enrichment_timeout_seconds": 45, "enrichment_max_tokens": 1200,
     "proactive_enabled": False, "proactive_probability": 0.35, "proactive_max_daily": 1,
     "prompt_format": "traditional", "style": "realistic", "style_prompt": "",
+    "apply_style_prompt_to_nai": False,
+    "translated_prompt_cache_json": "{}",
     "negative_mode": "safe_default", "negative_prompt": "",
+    "image_delivery_mode": "auto_send", "inspect_generated_image": False,
+    "pending_image_auto_fallback": True,
     "text2img_fixed_prompt": "clean composition, environmental storytelling",
     "selfie_fixed_prompt": "stable facial features, natural selfie framing",
     "edit_fixed_prompt": "preserve unedited pixels, no unrelated redesign",
@@ -137,6 +170,10 @@ def negative_prompt_defaults(values):
 
 def configuration_fields():
     def _bounds(key, value):
+        if key == "enrichment_timeout_seconds":
+            return {"minimum": 1, "maximum": 120}
+        if key == "enrichment_max_tokens":
+            return {"minimum": 256, "maximum": 4096}
         if type(value) is float:
             return {"minimum": 0, "maximum": 1}
         if type(value) is int:
@@ -157,6 +194,8 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
         current = self.read(target, fields)
         values = {key.rsplit(".", 1)[-1]: item.value for key, item in current.fields.items()}
         values.update({key.rsplit(".", 1)[-1]: value for key, value in kwargs["changes"].items()})
+        if type(values.get("chat_image_enabled", True)) is not bool:
+            raise TaskError("image_output_configuration_invalid", "chat_image_enabled must be boolean")
         for key, choices in CHOICES.items():
             if values.get(key) not in choices:
                 raise TaskError("image_output_configuration_invalid", "invalid image preference")
@@ -164,6 +203,21 @@ class ImageOutputConfigurationOwner(SparseConfigurationOwner):
         if type(turn_limit) is not int or (turn_limit != -1 and not 1 <= turn_limit <= 20):
             raise TaskError("image_output_configuration_invalid",
                             "max_calls_per_turn must be -1 (unlimited) or between 1 and 20")
+        for key, minimum, maximum in (("enrichment_timeout_seconds", 1, 120),
+                                      ("enrichment_max_tokens", 256, 4096)):
+            value = values.get(key, DEFAULTS[key])
+            if type(value) is not int or not minimum <= value <= maximum:
+                raise TaskError("image_output_configuration_invalid", "invalid enrichment budget")
+        if type(values.get("pending_image_auto_fallback", True)) is not bool:
+            raise TaskError("image_output_configuration_invalid", "invalid pending_image_auto_fallback preference")
+        provider_id = values.get("enrichment_provider_id", "")
+        if type(provider_id) is not str or type(values.get("enrichment_enabled")) is not bool:
+            raise TaskError("image_output_configuration_invalid", "invalid enrichment provider preference")
+        if values.get("enrichment_enabled") and not provider_id.strip():
+            raise TaskError("image_output_configuration_invalid", "select an enrichment text provider before enabling it")
+        if type(values.get("apply_style_prompt_to_nai", False)) is not bool:
+            raise TaskError("image_output_configuration_invalid", "apply_style_prompt_to_nai must be boolean")
+        parse_translated_prompt_cache(values.get("translated_prompt_cache_json", "{}"))
         if any(type(value) is str and len(value) > 4000 for value in values.values()):
             raise TaskError("image_output_configuration_invalid", "image prompt exceeds 4000 characters")
         parse_scene_presets(values.get("scene_presets_json", DEFAULTS["scene_presets_json"]))
@@ -201,6 +255,12 @@ def _is_core_actor(runtime, actor):
     return row is not None and row["tier"] == "core"
 
 
+def _accepts_chat_image_requests(values):
+    return (values.get("chat_image_enabled") is not False
+            and bool(values.get("allow_user_requests"))
+            and values.get("trigger_mode") != "off")
+
+
 def image_request_denial(runtime, context, values):
     """Return a stable error code and reason when a user image request is denied.
 
@@ -208,7 +268,7 @@ def image_request_denial(runtime, context, values):
     helper: the policy below governs requests made in a conversation, not the
     role's own proactive image workflow.
     """
-    if not values.get("allow_user_requests") or values.get("trigger_mode") == "off":
+    if not _accepts_chat_image_requests(values):
         return ("image_requests_disabled",
                 "image requests are disabled for this role")
     scope = getattr(context, "scope", None)
@@ -248,7 +308,7 @@ def parse_scene_presets(value):
 
 
 def prompt_instruction(values):
-    if not values["allow_user_requests"] or values["trigger_mode"] == "off":
+    if not _accepts_chat_image_requests(values):
         return "当前角色已关闭用户请求生图和改图；按本轮话题自然回应，图片请求可简短说明暂不能执行。"
     formats = {"traditional": "使用简洁的英文画面标签，以逗号分隔",
                "natural": "使用连贯的自然语言描述构图、人物与场景",
@@ -266,7 +326,7 @@ def prompt_instruction(values):
         "没有身份参考图时，将人设中已经明确的种族、发型发色、瞳色和外貌识别点写入画面提示词，"
         "人设提供了专属角色词条和所属作品词时原样保留这些核心词，不用普通外貌描述替换；"
         "不要只写一个普通女孩或随机补成另一个角色；用户明确要求其他人物或纯风景时不套用角色外貌。"
-        "调用生图或改图工具时可通过 subject_mode 明确画面主体：角色本人入镜传 character；"
+        "调用生图或改图工具时必须通过 subject_mode 明确画面主体：角色本人入镜传 character；"
         "纯风景、纯物件、海报或不含角色传 scene_only；忠实保留原图主体与风格做局部编辑（不额外画入角色）传 edit_preserve。"
         "近期明确换装或换景优先，缺少的细节可自然创作，不把生成画面说成现实观测。"
         "自拍画面在 prompt 中写明 selfie，以便应用角色的自拍提示词。"
@@ -295,8 +355,9 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     original = SCENE_MARKER.sub("", str(arguments.get("prompt") or "")).strip()
     negative = str(arguments.get("negative_prompt") or "").strip()
     explicit = arguments.get("subject_mode")
-    if isinstance(explicit, str) and explicit in SUBJECT_MODES:
-        subject_mode = explicit
+    normalized_explicit = explicit.strip().lower() if isinstance(explicit, str) else ""
+    if normalized_explicit in SUBJECT_MODES:
+        subject_mode = normalized_explicit
     else:
         explicit_selfie = bool(_SELFIE_OR_ROLE_RE.search(original))
         excluded_character = (not explicit_selfie) and (
@@ -322,7 +383,7 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     only_for_character = bool(settings.get("apply_fixed_prompt_only_for_character", True))
     inject_fixed_prompt = (subject_mode == "character") or (not only_for_character)
     preserve_source_style = (subject_mode == "edit_preserve")
-    allow_fallback_references = (subject_mode == "character")
+    allow_fallback_references = (subject_mode == "character" and arguments.get("use_identity_reference") is not False)
     return {
         "subject_mode": subject_mode,
         "inject_fixed_prompt": inject_fixed_prompt,
@@ -331,7 +392,94 @@ def resolve_image_subject_intent(arguments, action, values=None, *, reference_ro
     }
 
 
-def apply_prompts(arguments, action, values, *, reference_roles=()):
+def parse_translated_prompt_cache(value):
+    """Validate optional CN->EN prompt translation cache stored alongside image output settings."""
+    if value in (None, ""):
+        return {}
+    if type(value) is not str or len(value) > 4000:
+        raise TaskError("image_output_configuration_invalid", "translated prompt cache must be bounded JSON text")
+    try:
+        parsed = json.loads(value)
+    except (TypeError, ValueError, json.JSONDecodeError) as error:
+        raise TaskError("image_output_configuration_invalid", "translated prompt cache must be a JSON object") from error
+    if type(parsed) is not dict or len(parsed) > 16:
+        raise TaskError("image_output_configuration_invalid", "translated prompt cache allows at most 16 entries")
+    clean = {}
+    for k, v in parsed.items():
+        if type(k) is not str or not k or len(k) > 80 or type(v) is not str or len(v) > 1200:
+            raise TaskError("image_output_configuration_invalid", "translated prompt cache entries must be bounded strings")
+        clean[k] = v.strip()
+    return clean
+
+
+def prompt_translation_cache_key(field_name: str, raw_text: str) -> str:
+    import hashlib
+    digest = hashlib.sha256(f"{field_name}:{raw_text.strip()}".encode("utf-8")).hexdigest()[:16]
+    return f"{field_name}:{digest}"
+
+
+def resolve_cached_prompt_text(values, field_name: str) -> str:
+    """Return cached English translation when the cache key matches current raw text."""
+    raw = str(values.get(field_name) or "").strip()
+    if not raw:
+        return ""
+    raw_cache = values.get("translated_prompt_cache_json")
+    if not isinstance(raw_cache, str) or not raw_cache.strip() or raw_cache.strip() == "{}":
+        return raw
+    try:
+        cache = parse_translated_prompt_cache(raw_cache)
+    except TaskError:
+        return raw
+    key = prompt_translation_cache_key(field_name, raw)
+    translated = cache.get(key)
+    return translated if translated else raw
+
+
+def preview_effective_prompts(values, *, nai_backend: bool = False, scenario: str = "text2img"):
+    """Compute a 3-tier transparent preview of effective prompts for UI inspection."""
+    merged = {**DEFAULTS, **(values or {})}
+    sample_args = {
+        "text2img": {"prompt": "sitting by a sunlit cafe window with iced latte", "subject_mode": "character"},
+        "selfie": {"prompt": "selfie, smiling gently near warm desk lamp", "subject_mode": "character"},
+        "edit": {"prompt": "change jacket color to cream beige", "subject_mode": "edit_preserve"},
+        "scene_only": {"prompt": "raindrops on a quiet bookstore window at dusk", "subject_mode": "scene_only"},
+    }
+    action = "image.edit" if scenario == "edit" else "image.generate"
+    args = dict(sample_args.get(scenario, sample_args["text2img"]))
+    effective = dict(merged)
+    applied = []
+    skipped = []
+    if nai_backend and not merged.get("apply_style_prompt_to_nai"):
+        effective["style"] = "custom"
+        effective["style_prompt"] = ""
+        if str(merged.get("style_prompt") or "").strip():
+            skipped.append("全局自定义风格词（NAI 默认沿用插件画师串；开启「NAI 路线也叠加自定义风格词」可启用）")
+    elif str(merged.get("style_prompt") or "").strip():
+        applied.append("全局自定义风格词")
+    intent = resolve_image_subject_intent(args, action, effective)
+    if intent["preserve_source_style"]:
+        skipped.append("全局画风（改图保真模式保持原图画风）")
+    if intent["inject_fixed_prompt"]:
+        if str(merged.get("fixed_prompt_mode") or "prepend") == "guide":
+            skipped.append("固定提示词前置拼接（当前为工具引导模式，由模型按镜头选用）")
+        else:
+            applied.append("角色/镜头固定提示词")
+    else:
+        skipped.append("角色/镜头固定提示词（纯风景或改图保真已自动跳过）")
+    applied.append("本轮画面描述与场景预设")
+    built = apply_prompts(args, action, effective, fixed_prompt_guided=(merged.get("fixed_prompt_mode") == "guide"))
+    return {
+        "scenario": scenario,
+        "action": action,
+        "subject_mode": intent["subject_mode"],
+        "final_positive": built["prompt"],
+        "final_negative": built["negative_prompt"],
+        "applied": applied,
+        "skipped": skipped,
+    }
+
+
+def apply_prompts(arguments, action, values, *, reference_roles=(), fixed_prompt_guided=False):
     result = dict(arguments)
     original = result.get("prompt", "")
     presets = parse_scene_presets(values.get("scene_presets_json", DEFAULTS["scene_presets_json"]))
@@ -343,21 +491,114 @@ def apply_prompts(arguments, action, values, *, reference_roles=()):
     original = SCENE_MARKER.sub("", original).strip()
     scene_prompts = [item["prompt"] for name in selected_names for item in presets if item["name"] == name]
     kind = "edit" if action != "image.generate" else (
-        "selfie" if re.search(r"自拍|selfie|self.portrait", original, re.I) else "text2img")
+        "selfie" if is_selfie_prompt(original, include_group_shot=False) else "text2img")
     intent = resolve_image_subject_intent(arguments, action, values, reference_roles=reference_roles)
-    fixed_block = values[kind + "_fixed_prompt"] if intent["inject_fixed_prompt"] else ""
+    fixed_mode = str(values.get("fixed_prompt_mode") or "prepend").strip()
+    partitioned = action == "image.generate" and bool(arguments.get("characters"))
+    fixed_block = (
+        resolve_cached_prompt_text(values, kind + "_fixed_prompt")
+        if intent["inject_fixed_prompt"] and not partitioned and not (fixed_prompt_guided and fixed_mode == "guide")
+        else ""
+    )
     if intent["preserve_source_style"]:
         style, style_prompt = "", ""
     else:
         style = {"realistic": "photorealistic", "anime": "anime illustration", "custom": ""}[values["style"]]
-        style_prompt = values["style_prompt"]
+        style_prompt = resolve_cached_prompt_text(values, "style_prompt")
     blocks = [fixed_block, style, style_prompt, *scene_prompts, original]
     delimiter = "\n" if values["prompt_format"] == "natural" else ", "
     result["prompt"] = delimiter.join(block.strip() for block in blocks if block.strip())
     defaults = negative_prompt_default(values, kind)
     negative = defaults if values["negative_mode"] == "safe_default" else (
-        delimiter.join(block for block in (defaults, values["negative_prompt"]) if block)
-        if values["negative_mode"] == "merge" else values["negative_prompt"])
+        delimiter.join(block for block in (defaults, resolve_cached_prompt_text(values, "negative_prompt")) if block)
+        if values["negative_mode"] == "merge" else resolve_cached_prompt_text(values, "negative_prompt"))
     # User exclusions remain attached even when replacing the system negative text.
     result["negative_prompt"] = delimiter.join(block for block in (negative, result.get("negative_prompt", "")) if block)
     return result
+
+
+def _merge_csv_tags(*parts: str) -> str:
+    """Join comma-separated prompt tags preserving first-seen order without duplicates."""
+    seen: set[str] = set()
+    ordered: list[str] = []
+    for raw in parts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        for chunk in raw.split(","):
+            token = " ".join(chunk.split()).strip()
+            if not token:
+                continue
+            key = token.casefold()
+            if key not in seen:
+                seen.add(key)
+                ordered.append(token)
+    return ", ".join(ordered)
+
+
+def resolve_nai_negative_prompt(arguments, action, values) -> tuple[str, str]:
+    """Resolve ``(negative_text, negative_mode)`` for the NAI plugin bridge.
+
+    Aligns the 3 companion ``negative_mode`` choices with ``the NAI backend contract``:
+    - ``safe_default``: keep NAI's own UC/negative preset and merge only the
+      model's per-call exclusions (``mode="merge"``).
+    - ``merge``: merge the role's custom ``negative_prompt`` and per-call
+      exclusions on top of NAI's UC/negative preset (``mode="merge"``).
+    - ``replace``: replace NAI's default negative with the role's custom
+      ``negative_prompt`` plus per-call exclusions (``mode="replace"``).
+    """
+    settings = DEFAULTS if values is None else values
+    mode = str(settings.get("negative_mode") or "safe_default").strip()
+    user_neg = str((arguments or {}).get("negative_prompt") or "").strip()
+    role_neg = str(settings.get("negative_prompt") or "").strip()
+    if mode == "safe_default":
+        return _merge_csv_tags(user_neg), "merge"
+    if mode == "merge":
+        return _merge_csv_tags(role_neg, user_neg), "merge"
+    if mode == "replace":
+        return _merge_csv_tags(role_neg, user_neg), "replace"
+    return _merge_csv_tags(user_neg), "merge"
+
+
+def apply_nai_prompts(
+    arguments,
+    action,
+    values,
+    *,
+    reference_roles=(),
+    fixed_prompt_guided=False,
+    prompt_format: str = "nai",
+) -> dict[str, str]:
+    """Build NAI-safe positive/negative prompts respecting ``apply_style_prompt_to_nai``.
+
+    Even when the default primary route is an online API with
+    ``prompt_format="natural"`` and a custom natural-language ``style_prompt``,
+    dispatching to NAI (whether via default priority, fallback, or per-call
+    ``preferred_route="nai"``) must never inject preset online styles or an
+    opt-out ``style_prompt`` into the NAI prompt.
+    """
+    settings = DEFAULTS if values is None else values
+    nai_style_prompt = (
+        settings.get("style_prompt", "")
+        if settings.get("apply_style_prompt_to_nai")
+        else ""
+    )
+    effective_format = prompt_format if prompt_format in CHOICES["prompt_format"] else "nai"
+    nai_values = {
+        **settings,
+        "prompt_format": effective_format,
+        "style": "custom",
+        "style_prompt": nai_style_prompt,
+    }
+    built = apply_prompts(
+        arguments,
+        action,
+        nai_values,
+        reference_roles=reference_roles,
+        fixed_prompt_guided=fixed_prompt_guided,
+    )
+    negative, negative_mode = resolve_nai_negative_prompt(arguments, action, settings)
+    return {
+        "positive": built["prompt"],
+        "negative": negative,
+        "negative_mode": negative_mode,
+    }

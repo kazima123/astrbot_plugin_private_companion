@@ -25,6 +25,9 @@ KIND = "role.growth.progress"
 OWNER = "role.growth.progress"
 CURSOR_PREFIX = "role.growth.progress.cursor.v1:"
 BATCH_LIMIT = 10
+GROWTH_BUDGET_SECONDS = 180
+GROWTH_MARGIN_SECONDS = 30
+GROWTH_PROVIDER_TIMEOUT_SECONDS = GROWTH_BUDGET_SECONDS - GROWTH_MARGIN_SECONDS
 TERMINAL_UNAVAILABLE = frozenset({"source_revoked", "source_expired",
     "source_dependency_unavailable", "source_dependency_expired",
     "journal_unavailable", "journal_dependency_changed", "memory_evidence_forgotten"})
@@ -41,10 +44,13 @@ BATCH_PROMPT = (
 )
 
 
-def growth_progress_profile(provider, *, max_output_tokens=768):
+def growth_progress_profile(provider, *, max_output_tokens=768,
+                            timeout_seconds=GROWTH_PROVIDER_TIMEOUT_SECONDS,
+                            reasoning_policy="off"):
     return ModelTaskProfile(KIND, Lane.BACKGROUND, provider,
         "依据已完成回执，为已确认目标提出待审阅的成长进展。",
-        max_output_tokens=max_output_tokens)
+        max_output_tokens=max_output_tokens, timeout_seconds=timeout_seconds,
+        reasoning_policy=reasoning_policy)
 
 
 def receipt_fingerprint(experience):
@@ -128,7 +134,7 @@ class GrowthProgressService:
         self.closed = False
         self.registrations = (TaskRegistration(TaskDefinition(KIND, OWNER, "role.growth.read", Lane.BACKGROUND,
             side_effect=SideEffect.LOCAL, binding=ProviderBinding(OWNER, "local", "1", "progress-1"),
-            timeout_seconds=180, max_attempts=1, concurrency=1), self.validate),)
+            timeout_seconds=GROWTH_BUDGET_SECONDS, max_attempts=1, concurrency=1), self.validate),)
 
     def attach(self, app):
         self.app, self.tasks, self.gateway = app, app.tasks, app.gateway
@@ -244,7 +250,7 @@ class GrowthProgressService:
             self.pending[identifier] = job
             try:
                 require(self.tasks.submit(TaskSpec(identifier, context, KIND, digest(job), identifier,
-                    job["at"], job["at"] + timedelta(minutes=3))))
+                    job["at"], job["at"] + timedelta(seconds=GROWTH_BUDGET_SECONDS))))
             except BaseException:
                 self.pending.pop(identifier, None)
                 raise
@@ -333,7 +339,7 @@ class GrowthProgressService:
             self.pending[batch_id] = batch_job
             try:
                 require(self.tasks.submit(TaskSpec(batch_id, context, KIND, digest(batch_job), batch_id,
-                    batch_job["at"], batch_job["at"] + timedelta(minutes=3))))
+                    batch_job["at"], batch_job["at"] + timedelta(seconds=GROWTH_BUDGET_SECONDS))))
             except BaseException:
                 self.pending.pop(batch_id, None)
                 raise
@@ -445,12 +451,13 @@ class GrowthProgressService:
     def _next_receipts(self, context, *, limit=None):
         max_items = self.batch_limit if limit is None else max(1, int(limit))
         key = CURSOR_PREFIX + digest([self.growth.owner(context), context.scope])
-        with self.runtime.transaction() as connection:
+        with self.runtime.read_snapshot() as connection:
             row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
-            cursor = json.loads(row["value"]) if row else {stream: 0 for stream in TABLES}
-            if type(cursor) is not dict or set(cursor) != set(TABLES) or any(
-                    type(value) is not int or value < 0 for value in cursor.values()):
+            initial_cursor = json.loads(row["value"]) if row else {stream: 0 for stream in TABLES}
+            if type(initial_cursor) is not dict or set(initial_cursor) != set(TABLES) or any(
+                    type(value) is not int or value < 0 for value in initial_cursor.values()):
                 raise TaskError("growth_progress_cursor_invalid", "progress receipt cursor is invalid")
+            cursor = dict(initial_cursor)
             selected = []
             owner_key = digest(self.growth.owner(context))
             row_limit = max(self.page_size, max_items)
@@ -490,9 +497,19 @@ class GrowthProgressService:
                             break
                     if not stream_locked:
                         cursor[stream] = item["scan_id"]
-            connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
-                ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, encode(cursor)))
-            return tuple(selected)
+        if row is None or cursor != initial_cursor:
+            with self.runtime.transaction() as connection:
+                current_row = connection.execute("SELECT value FROM runtime_metadata WHERE key = ?", (key,)).fetchone()
+                if current_row:
+                    current_cursor = json.loads(current_row["value"])
+                    if type(current_cursor) is dict and set(current_cursor) == set(TABLES):
+                        for stream in TABLES:
+                            val = current_cursor.get(stream, 0)
+                            if type(val) is int and val > cursor[stream]:
+                                cursor[stream] = val
+                connection.execute("""INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value""", (key, encode(cursor)))
+        return tuple(selected)
 
     def _next_receipt(self, context):
         batch = self._next_receipts(context, limit=1)

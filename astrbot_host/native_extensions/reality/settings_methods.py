@@ -2,6 +2,7 @@
 from __future__ import annotations
 from companion_v2.execution.models import TaskError
 from .common import *
+from .mobile_gateway_auth_v2 import MOBILE_API_VERSION_V2
 
 class RealitySettingsMethods:
 
@@ -33,6 +34,25 @@ class RealitySettingsMethods:
 
     def _cfg_int(self, key: str, default: int, minimum: int=0, maximum: int | None=None) -> int:
         return _safe_int(self._cfg(key, default), default, minimum, maximum)
+
+    def apply_perception_settings(self, updates: dict[str, Any]) -> bool:
+        """Refresh read policies without replacing the paired mobile gateway."""
+        if not updates or updates.keys() - {'camera', 'health', 'mobile', 'mihome'}:
+            return False
+        mobile = updates.get('mobile', {})
+        if mobile.keys() - {
+            'location_ttl_seconds', 'allow_prompt_coordinates', 'amap_reverse_geocode_enabled',
+            'amap_api_key', 'amap_cache_ttl_seconds', 'amap_request_timeout_seconds',
+            'telemetry_enabled', 'telemetry_ttl_seconds', 'activity_enabled',
+            'activity_ttl_seconds', 'screen_upload_enabled',
+        }:
+            return False
+        if updates.get('mihome', {}).keys() - {'enabled', 'enable_readonly_tool', 'control_tool'}:
+            return False
+        # ExtensionSettings replaces nested dicts on save, including unchanged groups.
+        self.mihome_config = self.config['mihome']
+        self._sync_runtime_config()
+        return True
 
     def _sync_runtime_config(self) -> None:
         """Refresh device runtime fields after config mutation or startup."""
@@ -178,6 +198,29 @@ class RealitySettingsMethods:
                 if type(rotate) is not bool:
                     raise ValueError('令牌轮换参数无效')
                 result = await self._mobile_pairing_token_command(rotate=rotate)
+                if rotate and isinstance(result, dict) and result.get('generated'):
+                    self._mobile_revoke_all_on_token_rotation()
+            elif action == 'mobile_qr_code':
+                base_url = _single_line(payload.get('base_url'), 300)
+                raw_ttl = payload.get('ttl_seconds')
+                ttl_val = None
+                if raw_ttl is not None:
+                    if type(raw_ttl) is not int or not (30 <= raw_ttl <= 300):
+                        raise ValueError('二维码有效期必须在 30 到 300 秒之间')
+                    ttl_val = raw_ttl
+                result = self._mobile_issue_qr_code(base_url=base_url, ttl_seconds=ttl_val)
+            elif action == 'mobile_qr_status':
+                qr_id = _single_line(payload.get('qr_id'), 64)
+                if not qr_id:
+                    raise ValueError('请选择要查询的配对二维码')
+                return {'ok': True, 'result': self._mobile_qr_status(qr_id=qr_id)}
+            elif action == 'mobile_revoke_device':
+                device_id = _single_line(payload.get('device_id'), 80)
+                if not device_id:
+                    raise ValueError('请指定要吊销的设备 ID')
+                user_id = _single_line(payload.get('user_id'), 120) or self._mobile_allowed_user_id()
+                res = self._mobile_revoke_device_for_user(user_id, device_id)
+                result = {'revoked': bool(res.get('found')), **res}
             elif action.startswith('mihome_'):
                 mihome_api = self._mihome_api()
                 handler = getattr(mihome_api, 'page_action', None) if mihome_api is not None else None
@@ -274,8 +317,7 @@ class RealitySettingsMethods:
                         'granted_capabilities': [self._REALITY_TOUCH_CAMERA_CAPABILITY]}
                     self._reality_touch_camera_policy(user)['enabled'] = True
                 else:
-                    user.pop('reality_touch_camera_consent', None)
-                    self._reality_touch_camera_policy(user)['enabled'] = False
+                    self._revoke_camera_consent(user)
                 user.pop('reality_touch_pending_consent', None)
                 self._save_data_sync()
                 result = {'user_id': user_id, 'confirmed': payload['confirmed']}
@@ -320,7 +362,11 @@ class RealitySettingsMethods:
 
     def _reality_touch_configuration_snapshot(self) -> dict[str, Any]:
         """Return editable settings without exposing the mobile pairing secret."""
-        return {'enabled': bool(self.enable_experimental_bluetooth_wakeup), 'vision_provider_id': _single_line(self.plugin_vision_provider_id, 160), 'timezone': _single_line(self.environment_perception_timezone, 80) or 'Asia/Shanghai', 'authorized_user_ids': sorted(self.authorized_user_ids), 'audio_default_playback_volume': _safe_int(self.tts_local_playback_volume, 35, 0, 100), 'home': {'enabled': bool(self.home_enabled), 'provider': _single_line(self.home_provider, 48) or 'home_assistant', 'base_url': _single_line(self.home_base_url, 240), 'access_token_configured': bool(self._cfg_str('home.access_token', '')), 'default_area': _single_line(self.home_default_area, 80), 'request_timeout_seconds': int(self.home_request_timeout_seconds), 'available': bool(self.home_enabled and self.home_base_url and self._cfg_str('home.access_token', ''))}, 'health': {'enabled': bool(self.health_enabled), 'ttl_seconds': int(self.health_ttl_seconds), 'available': bool(self.health_enabled and self._mobile_enabled())}, 'mobile': {'gateway_version': PLUGIN_VERSION, 'api_version': MOBILE_API_VERSION, 'enabled': self._mobile_enabled(), 'host': self._mobile_host(), 'port': self._mobile_port(), 'public_base_url': _single_line(self._cfg_str('mobile.public_base_url', ''), 300).rstrip('/'), 'allowed_user_id': self._mobile_allowed_user_id(), 'core_user_id': self._mobile_core_user_id(), 'session_ttl_hours': self._cfg_int('mobile.session_ttl_hours', 168, 1, 720), 'location_ttl_seconds': self._mobile_location_ttl(), 'amap_reverse_geocode_enabled': self._mobile_amap_enabled(), 'amap_api_key_configured': bool(self._mobile_amap_api_key()), 'amap_cache_ttl_seconds': self._mobile_amap_cache_ttl(), 'amap_request_timeout_seconds': self._mobile_amap_timeout_seconds(), 'telemetry_enabled': self._mobile_telemetry_enabled(), 'telemetry_ttl_seconds': self._mobile_telemetry_ttl(), 'activity_enabled': self._mobile_activity_enabled(), 'activity_ttl_seconds': self._mobile_activity_ttl(), 'proxy_rooms': self._cfg_bool('mobile.proxy_rooms', True), 'screen_upload_enabled': self._mobile_screen_upload_enabled(), 'pairing_token_configured': bool(self._mobile_pairing_token()), 'running': self._mobile_server_runner is not None, 'bound_port': _safe_int(self._mobile_server_bound_port, 0, 0, 65535), 'active_sessions': len(self._mobile_sessions)}}
+        endpoint_info = self._mobile_gateway_endpoint_suggestions()
+        allowed_uid = self._mobile_allowed_user_id()
+        devices = self._mobile_list_devices_for_user(allowed_uid) if allowed_uid else self._mobile_list_devices_for_user('')
+        active_refresh_count = len(getattr(self, '_mobile_refresh_tokens', {}) or {})
+        return {'enabled': bool(self.enable_experimental_bluetooth_wakeup), 'vision_provider_id': _single_line(self.plugin_vision_provider_id, 160), 'timezone': _single_line(self.environment_perception_timezone, 80) or 'Asia/Shanghai', 'authorized_user_ids': sorted(self.authorized_user_ids), 'audio_default_playback_volume': _safe_int(self.tts_local_playback_volume, 35, 0, 100), 'home': {'enabled': bool(self.home_enabled), 'provider': _single_line(self.home_provider, 48) or 'home_assistant', 'base_url': _single_line(self.home_base_url, 240), 'access_token_configured': bool(self._cfg_str('home.access_token', '')), 'default_area': _single_line(self.home_default_area, 80), 'request_timeout_seconds': int(self.home_request_timeout_seconds), 'available': bool(self.home_enabled and self.home_base_url and self._cfg_str('home.access_token', ''))}, 'health': {'enabled': bool(self.health_enabled), 'ttl_seconds': int(self.health_ttl_seconds), 'available': bool(self.health_enabled and self._mobile_enabled())}, 'mobile': {'gateway_version': PLUGIN_VERSION, 'api_version': MOBILE_API_VERSION_V2, 'enabled': self._mobile_enabled(), 'host': self._mobile_host(), 'port': self._mobile_port(), 'public_base_url': _single_line(self._cfg_str('mobile.public_base_url', ''), 300).rstrip('/'), 'allowed_user_id': allowed_uid, 'core_user_id': self._mobile_core_user_id(), 'session_ttl_hours': self._cfg_int('mobile.session_ttl_hours', 168, 1, 720), 'location_ttl_seconds': self._mobile_location_ttl(), 'location_grace_ttl_seconds': self._mobile_location_grace_ttl(), 'allow_prompt_coordinates': self._cfg_bool('mobile.allow_prompt_coordinates', False), 'amap_reverse_geocode_enabled': self._mobile_amap_enabled(), 'amap_api_key_configured': bool(self._mobile_amap_api_key()), 'amap_cache_ttl_seconds': self._mobile_amap_cache_ttl(), 'amap_request_timeout_seconds': self._mobile_amap_timeout_seconds(), 'telemetry_enabled': self._mobile_telemetry_enabled(), 'telemetry_ttl_seconds': self._mobile_telemetry_ttl(), 'activity_enabled': self._mobile_activity_enabled(), 'activity_ttl_seconds': self._mobile_activity_ttl(), 'proxy_rooms': self._cfg_bool('mobile.proxy_rooms', True), 'screen_upload_enabled': self._mobile_screen_upload_enabled(), 'pairing_token_configured': bool(self._mobile_pairing_token()), 'running': self._mobile_server_runner is not None, 'bound_port': _safe_int(self._mobile_server_bound_port, 0, 0, 65535), 'active_sessions': len(self._mobile_sessions), 'active_refresh_tokens': active_refresh_count, 'paired_devices_count': len(devices), 'devices': devices, 'suggested_urls': endpoint_info['suggested_urls'], 'default_url': endpoint_info['default_url'], 'gateway_port': endpoint_info['gateway_port'], 'gateway_bind_host': endpoint_info['gateway_bind_host'], 'bind_host_is_loopback': endpoint_info['bind_host_is_loopback'], 'state_disk_protected': bool(getattr(self, '_mobile_state_disk_protected', False))}}
 
     async def _reality_touch_save_global_config(self, payload: dict[str, Any]) -> dict[str, Any]:
         enabled = self._coerce_config_bool(payload.get('enabled'), False)
@@ -345,7 +391,7 @@ class RealitySettingsMethods:
             self._set_group_config_field('home', 'access_token', home_token)
         for key, value in {'enabled': self._coerce_config_bool(health.get('enabled'), False), 'ttl_seconds': _safe_int(health.get('ttl_seconds'), 3600, 60, 604800)}.items():
             self._set_group_config_field('health', key, value)
-        mobile_values = {'enabled': self._coerce_config_bool(mobile.get('enabled'), False), 'host': _single_line(mobile.get('host'), 120) or '0.0.0.0', 'port': _safe_int(mobile.get('port'), 6322, 1, 65535), 'public_base_url': _single_line(mobile.get('public_base_url'), 300).rstrip('/'), 'allowed_user_id': _single_line(mobile.get('allowed_user_id'), 120), 'session_ttl_hours': _safe_int(mobile.get('session_ttl_hours'), 168, 1, 720), 'location_ttl_seconds': _safe_int(mobile.get('location_ttl_seconds'), 900, 60, 86400), 'amap_reverse_geocode_enabled': self._coerce_config_bool(mobile.get('amap_reverse_geocode_enabled'), False), 'amap_cache_ttl_seconds': _safe_int(mobile.get('amap_cache_ttl_seconds'), 1800, 60, 604800), 'amap_request_timeout_seconds': _safe_int(mobile.get('amap_request_timeout_seconds'), 5, 1, 20), 'telemetry_enabled': self._coerce_config_bool(mobile.get('telemetry_enabled'), False), 'telemetry_ttl_seconds': _safe_int(mobile.get('telemetry_ttl_seconds'), 3600, 60, 604800), 'activity_enabled': self._coerce_config_bool(mobile.get('activity_enabled'), False), 'activity_ttl_seconds': _safe_int(mobile.get('activity_ttl_seconds'), 900, 60, 86400), 'proxy_rooms': self._coerce_config_bool(mobile.get('proxy_rooms'), True), 'screen_upload_enabled': self._coerce_config_bool(mobile.get('screen_upload_enabled'), True)}
+        mobile_values = {'enabled': self._coerce_config_bool(mobile.get('enabled'), False), 'host': _single_line(mobile.get('host'), 120) or '0.0.0.0', 'port': _safe_int(mobile.get('port'), 6322, 1, 65535), 'public_base_url': _single_line(mobile.get('public_base_url'), 300).rstrip('/'), 'allowed_user_id': _single_line(mobile.get('allowed_user_id'), 120), 'session_ttl_hours': _safe_int(mobile.get('session_ttl_hours'), 168, 1, 720), 'location_ttl_seconds': _safe_int(mobile.get('location_ttl_seconds'), 900, 60, 86400), 'allow_prompt_coordinates': self._coerce_config_bool(mobile.get('allow_prompt_coordinates'), False), 'amap_reverse_geocode_enabled': self._coerce_config_bool(mobile.get('amap_reverse_geocode_enabled'), False), 'amap_cache_ttl_seconds': _safe_int(mobile.get('amap_cache_ttl_seconds'), 1800, 60, 604800), 'amap_request_timeout_seconds': _safe_int(mobile.get('amap_request_timeout_seconds'), 5, 1, 20), 'telemetry_enabled': self._coerce_config_bool(mobile.get('telemetry_enabled'), False), 'telemetry_ttl_seconds': _safe_int(mobile.get('telemetry_ttl_seconds'), 3600, 60, 604800), 'activity_enabled': self._coerce_config_bool(mobile.get('activity_enabled'), False), 'activity_ttl_seconds': _safe_int(mobile.get('activity_ttl_seconds'), 900, 60, 86400), 'proxy_rooms': self._coerce_config_bool(mobile.get('proxy_rooms'), True), 'screen_upload_enabled': self._coerce_config_bool(mobile.get('screen_upload_enabled'), True)}
         for key, value in mobile_values.items():
             self._set_group_config_field('mobile', key, value)
         pairing_token = _single_line(mobile.get('pairing_token'), 240)

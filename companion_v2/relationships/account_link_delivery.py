@@ -63,6 +63,32 @@ class PrivateAccountDelivery:
             return None
         return group if group.get("proactive", {}).get("mode", "off") != "off" else None
 
+    def planning_peers(self, context, *, at):
+        """Resolve live peers for coordination under the current proactive association."""
+        try:
+            current = member_for(context)
+            group = self._group(context)
+            if not group:
+                return ()
+            require(self.app.tasks.check_context_access(context, action=GROUP, observed_at=at))
+        except (TaskError, ValueError):
+            return ()
+
+        peers = []
+        for member in group["members"]:
+            if member == current or self.app.private_account_link_persona(member) != group["persona_id"]:
+                continue
+            try:
+                peer = self.resolve(member)
+                if member_for(peer) != member:
+                    continue
+                for action in (GROUP, "conversation.reply"):
+                    require(self.app.tasks.check_context_access(peer, action=action, observed_at=at))
+            except (TaskError, ValueError, KeyError, TypeError):
+                continue
+            peers.append(peer)
+        return tuple(peers)
+
     def _eligible(self, context, original, group, purpose, logical_key):
         current = self._group(original)
         check = self.app.private_account_link_persona
@@ -200,6 +226,32 @@ class PrivateAccountDelivery:
     def actual_context(self, delivery_id):
         journal = self._read(PREFIX + delivery_id)
         return TaskContext.restore(journal["target_context"]) if journal and journal.get("target_context") else None
+
+    def prefetch_actual_contexts(self, delivery_ids):
+        """Batch-load linked target contexts for multiple deliveries in one chunked metadata query."""
+        ids = tuple(dict.fromkeys(did for did in delivery_ids if isinstance(did, str) and did))
+        result = {did: None for did in ids}
+        if not ids:
+            return result
+        key_to_id = {PREFIX + did: did for did in ids}
+        keys = tuple(key_to_id.keys())
+        for start in range(0, len(keys), 400):
+            chunk = keys[start:start + 400]
+            marks = ",".join("?" for _ in chunk)
+            for row in self.runtime.read_all(
+                f"SELECT key, value FROM runtime_metadata WHERE key IN ({marks})",
+                chunk,
+            ):
+                did = key_to_id.get(row["key"])
+                if did is None:
+                    continue
+                try:
+                    journal = json.loads(row["value"])
+                except (TypeError, ValueError):
+                    continue
+                if isinstance(journal, dict) and journal.get("target_context"):
+                    result[did] = TaskContext.restore(journal["target_context"])
+        return result
 
     async def send(self, envelope, request, sender):
         if request.owner != GROUP or self._pinned_diagnostic(request):

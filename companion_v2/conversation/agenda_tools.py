@@ -29,7 +29,10 @@ TOOL_FIELDS = {
     "memo.edit": (frozenset({"memo_id", "expected_revision", "changes"}), frozenset()),
     **{f"memo.{action}": (frozenset({"memo_id", "expected_revision"}), frozenset())
        for action in ("complete", "reopen", "pin", "unpin", "delete")},
-    "reminder.create": (frozenset(), frozenset({"schedule", "message", "memo_id", "expected_memo_revision"})),
+    "reminder.create": (
+        frozenset(),
+        frozenset({"schedule", "message", "memo_id", "expected_memo_revision", "trigger_on_speaker_id"}),
+    ),
     "reminder.read": (frozenset({"reminder_id"}), frozenset()),
     "reminder.list": (frozenset(), frozenset({"limit", "after_id"})),
     "reminder.cancel": (frozenset({"reminder_id", "expected_revision"}), frozenset()),
@@ -42,6 +45,10 @@ CONSOLIDATED_AGENDA_ACTIONS = frozenset({AGENDA_MEMO_ACTION, AGENDA_REMINDER_ACT
 MEMO_SUBACTIONS = ("create", "read", "list", "edit", "complete", "reopen", "pin", "unpin", "delete", "lookup")
 REMINDER_SUBACTIONS = ("create", "read", "list", "cancel", "reschedule", "lookup")
 AGENDA_READ_ACTIONS = frozenset({"memo.read", "memo.list", "reminder.read", "reminder.list", "operation.lookup"})
+REMINDER_NEGOTIATION_SCHEMA_HINT = (
+    "对方只给模糊时间（如「一会」「晚点」）时先自然商定具体时间再 create；"
+    "若之后改期或调整时长，用 reschedule 更新原提醒。"
+)
 
 
 def resolve_agenda_action(tool_action: str, arguments: Mapping[str, object]) -> tuple[str, dict[str, object]]:
@@ -168,7 +175,14 @@ class AgendaRoleSession:
                 "reminder.read": self.service.read_reminder, "reminder.list": self.service.list_reminders,
                 "operation.lookup": self.service.receipt,
             }
-            reader = lambda: require(readers[action](self.actor, target=self.target, observed_at=self.now(), **parameters))
+            def _read_value(act=action, params=parameters):
+                raw = require(readers[act](self.actor, target=self.target, observed_at=self.now(), **params))
+                if act == "reminder.read":
+                    return self.service.present_reminder(raw)
+                if act == "reminder.list":
+                    return tuple(self.service.present_reminder(item) for item in raw)
+                return raw
+            reader = _read_value
             value = reader()
         elif action == "memo.create":
             if "schedule" in parameters:
@@ -275,7 +289,8 @@ class AgendaRoleSession:
         identifier = document[domain + "_id"]
         reader = self.service.read_memo if domain == "memo" else self.service.read_reminder
         current = require(reader(self.actor, target=self.target, observed_at=self.now(), **{domain + "_id": identifier}))
-        if encode(current) == encode(document):
+        presented = self.service.present_reminder(current) if domain == "reminder" else current
+        if encode(presented) == encode(document):
             return
         revision = document["revision"]
         for result, arguments in later_results:

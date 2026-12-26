@@ -59,6 +59,7 @@
     {text: "从我熟悉的性格出发", hint: "先定反差感，再慢慢补全细节"},
   ];
   const STALE_STAGE_INPUT_RE = /^我们先聊“([^”]+)”这一部分。$/;
+  const TURN_TIMEOUT_MS = 135000;
   const errors = {
     dashboard_identity_required: "请从已登录的 AstrBot 管理界面打开此页。",
     core_access_required: "当前账号没有管理本安装的权限。",
@@ -69,6 +70,7 @@
     persona_designer_source_required: "先输入人设，或从“切换人设”载入一份。",
     persona_designer_draft_required: "先生成或填写一份人设稿，再进行情景试演。",
     persona_designer_response_invalid: "模型返回的设计结果不完整，请重试本轮或换一个文本模型。",
+    persona_designer_tools_unavailable: "共创页只能参考当前材料。请贴出要核对的原文，或直接说想修改的地方。",
     persona_designer_context_full: "这次设计的内容较长，请先保存草稿，再精简对话后继续。",
     persona_designer_busy: "还有一轮设计正在生成，请等待完成或先停止生成。",
     persona_designer_timeout: "本轮生成超时，输入与设计内容仍保留，可以重试。",
@@ -175,10 +177,29 @@
   async function api(method, path, body, timeoutMs = 18000) {
     return unwrap(await bridge[method === "GET" ? "apiGet" : "apiPost"](path, body, {timeoutMs}));
   }
-  function notice(message = "", error = false) {
-    $("notice").textContent = message;
-    $("notice").classList.toggle("error", error);
-    $("notice").hidden = !message;
+  function notice(message = "", error = false, opts = {}) {
+    const el = $("notice");
+    if (!el) return;
+    const nearComposer = Boolean(opts?.nearComposer) || (Boolean(error) && Boolean(message) && message === session().error);
+    if (message) {
+      const anchor = nearComposer ? $("composer") : document.querySelector(".stages");
+      anchor?.before(el);
+    }
+    el.replaceChildren();
+    const hasAction = Boolean(message && opts?.actionLabel && typeof opts?.onAction === "function");
+    if (message) {
+      el.append(node("span", message, "notice-text"));
+      if (hasAction) {
+        const actionBtn = node("button", opts.actionLabel, "button small notice-action");
+        actionBtn.type = "button";
+        actionBtn.addEventListener("click", opts.onAction);
+        el.append(actionBtn);
+      }
+    }
+    el.classList.toggle("error", Boolean(error));
+    el.classList.toggle("has-action", hasAction);
+    el.hidden = !message;
+    if (message && nearComposer) el.scrollIntoView?.({block: "nearest"});
   }
   function syncLocalDraft(mode, documentOrNull) {
     writeDirectLocal(mode, documentOrNull);
@@ -186,7 +207,19 @@
       api("POST", "designer/local-draft", {mode, document: documentOrNull}).catch(() => {});
     }
   }
+  const PERSIST_DEBOUNCE_MS = 250;
+  let persistTimer = null, persistDirty = false, persistPendingMode = null;
+  const lastInputPersistByMode = {optimize: 0, create: 0};
+  function clearPersistTimer() {
+    if (persistTimer !== null) {
+      clearTimeout(persistTimer);
+      persistTimer = null;
+    }
+  }
   function persist(syncMode = null) {
+    clearPersistTimer();
+    persistDirty = false;
+    persistPendingMode = null;
     if (disposed || !bridge) return Promise.resolve();
     const modes = syncMode && syncMode !== root.activeMode ? [root.activeMode, syncMode] : [root.activeMode];
     for (const mode of modes) {
@@ -194,8 +227,41 @@
       if (currentDoc) syncLocalDraft(mode, hasDocumentContent(currentDoc) ? currentDoc : null);
     }
     return api("POST", "designer/client-state", root).catch(() => {
-      notice("页面内的进度暂未同步，请先保存草稿，再切换其他页面。", true);
+      if (!disposed) notice("页面内的进度暂未同步，请先保存草稿，再切换其他页面。", true);
     });
+  }
+  function schedulePersist(syncMode = null) {
+    if (disposed || !bridge) return;
+    if (syncMode) persistPendingMode = syncMode;
+    const mode = root.activeMode;
+    const now = Date.now();
+    const elapsed = now - (lastInputPersistByMode[mode] || 0);
+    if (persistTimer === null && elapsed >= PERSIST_DEBOUNCE_MS) {
+      lastInputPersistByMode[mode] = now;
+      const targetMode = persistPendingMode;
+      void persist(targetMode);
+      persistTimer = setTimeout(() => {
+        persistTimer = null;
+        if (persistDirty) void flushPersist();
+      }, PERSIST_DEBOUNCE_MS);
+      return;
+    }
+    persistDirty = true;
+    clearPersistTimer();
+    persistTimer = setTimeout(() => {
+      persistTimer = null;
+      if (persistDirty) void flushPersist();
+    }, PERSIST_DEBOUNCE_MS);
+  }
+  function flushPersist(syncMode = null) {
+    const mode = syncMode || persistPendingMode;
+    const shouldWrite = persistDirty || Boolean(syncMode);
+    clearPersistTimer();
+    persistDirty = false;
+    persistPendingMode = null;
+    if (!shouldWrite || disposed || !bridge) return Promise.resolve();
+    lastInputPersistByMode[root.activeMode] = Date.now();
+    return persist(mode);
   }
   function overLimitField(d) {
     const checks = [
@@ -560,7 +626,12 @@
       void maybeAutoPreloadOptimizePersona();
       render();
     } catch (error) {
-      if (!disposed && seq === optionsSeq) notice(errorText(error), true);
+      if (!disposed && seq === optionsSeq) {
+        notice(errorText(error), true, {
+          actionLabel: "重新读取配置",
+          onAction: () => void loadOptions(true),
+        });
+      }
     } finally {
       if (seq === optionsSeq) {
         optionsBusy = false;
@@ -577,38 +648,103 @@
       && value.options.every(value => typeof value === "string" && value.length <= 300);
   }
   async function sendTurn(action, text, retry) {
-    if (generating() || working) return;
+    void flushPersist();
     const current = session(), d = doc();
+    if (working) {
+      notice("正在处理上一项操作，请稍候再发送。", false, {nearComposer: true});
+      return;
+    }
+    if (generating()) {
+      const ownBusy = Boolean(current.pending);
+      if (!ownBusy) {
+        const otherMode = root.activeMode === "optimize" ? "create" : "optimize";
+        notice(`「${LABELS[otherMode]}」正在生成中，请等待完成或切回该模式停止后再发送。`, false, {nearComposer: true});
+      } else {
+        notice("本轮正在生成中，请稍候或点击「停止生成」。", false, {nearComposer: true});
+      }
+      return;
+    }
+    if (!loaded) {
+      notice(
+        optionsBusy ? "正在读取模型与人设配置，请稍候再试。" : "模型与人设配置尚未读取成功，暂时无法发送。",
+        !optionsBusy,
+        optionsBusy
+          ? {nearComposer: true}
+          : {nearComposer: true, actionLabel: "重新读取配置", onAction: () => void loadOptions(true)},
+      );
+      return;
+    }
     const limitIssue = overLimitField(d);
     if (limitIssue) {
       if (limitIssue.key === "source_text") { sourceExpandedOverride = true; render(); }
-      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再继续。`, true);
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再继续。`, true, {nearComposer: true});
       return;
     }
     if (!options.models.some(m => m.id === d.provider_id)) { $("model-dialog").showModal(); return; }
     if (d.mode === "optimize" && !d.source_text.trim()) {
       sourceExpandedOverride = true;
       render();
-      notice(errors.persona_designer_source_required, true);
+      notice(errors.persona_designer_source_required, true, {nearComposer: true});
       $("source-text").focus();
       return;
     }
-    if (action === "tryout" && !d.draft.trim()) { notice(errors.persona_designer_draft_required, true); return; }
+    if (action === "tryout" && !d.draft.trim()) { notice(errors.persona_designer_draft_required, true, {nearComposer: true}); return; }
     const user = text || (action === "draft" ? "请根据已经确认的内容，整理一份可编辑的人设稿。"
       : action === "tryout" ? "请按当前人设稿进行日常聊天、工具结果转述、被指出疏漏三组情景试演。"
       : d.input.trim() ? d.input : d.mode === "optimize" ? "请先分析这份人设，给出具体的优化建议，和我逐步确认。" : "我还没有完整想法，请给几个具体方向，和我逐步设计。" );
-    const state = {...copy(d), messages: retry ? copy(retry.state.messages)
+    const useRetry = retry && (action !== "chat" || retry.state.input === d.input);
+    const state = {...copy(d), messages: useRetry ? copy(retry.state.messages)
       : [...copy(d.messages), {role: "user", content: user}], options: []};
-    if (state.messages.length > 98) { notice("当前对话较长，请保存草稿后开始新的设计。", true); return; }
+    if (state.messages.length > 98) { notice("当前对话较长，请保存草稿后开始新的设计。", true, {nearComposer: true}); return; }
     const request = {request_id: uid(), action, state};
-    current.pending = {id: request.request_id, action, state,
+    const pending = {id: request.request_id, action, state, deadline: Date.now() + TURN_TIMEOUT_MS,
       input: action === "chat" && state.messages[state.messages.length - 1]?.content === d.input ? d.input : null};
+    current.pending = pending;
     delete current.retry; delete current.error;
     notice(); render();
     await persist();
-    if (disposed) return;
-    api("POST", "designer/turn", request, 135000).catch(() => {}).finally(() => { if (!disposed) poll(); });
-    schedulePoll();
+    if (disposed || current.pending !== pending) return;
+    let receipt;
+    try {
+      const data = await api("POST", "designer/turn", request, TURN_TIMEOUT_MS);
+      receipt = {status: "done", data};
+    } catch (error) {
+      receipt = {status: "failed", code: error.code || "bridge_timeout"};
+    }
+    await finishTurn(d.mode, pending, receipt);
+  }
+  // The mounted editor gets the reply directly. A remounted editor recovers
+  // the same turn from the parent page's receipt, even after a mode switch.
+  async function finishTurn(mode, pending, receipt) {
+    const current = root.sessions[mode];
+    if (disposed || current.pending !== pending) return;
+    const d = current.document;
+    let failure = "";
+    try {
+      if (receipt.status === "missing") throw new Error("persona_designer_stopped");
+      if (receipt.status === "failed") throw new Error(receipt.code);
+      const reply = unwrap(receipt.data);
+      if (!validReply(reply)) throw new Error("persona_designer_response_invalid");
+      Object.assign(d, {messages: [...pending.state.messages, {role: "assistant", content: reply.reply}],
+        options: reply.options, confirmed: reply.confirmed, stage: reply.stage, draft: reply.draft, lorebook: reply.lorebook});
+      if (pending.input !== null && d.input === pending.input) d.input = "";
+    } catch (error) {
+      if (error.message === "bridge_timeout") {
+        api("POST", "designer/cancel", {request_id: pending.id}).catch(() => {});
+        failure = errors.persona_designer_timeout;
+      } else {
+        failure = errorText(error);
+      }
+      if (pending.action !== "chat" || pending.state.input === d.input) {
+        current.retry = {action: pending.action, state: pending.state};
+      }
+      current.error = failure;
+    }
+    delete current.pending;
+    if (mode === root.activeMode) { notice(failure, !!failure, {nearComposer: !!failure}); render(); }
+    else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回查看。" : "本轮已完成，可以切回查看。"), !!failure, {nearComposer: !!failure}); controls(); }
+    await persist(mode);
+    if (!disposed) await api("POST", "designer/client-ack", {id: "turn:" + pending.id}).catch(() => {});
   }
   function schedulePoll() {
     clearTimeout(pollTimer);
@@ -622,23 +758,18 @@
       for (const [mode, current] of Object.entries(root.sessions)) {
         const pending = current.pending;
         if (!pending) continue;
-        const receipt = await api("GET", "designer/client-result", {id: "turn:" + pending.id});
-        if (disposed || current.pending !== pending || receipt.status === "pending") continue;
-        let failure;
+        pending.deadline ??= Date.now() + TURN_TIMEOUT_MS;
+        let receipt;
         try {
-          if (receipt.status === "missing") throw new Error("persona_designer_stopped");
-          if (receipt.status === "failed") throw Object.assign(new Error(receipt.code), {code: receipt.code});
-          const reply = unwrap(receipt.data);
-          if (!validReply(reply)) throw new Error("persona_designer_response_invalid");
-          Object.assign(current.document, {messages: [...pending.state.messages, {role: "assistant", content: reply.reply}],
-            options: reply.options, confirmed: reply.confirmed, stage: reply.stage, draft: reply.draft, lorebook: reply.lorebook});
-          if (pending.input !== null && current.document.input === pending.input) current.document.input = "";
-        } catch (error) { failure = errorText(error); current.retry = {action: pending.action, state: pending.state}; current.error = failure; }
-        delete current.pending;
-        await persist(mode);
-        await api("POST", "designer/client-ack", {id: "turn:" + pending.id});
-        if (mode === root.activeMode) { notice(failure || "", !!failure); render(); }
-        else { notice(LABELS[mode] + (failure ? "本轮未完成，可切回重试。" : "本轮已完成，可以切回查看。"), !!failure); controls(); }
+          receipt = await api("GET", "designer/client-result", {id: "turn:" + pending.id});
+        } catch (error) {
+          if (Date.now() < pending.deadline) throw error;
+        }
+        if (!receipt || receipt.status === "pending") {
+          if (Date.now() < pending.deadline) continue;
+          receipt = {status: "failed", code: "bridge_timeout"};
+        }
+        await finishTurn(mode, pending, receipt);
       }
       const save = root.pendingSave;
       if (save) {
@@ -657,15 +788,22 @@
     polling = false; schedulePoll();
   }
   async function stopTurn() {
-    const pending = session().pending;
+    const mode = root.activeMode, pending = session().pending;
     if (!pending) return;
-    try { await api("POST", "designer/cancel", {request_id: pending.id}); notice("已请求停止，正在确认本轮状态。"); }
-    catch (error) { notice(errorText(error), true); }
+    try {
+      const result = await api("POST", "designer/cancel", {request_id: pending.id});
+      if (typeof result.cancelled === "boolean") {
+        await finishTurn(mode, pending, {status: "failed", code: "persona_designer_cancelled"});
+      }
+    } catch (error) {
+      if (session().pending === pending) notice(errorText(error), true, {nearComposer: true});
+    }
   }
   function openSave() {
+    void flushPersist();
     const limitIssue = overLimitField(doc());
     if (limitIssue) {
-      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再保存草稿。`, true);
+      notice(`${limitIssue.label}当前共 ${limitIssue.used.toLocaleString("zh-CN")} 字，已超出 ${limitIssue.max.toLocaleString("zh-CN")} 字上限，请精简后再保存草稿。`, true, {nearComposer: true});
       return;
     }
     $("draft-title").value = LABELS[root.activeMode] + " · " + new Date().toLocaleString("zh-CN", {hour12: false});
@@ -942,6 +1080,7 @@
     sourceExpandedOverride = null;
   }
   document.querySelectorAll("[data-mode]").forEach(button => button.addEventListener("click", () => {
+    void flushPersist();
     selectMode(button.dataset.mode);
     persist(); notice(session().error || "", !!session().error);
     void maybeAutoPreloadOptimizePersona();
@@ -962,11 +1101,16 @@
   for (const [id, key] of [["source-text", "source_text"], ["chat-input", "input"], ["confirmed", "confirmed"], ["draft-text", "draft"], ["lorebook", "lorebook"]]) {
     $(id).addEventListener("input", () => {
       doc()[key] = $(id).value;
+      if (key === "input" && session().retry?.action === "chat") {
+        delete session().retry;
+        delete session().error;
+        notice();
+      }
       if (key === "source_text") {
         sourceExpandedOverride = true;
         paintSourcePanel(doc());
       }
-      persist(); controls();
+      schedulePersist(); controls();
     });
   }
   document.querySelectorAll("[data-close]").forEach(button => button.addEventListener("click", () => button.closest("dialog").close()));
@@ -1019,6 +1163,7 @@
   }
   $("persona-select").addEventListener("change", () => paintPersonaCards($("persona-select").value));
   async function loadPersona(id) {
+    void flushPersist();
     const current = session(), mode = root.activeMode;
     if (!id || working || generating() || root.pendingSave) return;
     working = true; $("load-persona").disabled = true; controls();
@@ -1166,7 +1311,7 @@
       await poll();
     } catch (error) { notice(errorText(error), true); }
   }
-  window.addEventListener("pagehide", () => { disposed = true; optionsSeq++; optionsBusy = false; clearTimeout(pollTimer); root = fresh(); render(); });
+  window.addEventListener("pagehide", () => { void flushPersist(); disposed = true; optionsSeq++; optionsBusy = false; clearTimeout(pollTimer); clearPersistTimer(); root = fresh(); render(); });
   window.addEventListener("pageshow", event => { if (event.persisted) { disposed = false; initialize(); } });
   render(); initialize();
 })();

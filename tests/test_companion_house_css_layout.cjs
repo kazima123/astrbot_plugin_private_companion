@@ -335,7 +335,7 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
   }
   assert.deepStrictEqual(issues, [], issues.join("\n"));
 
-  for (const file of ["text-page.css", "bundle.css"]) {
+  for (const file of ["text-page.css", "subpages-bundle.css"]) {
     const rules = parseCssRules(read(file));
     const quoteTag = rules.find((r) => r.selector === ".qq-quote-tag");
     assert.ok(quoteTag, `${file} 缺少合法顶层选择器 .qq-quote-tag`);
@@ -343,7 +343,7 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
     assert.match(quoteTag.body, /color:\s*var\(--t-accent-ink\)/);
   }
 
-  for (const file of ["workbench.css", "bundle.css"]) {
+  for (const file of ["workbench.css", "subpages-bundle.css"]) {
     const rules = parseCssRules(read(file));
     for (const sel of [
       ".wb-field:has(.wb-quotes)",
@@ -357,167 +357,20 @@ test("全站样式表无字面量 \\n 或残留 */，本 PR 负责样式表无�
   }
 });
 
-test("index.html 与 performance-gate.js 保证 bundle.css 始终在 ui-field-align.css 之前进入级联", async () => {
+test("index.html 保证 home-bundle.css 与 subpages-bundle.css 始终在 ui-field-align.css 之前进入级联", () => {
   const indexHtml = read("index.html");
-  const start = indexHtml.indexOf('<template id="companion-full-assets">');
-  const end = indexHtml.indexOf("</template>", start);
-  assert.ok(start > 0 && end > start, "缺少 companion-full-assets 模板");
+  assert.doesNotMatch(indexHtml, /<template\s+id="companion-full-assets">/, "index.html 不应保留惰性 companion-full-assets 模板");
+  assert.doesNotMatch(indexHtml, /performance-gate\.js/, "index.html 不应引用已移除的 performance-gate.js");
 
-  const templateHtml = indexHtml.slice(start, end);
-  const templateLinks = [...templateHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"?]+)[^"]*"/g)].map((m) => m[1]);
-  assert.ok(templateLinks.includes("bundle.css"), "模板内缺少 bundle.css");
-  assert.ok(templateLinks.includes("ui-field-align.css"), "模板内缺少 ui-field-align.css");
+  const links = [...indexHtml.matchAll(/<link\s+rel="stylesheet"\s+href="([^"?]+)[^"]*"/g)].map((m) => m[1]);
+  assert.ok(links.includes("home-bundle.css"), "index.html 缺少 home-bundle.css");
+  assert.ok(links.includes("subpages-bundle.css"), "index.html 缺少 subpages-bundle.css");
+  assert.ok(links.includes("ui-field-align.css"), "index.html 缺少 ui-field-align.css");
   assert.ok(
-    templateLinks.indexOf("bundle.css") < templateLinks.indexOf("ui-field-align.css"),
-    `模板内 bundle.css 必须早于 ui-field-align.css，实际顺序：${templateLinks.join(" -> ")}`,
+    links.indexOf("home-bundle.css") < links.indexOf("subpages-bundle.css")
+      && links.indexOf("subpages-bundle.css") < links.indexOf("ui-field-align.css"),
+    `index.html 内 home-bundle.css -> subpages-bundle.css 必须早于 ui-field-align.css，实际顺序：${links.join(" -> ")}`,
   );
-
-  const outsideTemplate = indexHtml.slice(0, start) + indexHtml.slice(end);
-  assert.doesNotMatch(outsideTemplate, /href="ui-field-align\.css/, "ui-field-align.css 不应留在 template 之外");
-
-  const gateSource = read("performance-gate.js");
-
-  function makeNode(tagName, attrs = {}) {
-    const listeners = new Map();
-    const attrMap = new Map(Object.entries(attrs));
-    const node = {
-      nodeType: 1,
-      tagName,
-      parentNode: null,
-      async: true,
-      defer: true,
-      getAttribute(k) { return attrMap.has(k) ? attrMap.get(k) : null; },
-      setAttribute(k, v) { attrMap.set(k, String(v)); },
-      addEventListener(type, fn) {
-        if (!listeners.has(type)) listeners.set(type, []);
-        listeners.get(type).push(fn);
-      },
-      dispatch(type) {
-        for (const fn of (listeners.get(type) || []).splice(0)) fn();
-      },
-      cloneNode() {
-        return makeNode(tagName, Object.fromEntries(attrMap.entries()));
-      },
-    };
-    return node;
-  }
-
-  const headChildren = [];
-  const head = {
-    childNodes: headChildren,
-    appendChild(node) {
-      node.parentNode = head;
-      headChildren.push(node);
-      return node;
-    },
-    insertBefore(node, ref) {
-      node.parentNode = head;
-      const idx = ref ? headChildren.indexOf(ref) : -1;
-      if (idx >= 0) headChildren.splice(idx, 0, node);
-      else headChildren.push(node);
-      return node;
-    },
-  };
-
-  const templateNodes = templateLinks.map((href) => makeNode("LINK", { rel: "stylesheet", href }));
-  const templateEl = makeNode("TEMPLATE", { id: "companion-full-assets" });
-  templateEl.content = { childNodes: templateNodes };
-  const trailingStaticLink = makeNode("LINK", { rel: "stylesheet", href: "trailing-override.css" });
-  head.appendChild(templateEl);
-  head.appendChild(trailingStaticLink);
-
-  const rootAttrs = new Set(["data-companion-booting"]);
-  const rootEl = {
-    dataset: {},
-    removeAttribute(name) { rootAttrs.delete(name); },
-    hasAttribute(name) { return rootAttrs.has(name); },
-  };
-
-  const timers = [];
-  const sandbox = {
-    document: {
-      documentElement: rootEl,
-      head,
-      body: { replaceChildren() {}, className: "" },
-      getElementById(id) { return id === "companion-full-assets" ? templateEl : null; },
-      createElement(tag) { return makeNode(tag.toUpperCase()); },
-    },
-    window: {
-      AstrBotPluginPage: {
-        ready: async () => ({}),
-        apiGet: async (endpoint) => {
-          assert.equal(endpoint, "host/performance");
-          return { status: "ok", data: { enabled: false } };
-        },
-      },
-      location: { reload() {} },
-    },
-    setTimeout(fn, ms) {
-      const id = timers.length + 1;
-      timers.push({ id, fn, ms, cleared: false });
-      return id;
-    },
-    clearTimeout(id) {
-      const item = timers.find((t) => t.id === id);
-      if (item) item.cleared = true;
-    },
-  };
-
-  vm.runInNewContext(gateSource, sandbox);
-  await new Promise((resolve) => setImmediate(resolve));
-
-  const sheetOrder = headChildren
-    .filter((n) => n.tagName === "LINK" && n.getAttribute("rel") === "stylesheet")
-    .map((n) => n.getAttribute("href"));
-
-  assert.deepStrictEqual(sheetOrder, [...templateLinks, "trailing-override.css"]);
-  assert.ok(sheetOrder.indexOf("bundle.css") < sheetOrder.indexOf("ui-field-align.css"));
-
-  const activatedLinks = headChildren.filter((n) => n.tagName === "LINK" && n !== trailingStaticLink);
-  assert.equal(rootEl.hasAttribute("data-companion-booting"), true);
-  for (const link of activatedLinks) link.dispatch("load");
-  for (const t of timers.filter((item) => !item.cleared && item.ms === 0)) t.fn();
-  assert.equal(rootEl.hasAttribute("data-companion-booting"), false);
-
-  const liteHeadChildren = [];
-  const liteHead = {
-    childNodes: liteHeadChildren,
-    appendChild(node) { liteHeadChildren.push(node); return node; },
-    insertBefore(node) { liteHeadChildren.push(node); return node; },
-  };
-  const liteRootAttrs = new Set(["data-companion-booting"]);
-  const liteRoot = {
-    dataset: {},
-    removeAttribute(name) { liteRootAttrs.delete(name); },
-    hasAttribute(name) { return liteRootAttrs.has(name); },
-  };
-  const liteSandbox = {
-    document: {
-      title: "",
-      documentElement: liteRoot,
-      head: liteHead,
-      body: { replaceChildren() {}, className: "" },
-      getElementById(id) { return id === "companion-full-assets" ? templateEl : null; },
-      createElement(tag) {
-        const el = makeNode(tag.toUpperCase());
-        el.appendChild = () => el;
-        return el;
-      },
-    },
-    window: {
-      AstrBotPluginPage: {
-        ready: async () => ({}),
-        apiGet: async () => ({ status: "ok", data: { enabled: true } }),
-      },
-      location: { reload() {} },
-    },
-    setTimeout() { return 1; },
-    clearTimeout() {},
-  };
-  vm.runInNewContext(gateSource, liteSandbox);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(liteHeadChildren.length, 0, "性能模式开启时不应加载任何完整样式表");
-  assert.equal(liteRoot.dataset.companionPerformance, "1");
 });
 
 test("核心工作台采用容器驱动两行结构，ui-field-align.css 不再覆盖 .wb-field-main/.wb-control", () => {
@@ -825,8 +678,8 @@ test("视觉打磨回归：语音保存条跨列、搜索弹窗按钮/底栏、�
   );
   assert.match(
     indexHtml,
-    /<div class="search-hint"><span>↑ ↓ 选择 · Enter 打开<\/span><span[^>]*><kbd>Esc<\/kbd>\s*关闭<\/span><\/div>/,
-    "搜索底部提示应把 <kbd>Esc</kbd> 关闭包裹在同一 span 中，避免 space-between 拆散",
+    /<div class="search-hint"><span class="search-hint-keys">[\s\S]*?<kbd>↑<\/kbd><kbd>↓<\/kbd>\s*选择[\s\S]*?<kbd>Enter<\/kbd>\s*打开[\s\S]*?<kbd>Alt\+Enter<\/kbd>\s*直切[\s\S]*?<kbd>Tab<\/kbd>\s*切范围[\s\S]*?<\/span><span class="search-hint-esc"[^>]*><kbd>Esc<\/kbd>\s*关闭<\/span><\/div>/,
+    "搜索底部提示应使用统一 <kbd> 键帽并将 <kbd>Esc</kbd> 关闭包裹在同一 span 中，避免 space-between 拆散",
   );
 
   const exprRules = parseCssRules(read("expression-config.css"));
@@ -859,4 +712,36 @@ test("视觉打磨回归：语音保存条跨列、搜索弹窗按钮/底栏、�
   );
   assert.ok(fourWide, "decision-page.css >=720px 容器下 4 张 KPI 应保持 4 列");
   assert.ok(fourNarrow, "decision-page.css <720px 容器下 4 张 KPI 应切为 2 列而非 3+1");
+});
+
+test("移动端搜索弹窗零重叠、全站滚动网格防护、丝滑动效与触控体验回归", () => {
+  const stylesSrc = read("styles.css");
+  const tokensSrc = read("tokens.css");
+  const bridgeSrc = read("tokens-bridge.css");
+  const indexHtml = read("index.html");
+  const productCss = read("product-page.css");
+
+  // 1. 搜索结果改为纵排 flex + min-height:0 + 子项 flex:0 0 auto，根绝 CSS Grid §6.6 48px 压扁重叠
+  assert.match(stylesSrc, /\.search-results\{[^}]*min-height:0;[^}]*display:flex;flex-direction:column/);
+  assert.match(stylesSrc, /\.search-results>\*\{flex:0 0 auto\}/);
+  // 2. .search-result small.search-result-help 特异性 (0,2,1) 战胜 .search-result small (0,1,1)
+  assert.match(stylesSrc, /\.search-result small\.search-result-help\{[^}]*display:-webkit-box;-webkit-line-clamp:2/);
+  // 3. 触控隐藏键盘提示、防 iOS 自动放大 >=16px、全局 dialog 滚动锁与 viewport-fit=cover
+  assert.match(stylesSrc, /@media\(hover:none\),\(pointer:coarse\)\{#searchDialog \.search-hint\{display:none\}\}/);
+  assert.match(stylesSrc, /font-size:max\(16px,var\(--fs-body\)\)/);
+  assert.match(stylesSrc, /html:has\(dialog\[open\]\)\{overflow:hidden;overscroll-behavior:none\}/);
+  assert.doesNotMatch(stylesSrc, /body:has\(dialog\[open\]\)\{overflow:hidden/);
+  assert.match(indexHtml, /name="viewport"[^>]*viewport-fit=cover/);
+  assert.match(indexHtml, /class="voxel-hint-touch"/);
+  // 4. 恢复 --dur-fast / --dur-theme 分级动效：禁止 blanket :root[data-motion] * 拍平
+  assert.doesNotMatch(tokensSrc, /:root\[data-motion\]\s*\*/);
+  assert.doesNotMatch(bridgeSrc, /:root\[data-motion\]\s*\*/);
+  assert.match(tokensSrc, /:root\[data-motion="off"\]\s*\*[^{]*\{[^}]*transition-duration:0s!important/);
+  // 5. 同源滚动网格与 #1378 阅读书架弹窗防护
+  assert.match(read("maintenance-page.css"), /\.maint-prompt-task-list\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  assert.match(read("maintenance-page.css"), /\.maint-diagnostic-categories\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  assert.match(productCss, /\.reading-source-body\{[^}]*grid-auto-rows:max-content/);
+  assert.doesNotMatch(read("semantic-page.css"), /transition\s*:\s*all\b/);
+  assert.doesNotMatch(read("native-extension-panel.css"), /width:\s*100vw/);
+  assert.doesNotMatch(read("laya-control-center.css"), /width:min\(520px,100vw\)/);
 });

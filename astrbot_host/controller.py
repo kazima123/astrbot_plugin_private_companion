@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -39,7 +40,7 @@ from .binding import (
 from .calendar_command import receive_calendar_command
 from .binding_store import PendingBinding, binding_path, clear_binding, read_binding, write_binding
 from .management_identity import dashboard_operator
-from .settings import HostControlError, HostSettings
+from .settings import HostControlError, HostSettings, read_stored_poke
 from .voice import NativeVoiceReply
 from .weather_settings import configured_weather_ports
 from .files.parsing import parser_availability
@@ -120,17 +121,19 @@ class AstrBotStagingController:
         # The product manifest is assembled from V2 core modules and public
         # extension APIs. It does not read another plugin's files or objects.
         self.integration = IntegrationRegistry(context)
+        from .group_roster import GroupRosterService
+        self._group_roster = GroupRosterService()
         self.native = NativeProbeService(context, self.native_types, self.now)
         self.web_api = StagingWebAPI(self)
         self.poke_policy = PokePolicy()
         try:
             self.settings = HostSettings.parse(config)
-            self.poke_policy = PokePolicy.parse(config.get("poke"))
+            self.poke_policy, _ = read_stored_poke(config.get("poke"))
             self.settings_error: HostControlError | None = None
         except (HostControlError, ValueError) as error:
             self.settings = None
             self.settings_error = (error if isinstance(error, HostControlError) else
-                                   HostControlError("host_poke_settings_invalid", str(error)))
+                                   HostControlError("staging_settings_invalid", str(error)))
 
     def _parsed_settings(self) -> HostSettings:
         if self._terminated:
@@ -140,16 +143,24 @@ class AstrBotStagingController:
         assert self.settings is not None
         return self.settings
 
-    def refresh_settings(self) -> None:
+    def refresh_settings(self, *, rebind_models: bool = True) -> None:
         """Apply the in-memory AstrBot config after an administrator saves it."""
         try:
             self.settings = HostSettings.parse(self.config)
-            self.poke_policy = PokePolicy.parse(self.config.get("poke"))
+            self.poke_policy, _ = read_stored_poke(self.config.get("poke"))
             self.settings_error = None
+            if rebind_models and self.session is not None and callable(getattr(self.session, "rebind_global_model_defaults", None)):
+                try:
+                    self.session.rebind_global_model_defaults(
+                        self.settings,
+                        native_extensions=self.native_extensions,
+                    )
+                except Exception:
+                    logger.debug("[CompanionV2] 单目标刷新 settings 时热重绑模型默认跳过", exc_info=True)
         except (HostControlError, ValueError) as error:
             self.settings = None
             self.settings_error = (error if isinstance(error, HostControlError) else
-                                   HostControlError("host_poke_settings_invalid", str(error)))
+                                   HostControlError("staging_settings_invalid", str(error)))
 
     def _settings(self) -> HostSettings:
         settings = self._parsed_settings()
@@ -173,7 +184,17 @@ class AstrBotStagingController:
         the delivery path both go through here so they cannot disagree about which
         conversation is bound -- a disagreement would look like a profile conflict.
         """
-        return self._with_bound_identity(self._parsed_settings())
+        settings = self._with_bound_identity(self._parsed_settings())
+        if not settings.provider_id and self.context is not None:
+            from .bootstrap_provider import resolve_bootstrap_provider, text_provider_predicate
+            bootstrap = resolve_bootstrap_provider(
+                self.context, text_provider_predicate(self.native_types), "")
+            if bootstrap.source == "auto" and bootstrap.provider_id:
+                fallback_id = ("" if settings.fallback_provider_id == bootstrap.provider_id
+                               else settings.fallback_provider_id)
+                settings = replace(settings, provider_id=bootstrap.provider_id,
+                                   fallback_provider_id=fallback_id)
+        return settings
 
     def _with_bound_identity(self, settings: HostSettings) -> HostSettings:
         """Resolve the same binding for lifecycle operations and read-only status."""
@@ -453,7 +474,13 @@ class AstrBotStagingController:
 
     def _qzone_transport(self):
         if self._qzone_client is None:
-            self._qzone_client = build_qzone_transport(self.context, data_root=getattr(self, "data_root", None))
+            platform_id = str(getattr(getattr(self, "settings", None), "platform_id", "") or "").strip()
+            platform_ids = (platform_id,) if platform_id else ()
+            self._qzone_client = build_qzone_transport(
+                self.context,
+                data_root=getattr(self, "data_root", None),
+                platform_ids=platform_ids,
+            )
         return self._qzone_client
 
     async def _load_session(self, *, review_only=False) -> object:
@@ -468,7 +495,14 @@ class AstrBotStagingController:
             bundled_extensions=bundled_extensions, bundled_issues=bundled_issues,
             managed_extensions=MANAGED_EXTENSIONS)
         weather_port, weather_alert_port = configured_weather_ports(self.config)
-        from .model_settings import conversation_provider_resolver
+        from .model_settings import (
+            background_reasoning_policy_resolver,
+            background_thinking_output_cap_resolver,
+            background_streaming_policy_resolver,
+            conversation_provider_resolver,
+            host_fallback_provider_resolver,
+            live_global_auto_provider,
+        )
         from .relay_tools import RelayToolPort
         search_settings = SearchSettingsStore(self.data_root)
         search_provider_resolver = search_settings.selected_provider_id
@@ -477,10 +511,29 @@ class AstrBotStagingController:
                 task_context=context, topic="general",
                 deepseek_provider_resolver=search_provider_resolver,
                 source_priority=search_settings.source_priority())
+        auto_provider = live_global_auto_provider(
+            self.context,
+            config_reader=lambda: self.config,
+            native_types=self.native_types,
+            provider_resolver=lambda pid: (
+                self.session.application.router.provider_for(pid)
+                if getattr(self, "session", None) is not None
+                else None
+            ),
+        )
         loaded = self.bootstrap.load(runtime_instance_id="astrbot-staging-" + uuid4().hex,
                                      review_only=review_only,
                                      native_tool_port=self.native_extensions,
-                                     default_provider_resolver=conversation_provider_resolver(self.context),
+                                     default_provider_resolver=conversation_provider_resolver(
+                                         self.context, global_auto_provider=auto_provider),
+                                     default_fallback_resolver=host_fallback_provider_resolver(
+                                         self.context, config_reader=lambda: self.config),
+                                     reasoning_policy_resolver=background_reasoning_policy_resolver(
+                                         lambda: self.config),
+                                     thinking_output_cap_resolver=background_thinking_output_cap_resolver(
+                                         lambda: self.config),
+                                     streaming_policy_resolver=background_streaming_policy_resolver(
+                                         lambda: self.config),
                                      weather_port=weather_port,
                                      weather_alert_port=weather_alert_port,
                                      balance_port=configured_balance_port(
@@ -504,16 +557,25 @@ class AstrBotStagingController:
                                      voice_policy=self.settings.voice_reply_policy
                                          if self.settings.voice_reply_enabled else None,
                                      relay_tool_port_factory=lambda bridge: RelayToolPort(
-                                         bridge, native_types=self.native_types, enabled=not review_only))
+                                         bridge, native_types=self.native_types, enabled=not review_only,
+                                         group_roster=self._group_roster))
         if loaded.failure is not None:
             await self.native_extensions.aclose()
             raise TaskError(loaded.failure.code, loaded.failure.reason)
         self.session = loaded.unwrap()
+        self.session.application.group_roster = self._group_roster
+        self.session.application.host_context = self.context
+        from .core_reply_perception import eager_append_background_delivery_to_conversation
+        self.session.application.on_background_delivery_confirmed = (
+            lambda delivery: eager_append_background_delivery_to_conversation(
+                self.context, delivery, runtime=self.runtime,
+            )
+        )
         # 关键词材料：服务余额、当前模型与链接正文；读不到时各自判定不可用，登记本身不拦启动。
         try:
             from .service_balance import balance_keyword_material
             from .model_route_material import model_route_keyword_material
-            from .web_read_material import web_read_keyword_material
+            from .web_read_material import build_cep_web_article_fetcher, web_read_keyword_material
             from companion_v2.conversation.keyword_materials import KeywordMaterials
             async def deepseek_fetch(url):
                 port = configured_search_port(self.context, query="链接正文", result_count=1,
@@ -521,11 +583,20 @@ class AstrBotStagingController:
                 if port is None or not callable(getattr(port, "fetch_article", None)):
                     return None
                 return await port.fetch_article(url)
+            cep_article_fetcher = build_cep_web_article_fetcher(self)
+            news_events = getattr(getattr(self.session.application, "contact_schedule", None), "news_events", None)
+            bind_fetcher = getattr(news_events, "bind_article_fetcher", None)
+            if callable(bind_fetcher):
+                bind_fetcher(cep_article_fetcher)
             self.session.application.keyword_materials = KeywordMaterials((
                 balance_keyword_material(self.session.application),
                 model_route_keyword_material(self.session.application, self.context,
                                              native_tool_port=self.native_extensions),
-                web_read_keyword_material(self.session.application, fetch=deepseek_fetch),
+                web_read_keyword_material(
+                    self.session.application,
+                    fetch=deepseek_fetch,
+                    service_fetch=cep_article_fetcher,
+                ),
             ))
         except Exception as error:
             logger.warning("[CompanionV2] 关键词材料登记失败 error_type=%s", type(error).__name__)
@@ -554,17 +625,69 @@ class AstrBotStagingController:
             logger.warning("[CompanionV2] 启动知识导入失败 error_type=%s", type(error).__name__)
         self.session.bridge.forward_intake = self.settings.forward_intake
         from .semantic_models import NativeSemanticModels, configured_slang_search_port
-        self.session.application.attach_semantics(NativeSemanticModels(self.context, self.settings.provider_id,
-                                                                     configured_slang_search_port(self.context,
-                                                                         deepseek_provider_resolver=search_provider_resolver)),
-                                                  reaction_role_count=1)
-        from companion_v2.decision import LayaDecisionService, LayaSettingsStore
-        from .laya_client import LayaDecisionClient
+        self.session.application.attach_semantics(NativeSemanticModels(
+            self.context,
+            lambda: getattr(getattr(self, "settings", None), "provider_id", ""),
+            configured_slang_search_port(self.context,
+                deepseek_provider_resolver=search_provider_resolver)),
+            reaction_role_count=1)
+        from companion_v2.decision import (
+            LANE_BACKGROUND_MEMORY,
+            LAYA_DECISION_PORT_ATTR,
+            LayaDecisionPort,
+            register_laya_decision_port,
+        )
+        from .laya_client import LayaDecisionClient, build_laya_decision_service
+
         def laya_for_context(context):
-            return LayaDecisionService(LayaSettingsStore(self.data_root),
-                runtime=self.session.application.runtime, origin_key=context.key, client_factory=LayaDecisionClient)
+            return build_laya_decision_service(
+                self.data_root,
+                runtime=self.session.application.runtime,
+                context=context,
+                client_factory=LayaDecisionClient,
+                astrbot_context=self.context,
+                config=lambda: getattr(self, "config", None),
+            )
 
         self.session.application.attach_laya_decision(laya_for_context)
+        self.session.application.poke_policy_resolver = lambda: self.poke_policy
+        if getattr(self.context, LAYA_DECISION_PORT_ATTR, None) is None:
+            self._laya_decision_port = register_laya_decision_port(
+                LayaDecisionPort(lambda: build_laya_decision_service(
+                    self.data_root,
+                    runtime=getattr(getattr(self.session, "application", None), "runtime", None),
+                    origin_key="external_plugin_bus",
+                    client_factory=LayaDecisionClient,
+                    astrbot_context=self.context,
+                    config=lambda: getattr(self, "config", None),
+                    default_lane=LANE_BACKGROUND_MEMORY,
+                )),
+                host_context=self.context,
+            )
+
+        from .decision_provider_adapter import wrap_host_decision_provider
+
+        def host_decision_provider():
+            getter = getattr(self.context, "get_using_decision_provider", None)
+            if callable(getter):
+                try:
+                    provider = getter()
+                    if provider is not None:
+                        return wrap_host_decision_provider(provider)
+                except Exception:
+                    pass
+            manager = getattr(self.context, "provider_manager", None)
+            if manager is None:
+                return None
+            current = getattr(manager, "curr_decision_provider_inst", None)
+            if current is not None:
+                return wrap_host_decision_provider(current)
+            insts = getattr(manager, "decision_provider_insts", None)
+            if isinstance(insts, (list, tuple)) and insts:
+                return wrap_host_decision_provider(insts[0])
+            return None
+
+        self.session.application.attach_decision_provider(host_decision_provider)
         return self.session
 
     async def load_existing(self) -> Outcome[dict[str, Any]]:
@@ -579,7 +702,9 @@ class AstrBotStagingController:
                 if not self._same_binding(probe.configuration, pinned):
                     self._check_contract(probe.configuration, pinned)
                 async with self._control_lock:
-                    self._ensure_assembly(probe.configuration)
+                    # Opening the store includes WAL recovery and schema
+                    # migrations; never run it on the event loop.
+                    await asyncio.to_thread(self._ensure_assembly, probe.configuration)
                     await self._load_session()
                 self.last_failure = None
                 return Outcome.success(
@@ -616,7 +741,7 @@ class AstrBotStagingController:
                 if pinned is None:
                     self._write_intent(configuration)
                     pinned = configuration
-                self._ensure_assembly(configuration)
+                await asyncio.to_thread(self._ensure_assembly, configuration)
                 bootstrap = self.bootstrap
             assert bootstrap is not None
             initialized = await bootstrap.initialize()
@@ -671,7 +796,7 @@ class AstrBotStagingController:
                 async with self._control_lock:
                     if self._terminated:
                         raise HostControlError("staging_host_terminated", "the staging host is stopping or has terminated")
-                    self._ensure_assembly(probe.configuration)
+                    await asyncio.to_thread(self._ensure_assembly, probe.configuration)
                     session = self.session
                 local_review = bool(review_only)
                 if session is not None and session.review_only != local_review:
@@ -799,7 +924,7 @@ class AstrBotStagingController:
         async with self._control_lock:
             if self._terminated:
                 raise HostControlError("staging_host_terminated", "the staging host is stopping or has terminated")
-            self._ensure_assembly(pinned)
+            await asyncio.to_thread(self._ensure_assembly, pinned)
             if self.session is None or self.session.application.state == "stopped":
                 await self._load_session()
             if self.session.application.state != "new" or self._accepting:
@@ -855,6 +980,8 @@ class AstrBotStagingController:
 
     async def stop(self, *, grace_seconds: float = 0.5) -> Outcome[dict[str, Any]]:
         self._accepting = False
+        from .native_perception_api import NativePerceptionWebAPI
+        await NativePerceptionWebAPI.acancel_prewarm(self)
         async with self._lifecycle_lock:
             try:
                 async with self._control_lock:
@@ -1092,10 +1219,56 @@ class AstrBotStagingController:
             return ""
 
     async def receive_notice(self, event):
+        from .group_roster import group_roster_service
+        group_roster_service(self).handle_notice_event(event)
         if is_poke_notice(event):
             return await receive_poke(self, event)
         return await receive_notice(self, event)
 
+    async def _prepare_single_host_turn_bundle(self, event: object, session: object):
+        context = getattr(getattr(session, "profile", None), "target", None)
+        application = getattr(session, "application", None)
+        if context is None or application is None:
+            return None
+        scope = getattr(getattr(context, "audience", None), "scope", None) or getattr(context, "scope", None)
+        scope_kind = getattr(getattr(scope, "kind", None), "value", None) or "private"
+        voice_policy = getattr(getattr(session, "profile", None), "voice_policy", None)
+        try:
+            from .turn_intent_router import prepare_turn_intent_bundle
+            return await prepare_turn_intent_bundle(
+                event=event,
+                application=application,
+                context=context,
+                scope_kind=scope_kind,
+                at=self.now(),
+                voice_policy=voice_policy,
+                host_context=getattr(self, "context", None),
+                include_group_decision=(scope_kind == "group"),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 单宿主 Laya 单次意图路由准备降级 error_type=%s", type(error).__name__)
+            return None
+
+    async def prewarm_core_reply_static(self, plan):
+        """Proxy read-only debounce pre-warming when the active staging session supports it."""
+        session = self.session
+        if plan is None or not self._accepting or self._terminated or session is None:
+            return None
+        application = getattr(session, "application", None)
+        if application is not None and getattr(application, "state", "running") != "running":
+            return None
+        prewarm = getattr(session, "prewarm_core_reply_static", None)
+        if not callable(prewarm):
+            return None
+        try:
+            return await prewarm(plan)
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.debug("[CompanionV2] 单宿主投机预热降级 error_type=%s", type(error).__name__)
+            return None
     async def receive_claimed(self, event: object, *, on_refusal=None) -> Outcome[str]:
         session = self.session
         if not self.claims(event) or session is None:
@@ -1103,6 +1276,7 @@ class AstrBotStagingController:
         command_result = await receive_calendar_command(self, event, session)
         if command_result is not None:
             return command_result
+        await self._prepare_single_host_turn_bundle(event, session)
         result = await session.receive(event)
         if result.is_success:
             self.latest_batch_id = result.unwrap()
@@ -1220,6 +1394,8 @@ class AstrBotStagingController:
 
     async def terminate(self) -> None:
         self._accepting = False
+        from .native_perception_api import NativePerceptionWebAPI
+        await NativePerceptionWebAPI.acancel_prewarm(self)
         try:
             await self.session_topology.close()
             result = await self.stop(grace_seconds=2.0)
@@ -1236,9 +1412,12 @@ class AstrBotStagingController:
                     if not stopped:
                         # Release SQLite even after an incomplete drain so a later staged restore can replace it.
                         logger.warning("[CompanionV2] staging 停机未达 stopped，仍关闭存储 runtime 释放文件句柄")
-                    self.runtime.close()
+                    # Draining readers can take seconds; keep the event loop responsive.
+                    await asyncio.to_thread(self.runtime.close)
                     self.runtime = None
         finally:
+            from .context_editor_api import close_context_snapshots
+            await close_context_snapshots(self)
             from .exchange_rate import close_exchange_rate_services
             from .pricing_sources import close_pricing_catalog_services
             from .quota_service import close_quota_watch_services
@@ -1249,6 +1428,11 @@ class AstrBotStagingController:
                 await self.native_extensions.aclose()
                 self.native_extensions = None
             self._terminated = True
+            laya_port = getattr(self, "_laya_decision_port", None)
+            self._laya_decision_port = None
+            if laya_port is not None:
+                from companion_v2.decision import unregister_laya_decision_port
+                unregister_laya_decision_port(laya_port, host_context=self.context)
             from .tuning_api import release_host_performance_tuning
             release_host_performance_tuning(self)
             self.unregister_routes()

@@ -15,6 +15,7 @@ from companion_v2.identity_policy.repository import PersistentIdentityDirectory
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.storage.codec import encode_timestamp
 from companion_v2.storage.models import OperationState
+from companion_v2.storage.read_cache import cached_read
 from companion_v2.storage.repositories import OperationRepository
 from companion_v2.storage.runtime import StorageRuntime
 
@@ -102,24 +103,32 @@ class ConfigurationService:
     def _snapshot(
         self, actor: ResolvedIdentity, target: ConfigTarget, group_id: str, now: datetime,
         capability: str = "configuration.read",
+        *,
+        registry: FieldRegistry | None = None,
     ) -> ConfigurationSnapshot:
-        definitions = self.registry.group(group_id)
+        reg = registry if registry is not None else self.registry
+        definitions = reg.group(group_id)
         access, binding_revision = self._authorize(actor, target, capability, now, core_only=definitions[0].core_only)
         if target.layer not in definitions[0].layers:
             raise ConfigurationError("configuration_scope_not_supported", "group is not available at this configuration layer")
         owner = self._owners[definitions[0].owner_id]
         owned = owner.read(target, definitions)
         from companion_v2.relationships.account_link_settings import change_keys
-        keys = change_keys(self.runtime, target, group_id)
+        keys = tuple(change_keys(self.runtime, target, group_id))
         placeholders = ",".join("?" for _ in keys)
-        sequence = self.store.read_one(
-            f"""SELECT COALESCE(MAX(sequence), 0) AS n FROM configuration_changes
-                WHERE target_key IN ({placeholders}) AND group_id = ? AND changed = 1""",
-            (*keys, group_id),
-        )["n"]
+        sequence = cached_read(
+            self.store,
+            ("configuration.change_seq", keys, group_id),
+            frozenset({"configuration_changes"}),
+            lambda: self.store.read_one(
+                f"""SELECT COALESCE(MAX(sequence), 0) AS n FROM configuration_changes
+                    WHERE target_key IN ({placeholders}) AND group_id = ? AND changed = 1""",
+                (*keys, group_id),
+            )["n"],
+        )
         effective = owned.fields
         resolution = fingerprint({
-            "schema": self.registry.fingerprint, "target": target.key, "group": group_id,
+            "schema": reg.fingerprint, "target": target.key, "group": group_id,
             "role_binding_revision": binding_revision,
             "owner_lifecycle": owned.lifecycle_token,
             "fields": {key: [item.value, item.source.key if item.source else None, item.source_revision]
@@ -137,7 +146,7 @@ class ConfigurationService:
             "access_tier": access.tier.value,
         })
         return ConfigurationSnapshot(
-            target, group_id, self.registry.version, owned.revision, sequence,
+            target, group_id, reg.version, owned.revision, sequence,
             edit_token, resolution, effective, definitions[0].consumer_id, definitions[0].apply_mode,
         )
 
@@ -149,15 +158,17 @@ class ConfigurationService:
                 result = self._snapshot(actor, target, group_id, observed_at)
             return Outcome.success(result)
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def patch(
         self, actor: ResolvedIdentity, *, target: ConfigTarget, group_id: str,
         operation: OperationRef, expected_edit_token: str, changes: Mapping[str, object],
         reset_to_inherit: tuple[str, ...] = (), observed_at: datetime,
+        result_extra: Mapping[str, object] | None = None,
     ) -> Outcome[ConfigurationReceipt]:
         try:
-            definitions = self.registry.group(group_id)
+            reg = self.registry
+            definitions = reg.group(group_id)
             owner = self._owners[definitions[0].owner_id]
             needs_main_runtime = self.store is not self.runtime and (
                 getattr(owner, "store_independent", False)
@@ -169,7 +180,7 @@ class ConfigurationService:
                 if needs_main_runtime:
                     stack.enter_context(self.runtime.transaction())
                 connection = stack.enter_context(self.store.transaction())
-                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write")
+                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write", registry=reg)
                 if operation.scope != target.authorization_scope:
                     raise ConfigurationError("operation_scope_mismatch", "operation is not owned by this configuration target")
                 if operation.owner != owner.owner_id:
@@ -185,7 +196,7 @@ class ConfigurationService:
                         raise ConfigurationError("operation_scope_mismatch", "operation is not owned by this configuration target")
                 normalized = self._normalize_patch(target, definitions, changes, reset_to_inherit)
                 parameter_hash = fingerprint({
-                    "target": target.document(), "group": group_id, "schema": self.registry.fingerprint,
+                    "target": target.document(), "group": group_id, "schema": reg.fingerprint,
                     "actor": [actor.principal.host_id, actor.principal.platform, actor.principal.native_account_id,
                               actor.binding_id, actor.binding_revision],
                     "set": normalized, "reset": sorted(reset_to_inherit), "expected": expected_edit_token,
@@ -209,6 +220,10 @@ class ConfigurationService:
                 )
                 result = {"operation_id": operation.operation_id, "target_key": target.key,
                           "revision": written.revision, "changed_fields": written.changed_fields}
+                if result_extra:
+                    for extra_key, extra_val in result_extra.items():
+                        if extra_key not in result:
+                            result[extra_key] = extra_val
                 connection.execute(
                     """INSERT INTO configuration_changes(operation_id, target_key, group_id, changed, result_json, created_at)
                        VALUES (?, ?, ?, ?, ?, ?)""",
@@ -220,7 +235,7 @@ class ConfigurationService:
                 ))
             return Outcome.success(self._receipt(result, replayed=False))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     @staticmethod
     def _normalize_patch(target, definitions, changes, reset_to_inherit=()):
@@ -242,15 +257,16 @@ class ConfigurationService:
                         changes: Mapping[str, object], observed_at: datetime) -> Outcome[ConfigurationPreview]:
         """Preview explicit values through the same owner and permissions as patch."""
         try:
+            reg = self.registry
             with self.store.read_snapshot():
-                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write")
-                definitions = self.registry.group(group_id)
+                snapshot = self._snapshot(actor, target, group_id, observed_at, "configuration.write", registry=reg)
+                definitions = reg.group(group_id)
                 normalized = self._normalize_patch(target, definitions, changes)
                 owner = self._owners[definitions[0].owner_id]
                 preview = owner.preview_set(target, definitions, changes=normalized)
                 return Outcome.success(ConfigurationPreview(snapshot, normalized, preview, owner.supports_reset))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def changes_since(
         self, actor: ResolvedIdentity, *, target: ConfigTarget, group_id: str,
@@ -276,7 +292,7 @@ class ConfigurationService:
                     target, group_id, sequences, sequences[-1] if sequences else after, len(rows) > limit,
                 ))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     @staticmethod
     def _receipt(data: dict, *, replayed: bool) -> ConfigurationReceipt:
@@ -317,7 +333,7 @@ class ConfigurationService:
                                 core_only=self.registry.group(row["group_id"])[0].core_only)
                 return Outcome.success(self._receipt(json.loads(row["result_json"]), replayed=True))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def report_application(
         self, actor: ResolvedIdentity, *, snapshot: ConfigurationSnapshot, generation: int,
@@ -351,7 +367,7 @@ class ConfigurationService:
                 )
                 return Outcome.success(self._status(current))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)
 
     def _status(self, snapshot: ConfigurationSnapshot) -> ApplicationStatus:
         consumer = self.store.read_one("SELECT generation FROM configuration_consumers WHERE consumer_id = ?", (snapshot.consumer_id,))
@@ -376,4 +392,4 @@ class ConfigurationService:
             with self.store.read_snapshot():
                 return Outcome.success(self._status(self._snapshot(actor, target, group_id, observed_at)))
         except ConfigurationError as error:
-            return Outcome.failed(error.code, str(error))
+            return Outcome.failed(error.code, str(error), details=error.details)

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -25,7 +26,7 @@ from companion_v2.conversation.media.external_generated_album import ExternalIma
 from companion_v2.conversation.media.models import MAX_IMAGE_BYTES, ImageDescriptor
 from companion_v2.conversation.media.output_settings import effective_settings as image_settings, parse_scene_presets
 from companion_v2.execution.models import TaskContext, TaskError, digest, require
-from companion_v2.foundation.refs import ScopeKind, ScopeRef
+from companion_v2.foundation.refs import ReferenceValidationError, ScopeKind, ScopeRef
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
@@ -49,6 +50,8 @@ from companion_v2.references.models import (
     ReferenceSource,
     ReferenceState,
     WardrobeItem,
+    WardrobeOutfit,
+    WardrobeSlot,
 )
 from companion_v2.references.repositories import ReferenceAssetRepository
 from companion_v2.references.service import OWNED_REFERENCE_PREFIX
@@ -56,9 +59,12 @@ from companion_v2.references.wardrobe import (
     GROUP as WARDROBE_GROUP,
     WardrobeConfigurationOwner,
     configuration_fields as wardrobe_fields,
+    seed_starter_wardrobe,
 )
 from companion_v2.storage.generated_album import (
-    ALBUM_HIDDEN_KEY_PREFIX, album_filename, hidden_album_ids, sync_generated_album_folder,
+    ALBUM_HIDDEN_KEY_PREFIX, album_filename, cleanup_generated_album_copies,
+    copy_retention_policy, expired_copy_ids, hidden_album_ids, prepare_album_folder,
+    read_copy_retention, sync_generated_album_folder,
 )
 from companion_v2.storage.local_folder import FolderOpenResult, clean_windows_path, open_local_folder
 from companion_v2.storage.runtime import StorageRuntime
@@ -77,7 +83,9 @@ ALBUM_THUMBNAIL_MEMORY_CAP = 512
 ALBUM_THUMBNAIL_DISK_CAP = 1024
 ALBUM_THUMBNAIL_DIRNAME = "album-thumbnails"
 THUMBNAIL_BYTES = 160 * 1024
-REFERENCE_THUMBNAIL_BYTES = 64 * 1024
+REFERENCE_THUMBNAIL_BYTES = 96 * 1024
+REFERENCE_THUMBNAIL_SIZE = 360
+REFERENCE_THUMBNAIL_QUALITY = 76
 THUMBNAIL_CACHE_MAX_ENTRIES = 256
 UPLOAD_MAX_BYTES = 12 * 1024 * 1024
 IMAGE_ROLES = tuple(role.value for role in ReferenceRole)
@@ -120,7 +128,7 @@ class _DailyOutfitAlbumItem:
         self.origin_scope_id = ""
 
 
-ALBUM_ORIGIN_KINDS = frozenset({"all", "private", "group", "qzone", "daily_outfit"})
+ALBUM_ORIGIN_KINDS = frozenset({"all", "private", "group", "proactive", "qzone", "daily_outfit"})
 
 
 def _call_with_supported_kwargs(func, *args, **kwargs):
@@ -307,6 +315,31 @@ def _clear_album_thumbnail_memory_cache() -> None:
 
 _THUMBNAIL_CACHE_LOCK = Lock()
 _THUMBNAIL_CACHE: OrderedDict[tuple[bytes, int, int, int, str | None], str] = OrderedDict()
+_DIMENSION_CACHE: OrderedDict[bytes, tuple[int, int]] = OrderedDict()
+
+
+def _image_dimensions(payload: bytes) -> tuple[int | None, int | None]:
+    """Return EXIF-oriented (width, height) for an image payload, LRU-cached by SHA-256."""
+    digest_bytes = sha256(payload).digest()
+    with _THUMBNAIL_CACHE_LOCK:
+        cached = _DIMENSION_CACHE.get(digest_bytes)
+        if cached is not None:
+            _DIMENSION_CACHE.move_to_end(digest_bytes)
+            return cached
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(BytesIO(payload)) as source:
+                oriented = ImageOps.exif_transpose(source)
+                width, height = int(oriented.width), int(oriented.height)
+    except (Image.DecompressionBombError, Image.DecompressionBombWarning, OSError, ValueError):
+        return (None, None)
+    with _THUMBNAIL_CACHE_LOCK:
+        _DIMENSION_CACHE[digest_bytes] = (width, height)
+        _DIMENSION_CACHE.move_to_end(digest_bytes)
+        while len(_DIMENSION_CACHE) > THUMBNAIL_CACHE_MAX_ENTRIES:
+            _DIMENSION_CACHE.popitem(last=False)
+    return (width, height)
 
 
 def _cached_thumbnail(
@@ -369,6 +402,43 @@ def _asset_view(repository, owner, asset):
     }
 
 
+def _wardrobe_item_view(item: WardrobeItem) -> dict:
+    return {
+        "item_id": item.item_id,
+        "name": item.name,
+        "description": item.description,
+        "tags": item.tags,
+        "asset_id": item.asset_id,
+        "state": item.state.value,
+        "revision": item.revision,
+        "slot": item.slot.value,
+        "style_tags": item.style_tags,
+        "season_tags": item.season_tags,
+        "last_worn_at": item.last_worn_at,
+        "rotation_cooldown_days": item.rotation_cooldown_days,
+    }
+
+
+def _wardrobe_outfit_view(outfit: WardrobeOutfit) -> dict:
+    return {
+        "outfit_id": outfit.outfit_id,
+        "name": outfit.name,
+        "description": outfit.description,
+        "slot_items": outfit.slots_dict(),
+        "style_tags": outfit.style_tags,
+        "season_tags": outfit.season_tags,
+        "weather_tags": outfit.weather_tags,
+        "last_worn_at": outfit.last_worn_at,
+        "rotation_cooldown_days": outfit.rotation_cooldown_days,
+        "is_preset": outfit.is_preset,
+        "state": outfit.state.value,
+        "revision": outfit.revision,
+    }
+
+
+_VALID_SEASONS = frozenset({"spring", "summer", "autumn", "winter"})
+
+
 class ReferenceMaterialManagement:
     """Control-plane facade; its caller must supply the host-pinned role context."""
 
@@ -418,6 +488,12 @@ class ReferenceMaterialManagement:
         except (TaskError, KeyError, TypeError, ValueError):
             pass
         try:
+            from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+            timezone_name = effective_conversation_timezone(
+                getattr(application, "runtime", None), timezone_name, context=context)
+        except Exception:
+            pass
+        try:
             return at.astimezone(ZoneInfo(timezone_name)).date().isoformat()
         except (KeyError, TypeError, ValueError, ZoneInfoNotFoundError):
             return at.astimezone(ZoneInfo("Asia/Shanghai")).date().isoformat()
@@ -431,12 +507,20 @@ class ReferenceMaterialManagement:
         withdrawn_items = self.repository.list_items(owner, state=ReferenceState.WITHDRAWN, order_by_updated=True)
         items = (*active_items, *withdrawn_items)
         withdrawn_total = self.repository.count_items(owner, state=ReferenceState.WITHDRAWN)
+        active_outfits = self.repository.list_outfits(owner, state=ReferenceState.ACTIVE)
+        withdrawn_outfits = self.repository.list_outfits(owner, state=ReferenceState.WITHDRAWN)
+        outfits = (*active_outfits, *withdrawn_outfits)
+        withdrawn_outfits_total = self.repository.count_outfits(owner, state=ReferenceState.WITHDRAWN)
         reference_views = []
         for asset in assets:
             view = _asset_view(self.repository, owner, asset)
             if asset.state is ReferenceState.ACTIVE:
                 payload = self.repository.get_payload(owner, asset.asset_id)
                 if payload is not None:
+                    width, height = _image_dimensions(payload)
+                    if width is not None and height is not None:
+                        view["width"] = width
+                        view["height"] = height
                     try:
                         view["thumbnail"] = self._thumbnail(payload, byte_limit=REFERENCE_THUMBNAIL_BYTES)
                     except TaskError as error:
@@ -454,27 +538,40 @@ class ReferenceMaterialManagement:
         }
         return {
             "settings": {"references": reference_options, "wardrobe": wardrobe_options},
+            "album_capabilities": {"retention": True, "scheduled_retention": True, "purge": True, "orphans": True},
             "scene_presets": parse_scene_presets(image_settings(self.runtime, context)["scene_presets_json"]),
             "references": reference_views,
-            "wardrobe": [{"item_id": item.item_id, "name": item.name,
-                          "description": item.description, "tags": item.tags,
-                          "asset_id": item.asset_id, "state": item.state.value,
-                          "revision": item.revision} for item in items],
+            "wardrobe": [_wardrobe_item_view(item) for item in items],
             "wardrobe_counts": {"active": len(active_items), "withdrawn": withdrawn_total},
+            "wardrobe_outfits": [_wardrobe_outfit_view(outfit) for outfit in outfits],
+            "wardrobe_outfit_counts": {"active": len(active_outfits), "withdrawn": withdrawn_outfits_total},
             "daily_outfit": daily,
         }
 
     @staticmethod
-    def _thumbnail(payload, *, byte_limit, size=256):
-        return _cached_thumbnail(
-            payload,
-            size=size,
-            quality=68,
-            byte_limit=byte_limit,
-            alpha_bg="#f3f4f4",
-            error_code="reference_thumbnail_invalid",
-            error_message="a reference preview exceeds its image budget",
-        )
+    def _thumbnail(payload, *, byte_limit, size=REFERENCE_THUMBNAIL_SIZE):
+        try:
+            return _cached_thumbnail(
+                payload,
+                size=size,
+                quality=REFERENCE_THUMBNAIL_QUALITY,
+                byte_limit=byte_limit,
+                alpha_bg="#f3f4f4",
+                error_code="reference_thumbnail_invalid",
+                error_message="a reference preview exceeds its image budget",
+            )
+        except TaskError as error:
+            if error.code != "reference_thumbnail_invalid" or size <= 256:
+                raise
+            return _cached_thumbnail(
+                payload,
+                size=256,
+                quality=68,
+                byte_limit=byte_limit,
+                alpha_bg="#f3f4f4",
+                error_code="reference_thumbnail_invalid",
+                error_message="a reference preview exceeds its image budget",
+            )
 
     @staticmethod
     def _validate_upload(payload, declared_mime):
@@ -635,6 +732,185 @@ class ReferenceMaterialManagement:
         hidden = self._hide_album_ids(context, identifiers)
         return {"hidden": len(identifiers), "hidden_total": len(hidden)}
 
+    def album_copy_cleanup(self, operator, context, *, at, image_ids, confirmation_token=None):
+        identifiers = self._album_selection(image_ids)
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("generated_album_copy_preview_stale", "preview the album copies before removing them")
+        scope_key = digest([context.key, operator.principal, operator.binding_id,
+                            operator.binding_revision, sorted(identifiers)])
+
+        def entries():
+            for image_id in identifiers:
+                item = self._resolve_album_item(owner, context, at, image_id)
+                if item.image_id != image_id or not item.content:
+                    raise TaskError("generated_image_missing", "the selected album image is unavailable")
+                yield item
+
+        try:
+            result = cleanup_generated_album_copies(
+                Path(self.runtime.data_root), entries(), role_id=context.role_binding.role.subject_id,
+                owner=owner, scope_key=scope_key, confirmation_token=confirmation_token,
+            )
+        except TaskError:
+            raise
+        except (OSError, ValueError) as error:
+            raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be read") from error
+        if result is None:
+            raise TaskError("generated_album_copy_preview_stale", "the album copies changed since they were previewed")
+        return result
+
+    @staticmethod
+    def _purge_scope(operator, context):
+        return digest([context.key, operator.principal, operator.binding_id, operator.binding_revision])
+
+    def purge_album_images(self, operator, context, *, at, image_ids, confirmation_token=None, native=None):
+        """Two-step confirmed physical deletion across all 3 image stores with ref-count GC."""
+        from companion_v2.storage.album_gc import preview_or_purge_album_images
+
+        identifiers = self._album_selection(image_ids)
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("generated_album_purge_preview_stale", "preview the album purge before deleting files")
+        scope_key = self._purge_scope(operator, context)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        try:
+            result = preview_or_purge_album_images(
+                self.runtime,
+                context,
+                owner=owner,
+                role_id=role_id,
+                scope_key=scope_key,
+                image_ids=identifiers,
+                resolver=lambda img_id: self._resolve_album_item(owner, context, at, img_id),
+                native=native,
+                authorize=lambda: self._admit(operator, context, self.application.now()),
+                at=at, today_iso=self._local_date(self.application, context, at),
+                confirmation_token=confirmation_token,
+            )
+        except TaskError:
+            raise
+        except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
+            raise TaskError("generated_album_purge_failed", "the album image stores could not be updated") from error
+        if result is None:
+            raise TaskError("generated_album_purge_preview_stale", "the selected album images changed since preview")
+        return result
+
+    def album_storage_audit(self, operator, context, *, at, native=None):
+        """Read-only 3-store disk usage, duplicate-copy, and orphan audit diagnostics."""
+        from companion_v2.storage.album_retention import (
+            audit_three_image_stores,
+            read_album_retention_policy,
+        )
+
+        owner = self._admit(operator, context, at)
+        audit = audit_three_image_stores(self.runtime, owner=owner, role_id=context.role_binding.role.subject_id,
+                                         native=native, today=self._local_date(self.application, context, at))
+        from companion_v2.storage.album_gc import pending_purges
+        audit["pending_purges"] = pending_purges(
+            self.runtime, owner=owner, role_id=context.role_binding.role.subject_id,
+            scope_key=self._purge_scope(operator, context),
+        )
+        audit["retention_policy"] = read_album_retention_policy(self.runtime, owner).to_dict()
+        return audit
+
+    def album_retention_settings(self, operator, context, *, at, updates=None, apply_now=False, confirmation_token=None):
+        """Read, update, preview, or apply the opt-in album retention policy."""
+        from companion_v2.storage.album_retention import (
+            AlbumRetentionPolicy,
+            evaluate_album_retention,
+            read_album_retention_policy,
+            save_album_retention_policy,
+        )
+
+        owner = self._admit(operator, context, at)
+        if type(apply_now) is not bool or (apply_now and (
+                updates is not None or type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token))):
+            raise TaskError("album_retention_preview_stale", "save and preview before confirming retention")
+        if updates is not None:
+            try:
+                current = read_album_retention_policy(self.runtime, owner).to_dict()
+                merged = {**current, **updates} if type(updates) is dict else updates
+                from .album_schedule import set_schedule
+                with self.runtime.transaction() as db:
+                    self._admit(operator, context, at)
+                    policy = save_album_retention_policy(self.runtime, owner, AlbumRetentionPolicy.parse(merged))
+                    set_schedule(db, owner, context=context, operator=operator, at=at, policy=policy,
+                                 scope_key=self._purge_scope(operator, context))
+            except ValueError as error:
+                raise TaskError("album_retention_policy_invalid", str(error)) from error
+        else:
+            policy = read_album_retention_policy(self.runtime, owner)
+        role_id = getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", None)
+        try:
+            evaluation = evaluate_album_retention(
+                self.runtime, owner=owner, role_id=role_id, policy=policy, now=at, apply=apply_now,
+                confirmation_token=confirmation_token, today_iso=self._local_date(self.application, context, at),
+                scope_key=self._purge_scope(operator, context),
+                authorize=lambda: self._admit(operator, context, self.application.now()),
+            )
+        except (OSError, ValueError, KeyError, sqlite3.Error) as error:
+            raise TaskError("album_retention_preview_stale", "verify the current retention preview") from error
+        return {"policy": policy.to_dict(), "evaluation": evaluation}
+
+    def album_orphan_cleanup(self, operator, context, *, at, confirmation_token=None, native=None):
+        """Two-step confirmed orphan sweep across all 3 image stores."""
+        from companion_v2.storage.album_retention import sweep_image_store_orphans
+
+        owner = self._admit(operator, context, at)
+        if confirmation_token is not None and (
+            type(confirmation_token) is not str or not _HEX64_RE.fullmatch(confirmation_token)
+        ):
+            raise TaskError("album_orphan_preview_stale", "preview orphan files before cleaning them")
+        scope_key = digest([context.key, operator.principal, operator.binding_id, operator.binding_revision, "orphans"])
+        result = sweep_image_store_orphans(
+            self.runtime, scope_key=scope_key, confirmation_token=confirmation_token, native=native,
+            owner=owner, role_id=context.role_binding.role.subject_id, today=self._local_date(self.application, context, at),
+            authorize=lambda: self._admit(operator, context, self.application.now()),
+        )
+        if result is None:
+            raise TaskError("album_orphan_preview_stale", "orphan files changed since they were previewed")
+        return result
+
+    def album_retention(self, operator, context, *, at, changes=None):
+        owner = self._admit(operator, context, at)
+        if changes is None:
+            return read_copy_retention(self.runtime, owner)
+        policy = copy_retention_policy(**changes)
+        self.album_retention_settings(operator, context, at=at, updates=policy)
+        return policy
+
+    def cleanup_retention_copies(self, operator, context, *, at, confirmation_token=None):
+        owner = self._admit(operator, context, at)
+        policy = read_copy_retention(self.runtime, owner)
+        expired = expired_copy_ids(self._iter_album_items(context, at, owner=owner), policy, at=at)
+        candidates = expired | self._hidden_album_ids(context)
+        scope_key = digest(["copy-retention", context.key, owner, operator.principal, operator.binding_id,
+                            operator.binding_revision, policy, sorted(candidates)])
+
+        def entries():
+            for image_id in sorted(candidates):
+                try:
+                    item = self._resolve_album_item(owner, context, at, image_id)
+                except TaskError as error:
+                    if error.code == "generated_image_missing":
+                        continue
+                    raise
+                if item.image_id == image_id and item.content:
+                    yield item
+
+        result = cleanup_generated_album_copies(
+            Path(self.runtime.data_root), entries(), role_id=context.role_binding.role.subject_id,
+            owner=owner, scope_key=scope_key, confirmation_token=confirmation_token,
+        )
+        if result is None:
+            raise TaskError("generated_album_copy_preview_stale", "preview the current copies again")
+        return result
+
     def _iter_album_items(self, context, at, *, owner=None):
         hidden = self._hidden_album_ids(context)
         cursor = None
@@ -667,8 +943,10 @@ class ReferenceMaterialManagement:
                 seen_ids.add(image_id)
                 yield _build_daily_outfit_album_item(loaded)
 
-    def open_album_folder(self, operator, context, *, at, role_id=None):
+    def open_album_folder(self, operator, context, *, at, role_id=None, sync=True):
         owner = self._admit(operator, context, at)
+        if type(sync) is not bool:
+            raise TaskError("image_material_request_invalid", "album folder sync must be a boolean")
         from pathlib import Path
         root = Path(self.runtime.data_root).resolve()
         if not root.is_dir():
@@ -686,11 +964,23 @@ class ReferenceMaterialManagement:
         else:
             effective_role_id = bound_role if isinstance(bound_role, str) and bound_role.strip() else None
         try:
-            entries = self._iter_album_items(context, at, owner=owner) if effective_role_id is not None else ()
-            synced = sync_generated_album_folder(root, entries, role_id=effective_role_id, owner=owner)
+            if sync:
+                entries = self._iter_album_items(context, at, owner=owner) if effective_role_id is not None else ()
+                if effective_role_id is not None:
+                    policy = read_copy_retention(self.runtime, owner)
+                    if policy["enabled"]:
+                        expired = expired_copy_ids(entries, policy, at=at)
+                        entries = (entry for entry in self._iter_album_items(context, at, owner=owner)
+                                   if entry.image_id not in expired)
+                result = sync_generated_album_folder(
+                    root, entries, role_id=effective_role_id, owner=owner, runtime=self.runtime,
+                )
+            else:
+                folder = prepare_album_folder(root, effective_role_id, owner=owner)
+                result = {"path": str(folder), "synced_count": 0, "total_count": None}
         except (OSError, ValueError) as error:
             raise TaskError("generated_album_folder_unavailable", "the generated album folder could not be prepared") from error
-        target = Path(clean_windows_path(synced["path"]) if os.name == "nt" else synced["path"])
+        target = Path(clean_windows_path(result["path"]) if os.name == "nt" else result["path"])
         if not target.is_dir():
             raise TaskError("generated_album_folder_unavailable", "the generated album folder is unavailable")
         try:
@@ -708,8 +998,8 @@ class ReferenceMaterialManagement:
         payload = {
             "path": opened_path,
             "opened": opened,
-            "synced_count": synced["synced_count"],
-            "total_count": synced["total_count"],
+            "synced_count": result["synced_count"],
+            "total_count": result["total_count"],
         }
         if not opened and reason:
             payload["reason"] = reason
@@ -1027,6 +1317,43 @@ class ReferenceMaterialManagement:
             response["generation_prompt"] = generation_prompt
         return response
 
+    def reference_image(self, operator, context, *, at, asset_id):
+        """Read one full-resolution role-owned reference image for the Lightbox viewer."""
+        owner = self._admit(operator, context, at)
+        if type(asset_id) is not str or not 1 <= len(asset_id) <= 180:
+            raise TaskError("reference_asset_missing", "select one active reference image from this role")
+        asset = self.repository.get(owner, asset_id)
+        if asset is None or asset.state is not ReferenceState.ACTIVE:
+            raise TaskError("reference_asset_missing", "the selected reference image is unavailable")
+        payload = self.repository.get_payload(owner, asset.asset_id)
+        if not isinstance(payload, bytes) or not payload or len(payload) > MAX_ASSET_BYTES:
+            raise TaskError("reference_asset_missing", "the selected reference image is unavailable")
+        mime_type = self._resolve_album_mime_type(payload, asset.mime_type)
+        width, height = _image_dimensions(payload)
+        ext = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/webp": ".webp",
+            "image/gif": ".gif",
+        }.get(mime_type, ".png")
+        safe_label = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", (asset.label or "").strip()).strip(" .")[:80]
+        filename = f"{safe_label or asset.asset_id}{ext}"
+        return {
+            "asset_id": asset.asset_id,
+            "label": asset.label,
+            "filename": filename,
+            "mime_type": mime_type,
+            "width": width,
+            "height": height,
+            "size_bytes": len(payload),
+            "roles": self.repository.roles_of(owner, asset.asset_id),
+            "usage": self.repository.usage_of(owner, asset.asset_id),
+            "revision": asset.revision,
+            "created_at": asset.created_at.isoformat() if asset.created_at else None,
+            "updated_at": asset.updated_at.isoformat() if asset.updated_at else None,
+            "data_url": f"data:{mime_type};base64," + base64.b64encode(payload).decode("ascii"),
+        }
+
     @staticmethod
     def _operation_key(value):
         if (type(value) is not str or not 16 <= len(value) <= 128
@@ -1095,40 +1422,141 @@ class ReferenceMaterialManagement:
         return {"withdrawn": bool(self.repository.withdraw(
             owner, asset_id, updated_at=at, expected_revision=expected_revision))}
 
+    @staticmethod
+    def _tag_list(values, *, code, label):
+        if type(values) is not list or any(type(tag) is not str for tag in values):
+            raise TaskError(code, f"{label} must be a list of text labels")
+        return tuple(sorted(values))
+
+    @staticmethod
+    def _cooldown(value):
+        if type(value) is not int or isinstance(value, bool) or not 0 <= value <= 365:
+            raise TaskError("wardrobe_cooldown_invalid", "rotation_cooldown_days must be an integer from 0 to 365")
+        return value
+
     def register_wardrobe_item(self, operator, context, *, at, operation_key, name,
-                               description="", tags=(), asset_id=None):
+                               description="", tags=(), asset_id=None, slot=WardrobeSlot.WHOLE.value,
+                               style_tags=None, season_tags=None, rotation_cooldown_days=0):
         owner = self._admit(operator, context, at)
         _reference_options, wardrobe_options = self._settings(context)
         if not wardrobe_options["enabled"]:
             raise TaskError("wardrobe_disabled", "turn on the wardrobe before adding entries")
         operation_key = self._operation_key(operation_key)
-        if type(tags) is not list or any(type(tag) is not str for tag in tags):
-            raise TaskError("wardrobe_tags_invalid", "wardrobe tags must be a list of text labels")
+        clean_tags = self._tag_list(tags, code="wardrobe_tags_invalid", label="wardrobe tags")
+        clean_style = (() if style_tags is None
+                       else self._tag_list(style_tags, code="wardrobe_tags_invalid", label="style_tags"))
+        clean_season = (() if season_tags is None
+                        else self._tag_list(season_tags, code="wardrobe_tags_invalid", label="season_tags"))
+        if type(slot) is not str:
+            raise TaskError("wardrobe_slot_invalid", "wardrobe slot must be a supported slot name")
+        try:
+            coerced_slot = WardrobeSlot(slot.strip().lower())
+        except ValueError as error:
+            raise TaskError("wardrobe_slot_invalid", "wardrobe slot is unsupported") from error
+        cooldown = self._cooldown(rotation_cooldown_days)
         if asset_id is not None:
             linked = self.repository.get(owner, asset_id) if type(asset_id) is str else None
             if (linked is None or linked.state is not ReferenceState.ACTIVE
                     or ReferenceRole.OUTFIT.value not in self.repository.roles_of(owner, asset_id)):
                 raise TaskError("wardrobe_reference_invalid", "a wardrobe picture must be an active outfit reference")
         identifier = "wardrobe_" + digest(["role-wardrobe-registration.v1", owner, operation_key])[:48]
-        item = WardrobeItem(item_id=identifier, name=name, description=description,
-                            tags=tuple(sorted(tags)), asset_id=asset_id,
-                            source=ReferenceSource.OPERATOR)
+        try:
+            item = WardrobeItem(
+                item_id=identifier, name=name, description=description,
+                tags=clean_tags, asset_id=asset_id, source=ReferenceSource.OPERATOR,
+                slot=coerced_slot, style_tags=clean_style, season_tags=clean_season,
+                rotation_cooldown_days=cooldown,
+            )
+        except ReferenceValidationError as error:
+            raise TaskError("wardrobe_item_invalid", str(error)) from error
         existing = self.repository.get_item(owner, identifier)
         if existing is not None:
             if any(getattr(existing, field) != getattr(item, field) for field in (
-                    "item_id", "name", "description", "tags", "asset_id", "source")):
+                    "item_id", "name", "description", "tags", "asset_id", "source",
+                    "slot", "style_tags", "season_tags", "rotation_cooldown_days")):
                 raise TaskError("wardrobe_operation_conflict", "this wardrobe operation key already names another item")
-            return {"item_id": existing.item_id, "name": existing.name, "asset_id": existing.asset_id,
-                    "state": existing.state.value, "revision": existing.revision}
+            return _wardrobe_item_view(existing)
         stored = self.repository.put_item(owner, item, created_at=at)
-        return {"item_id": stored.item_id, "name": stored.name, "asset_id": stored.asset_id,
-                "state": stored.state.value, "revision": stored.revision}
+        return _wardrobe_item_view(stored)
 
     def withdraw_wardrobe_item(self, operator, context, item_id, *, at):
         owner = self._admit(operator, context, at)
         if type(item_id) is not str or not item_id:
             raise TaskError("wardrobe_item_missing", "select one wardrobe item")
         return {"withdrawn": bool(self.repository.withdraw_item(owner, item_id, updated_at=at))}
+
+    def list_wardrobe_outfits(self, operator, context, *, at):
+        owner = self._admit(operator, context, at)
+        active = self.repository.list_outfits(owner, state=ReferenceState.ACTIVE)
+        withdrawn = self.repository.list_outfits(owner, state=ReferenceState.WITHDRAWN)
+        return {
+            "outfits": [_wardrobe_outfit_view(outfit) for outfit in (*active, *withdrawn)],
+            "counts": {
+                "active": len(active),
+                "withdrawn": self.repository.count_outfits(owner, state=ReferenceState.WITHDRAWN),
+            },
+        }
+
+    def register_wardrobe_outfit(self, operator, context, *, at, operation_key, name, slot_items,
+                                 description="", style_tags=None, season_tags=None,
+                                 weather_tags=None, rotation_cooldown_days=3):
+        owner = self._admit(operator, context, at)
+        _reference_options, wardrobe_options = self._settings(context)
+        if not wardrobe_options["enabled"]:
+            raise TaskError("wardrobe_disabled", "turn on the wardrobe before adding outfits")
+        operation_key = self._operation_key(operation_key)
+        if (type(slot_items) is not dict or not slot_items
+                or any(type(slot) is not str or type(item_id) is not str for slot, item_id in slot_items.items())):
+            raise TaskError("wardrobe_outfit_slots_invalid", "slot_items must map slot names to wardrobe item IDs")
+        clean_style = (() if style_tags is None
+                       else self._tag_list(style_tags, code="wardrobe_tags_invalid", label="style_tags"))
+        clean_season = (() if season_tags is None
+                        else self._tag_list(season_tags, code="wardrobe_tags_invalid", label="season_tags"))
+        clean_weather = (() if weather_tags is None
+                         else self._tag_list(weather_tags, code="wardrobe_tags_invalid", label="weather_tags"))
+        cooldown = self._cooldown(rotation_cooldown_days)
+        identifier = "outfit_" + digest(["role-wardrobe-outfit-registration.v1", owner, operation_key])[:48]
+        try:
+            outfit = WardrobeOutfit(
+                outfit_id=identifier,
+                name=name,
+                description=description,
+                slot_items=tuple(sorted((slot.strip().lower(), item_id.strip()) for slot, item_id in slot_items.items())),
+                style_tags=clean_style,
+                season_tags=clean_season,
+                weather_tags=clean_weather,
+                rotation_cooldown_days=cooldown,
+                source=ReferenceSource.OPERATOR,
+            )
+        except ReferenceValidationError as error:
+            raise TaskError("wardrobe_outfit_invalid", str(error)) from error
+        existing = self.repository.get_outfit(owner, identifier)
+        if existing is not None:
+            if any(getattr(existing, field) != getattr(outfit, field) for field in (
+                    "outfit_id", "name", "description", "slot_items",
+                    "style_tags", "season_tags", "weather_tags", "rotation_cooldown_days", "source")):
+                raise TaskError("wardrobe_operation_conflict", "this outfit operation key already names another outfit")
+            return _wardrobe_outfit_view(existing)
+        stored = self.repository.put_outfit(owner, outfit, created_at=at)
+        return _wardrobe_outfit_view(stored)
+
+    def withdraw_wardrobe_outfit(self, operator, context, outfit_id, *, at):
+        owner = self._admit(operator, context, at)
+        if type(outfit_id) is not str or not outfit_id:
+            raise TaskError("wardrobe_outfit_missing", "select one wardrobe outfit")
+        return {"withdrawn": bool(self.repository.withdraw_outfit(owner, outfit_id, updated_at=at))}
+
+    def install_starter_wardrobe(self, operator, context, *, at, season=None):
+        owner = self._admit(operator, context, at)
+        _reference_options, wardrobe_options = self._settings(context)
+        if not wardrobe_options["enabled"]:
+            raise TaskError("wardrobe_disabled", "turn on the wardrobe before installing starter presets")
+        clean_season = None
+        if season is not None and season != "":
+            if type(season) is not str or season.strip().lower() not in _VALID_SEASONS:
+                raise TaskError("wardrobe_season_invalid", "season must be spring, summer, autumn, or winter")
+            clean_season = season.strip().lower()
+        return seed_starter_wardrobe(self.repository, owner, created_at=at, season=clean_season)
 
     def select_daily_outfit(self, operator, context, item_id, *, at):
         owner = self._admit(operator, context, at)

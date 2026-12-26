@@ -16,6 +16,7 @@ Offline only: ``aiohttp`` is replaced by recording stand-ins and configuration
 tests use temporary files.  No real network or model call is made.
 """
 
+import base64
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -35,14 +36,14 @@ from astrbot_host.native_extensions.image_native.types import fingerprint
 from companion_v2.capabilities.models import FurnitureDescriptor
 from companion_v2.execution.models import encode
 from companion_v2.product import PRODUCT_VERSION
-from tests.test_r1_image_protocol import HTTPBackedTest, b64_reply, endpoint, reference
+from tests.test_r1_image_protocol import FakeResponse, HTTPBackedTest, b64_reply, endpoint, reference
 
 
 def saved_endpoint(**overrides):
     """One endpoint document shaped exactly like a 7.0.7 save."""
     value = {"id": "primary", "name": "Primary", "enabled": True, "platform": "openai",
              "model": "gpt-image-1", "width": 1024, "height": 1024,
-             "base_url": "https://api.example.test/v1", "api_key": "test-key",
+             "base_url": "https://api.openai.com/v1", "api_key": "test-key",
              "timeout_seconds": 300, "quality": "standard",
              "max_reference_images": 1, "size_label": "1024x1024"}
     value.update(overrides)
@@ -84,7 +85,8 @@ class GptImageWireContractTests(HTTPBackedTest):
     async def test_upgraded_707_standard_is_not_sent_to_gpt_image(self):
         self.http.reply("POST", lambda url, kwargs: b64_reply())
 
-        await self.execute(endpoint(model="gpt-image-1", quality="standard"))
+        await self.execute(endpoint(model="gpt-image-1", quality="standard",
+                                    base_url="https://api.openai.com/v1"))
 
         body = self.request_json()
         self.assertNotIn("quality", body)
@@ -94,7 +96,7 @@ class GptImageWireContractTests(HTTPBackedTest):
         self.http.reply("POST", lambda url, kwargs: b64_reply())
 
         await self.execute(endpoint(model="chatgpt-image-latest", quality="hd",
-                                    response_format="b64_json"))
+                                    response_format="b64_json", base_url="https://api.openai.com/v1"))
 
         body = self.request_json()
         self.assertNotIn("quality", body)
@@ -105,7 +107,8 @@ class GptImageWireContractTests(HTTPBackedTest):
             with self.subTest(quality=quality):
                 self.http.reply("POST", lambda url, kwargs: b64_reply())
                 self.http.calls.clear()
-                await self.execute(endpoint(model="gpt-image-1", quality=quality))
+                await self.execute(endpoint(model="gpt-image-1", quality=quality,
+                                            base_url="https://api.openai.com/v1"))
                 self.assertEqual(self.request_json()["quality"], quality)
 
     async def test_provider_prefixed_gpt_image_model_keeps_the_same_contract(self):
@@ -113,8 +116,22 @@ class GptImageWireContractTests(HTTPBackedTest):
             with self.subTest(model=model):
                 self.http.reply("POST", lambda url, kwargs: b64_reply())
                 self.http.calls.clear()
-                await self.execute(endpoint(model=model, quality="standard"))
+                await self.execute(endpoint(model=model, quality="standard",
+                                            base_url="https://api.openai.com/v1"))
                 self.assertNotIn("quality", self.request_json())
+
+    async def test_compatible_gpt_image_alias_keeps_explicit_response_format(self):
+        encoded = base64.b64encode(b"compatible-gateway-image").decode("ascii")
+        wrapped = "data:image/png;base64," + encoded[:8] + "\n" + encoded[8:]
+        self.http.reply("POST", lambda url, kwargs: FakeResponse(
+            json.dumps({"data": [{"b64_json": wrapped}]}).encode("utf-8")))
+
+        config = endpoint(model="gpt-image-2.6-sunburst", response_format="b64_json",
+                          base_url="https://api.teamorouter.com/v1")
+        result = await self.execute(config)
+
+        self.assertEqual(self.request_json()["response_format"], "b64_json")
+        self.assertEqual(result.images, (b"compatible-gateway-image",))
 
     async def test_dall_e_keeps_a_deliberate_standard_and_b64_json(self):
         self.http.reply("POST", lambda url, kwargs: b64_reply())
@@ -139,7 +156,8 @@ class GptImageWireContractTests(HTTPBackedTest):
     async def test_gpt_image_edit_multipart_omits_the_legacy_fields(self):
         self.http.reply("POST", lambda url, kwargs: b64_reply())
 
-        await self.execute(endpoint(model="gpt-image-1", quality="standard", response_format="b64_json"),
+        await self.execute(endpoint(model="gpt-image-1", quality="standard", response_format="b64_json",
+                                    base_url="https://api.openai.com/v1"),
                            operation="edit", references=[reference()])
 
         self.assertEqual(self.posted_form().field_names(), ["model", "prompt", "n", "size", "image"])
@@ -152,6 +170,113 @@ class GptImageWireContractTests(HTTPBackedTest):
 
         self.assertEqual(self.posted_form().field_names(),
                          ["model", "prompt", "n", "size", "response_format", "quality", "image"])
+
+    async def test_gpt_image_honors_auto_size_label_unless_explicit_ratio_overrides(self):
+        self.http.reply("POST", lambda url, kwargs: b64_reply())
+
+        await self.execute(endpoint(model="gpt-image-1", base_url="https://api.openai.com/v1",
+                                    size_label="auto", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "auto")
+
+        self.http.calls.clear()
+        await self.execute(endpoint(model="gpt-image-2.6-flare-1k", base_url="https://api.syuan.org/v1",
+                                    size_label="AUTO", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "auto")
+
+        # Explicit aspect_ratio still overrides size_label="auto".
+        self.http.calls.clear()
+        backend = self.execute
+        from astrbot_host.native_extensions.image_native.output_routing import OnlineImageBackend
+        from astrbot_host.native_extensions.image_native.types import ImageInvocation
+        async def allow():
+            return None
+        inv = ImageInvocation("s", "r", "i", "o", "generate", "A cup.", parameters={"aspect_ratio": "16:9"})
+        await OnlineImageBackend(endpoint(model="gpt-image-1", base_url="https://api.openai.com/v1",
+                                          size_label="auto")).execute(inv, (), allow)
+        self.assertEqual(self.request_json()["size"], "1536x1024")
+
+        # Legacy dall-e ignores "auto" and keeps WxH.
+        self.http.calls.clear()
+        await backend(endpoint(model="dall-e-3", base_url="https://api.openai.com/v1",
+                               size_label="auto", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "1024x1024")
+
+    async def test_non_official_relay_honors_tier_size_labels_while_official_keeps_wxh(self):
+        self.http.reply("POST", lambda url, kwargs: b64_reply())
+
+        await self.execute(endpoint(model="gpt-image-2.6-flare-1k", base_url="https://api.syuan.org/v1",
+                                    size_label="2k", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "2k")
+
+        self.http.calls.clear()
+        await self.execute(endpoint(model="gpt-image-1", base_url="https://api.openai.com/v1",
+                                    size_label="2k", width=1024, height=1024))
+        self.assertEqual(self.request_json()["size"], "1024x1024")
+
+    async def test_gpt_image_relay_retries_once_without_response_format_on_strict_400_rejection(self):
+        attempts = []
+
+        def responder(url, kwargs):
+            attempts.append(dict(kwargs.get("json", {})))
+            if len(attempts) == 1:
+                return FakeResponse(json.dumps({
+                    "error": {
+                        "message": "Unknown parameter: 'response_format'.",
+                        "type": "invalid_request_error",
+                        "param": "response_format",
+                        "code": "unknown_parameter",
+                    }
+                }).encode("utf-8"), status=400)
+            return b64_reply()
+
+        self.http.reply("POST", responder)
+        result = await self.execute(endpoint(
+            model="gpt-image-2.6-flare-1k",
+            base_url="https://api.syuan.org/v1",
+            response_format="b64_json",
+        ))
+        self.assertEqual(len(attempts), 2)
+        self.assertEqual(attempts[0].get("response_format"), "b64_json")
+        self.assertNotIn("response_format", attempts[1])
+        self.assertEqual(len(result.images), 1)
+
+    async def test_gpt_image_relay_edit_retries_once_without_response_format_on_strict_422(self):
+        form_attempts = []
+
+        def responder(url, kwargs):
+            form = kwargs["data"]
+            form_attempts.append(list(form.field_names()))
+            if len(form_attempts) == 1:
+                return FakeResponse(json.dumps({
+                    "error": {"message": "response_format is not supported", "param": "response_format"}
+                }).encode("utf-8"), status=422)
+            return b64_reply()
+
+        self.http.reply("POST", responder)
+        result = await self.execute(
+            endpoint(model="gpt-image-2.6-flare-1k", base_url="https://api.syuan.org/v1",
+                     response_format="b64_json"),
+            operation="edit",
+            references=[reference()],
+        )
+        self.assertEqual(len(form_attempts), 2)
+        self.assertIn("response_format", form_attempts[0])
+        self.assertNotIn("response_format", form_attempts[1])
+        self.assertEqual(len(result.images), 1)
+
+    async def test_gpt_image_relay_does_not_retry_unrelated_400_rejection(self):
+        from astrbot_host.native_extensions.image_native.output_routing import Rejected
+        self.http.reply("POST", lambda url, kwargs: FakeResponse(json.dumps({
+            "error": {"message": "Invalid size", "param": "size"}
+        }).encode("utf-8"), status=400))
+
+        with self.assertRaises(Rejected):
+            await self.execute(endpoint(
+                model="gpt-image-2.6-flare-1k",
+                base_url="https://api.syuan.org/v1",
+                response_format="b64_json",
+            ))
+        self.assertEqual(len(self.http.calls), 1)
 
 
 class GptImageProjectionTests(LegacyConfigurationFixture):
@@ -218,6 +343,92 @@ class GptImageProjectionTests(LegacyConfigurationFixture):
 
         self.assertEqual(projected["quality"], "")
         self.assertTrue(projected["legacy_protocol_defaults"])
+
+    def test_projection_keeps_gateway_response_format_for_gpt_image_alias(self):
+        alias = saved_endpoint(model="gpt-image-2.6-sunburst", response_format="b64_json",
+                               base_url="https://api.teamorouter.com/v1")
+        api, _path = self.open_api(saved_document(alias))
+
+        projected = api.output_configuration()["settings"]["endpoints"][0]
+
+        self.assertEqual(projected["response_format"], "b64_json")
+        self.assertFalse(projected["legacy_protocol_defaults"])
+
+    def test_save_configuration_strips_whitespace_and_bearer_prefix_on_credentials_and_model(self):
+        ep1 = saved_endpoint(
+            id="relay",
+            name="Relay",
+            model="gpt-image-2.6-flare-1k",
+            base_url="https://api.example.com/v1",
+            api_key="old-key",
+            quality="",
+            response_format="",
+        )
+        ep2 = saved_endpoint(
+            id="official",
+            name="Official",
+            model="gpt-image-1",
+            base_url="https://api.openai.com/v1",
+            api_key="old-official",
+            quality="",
+            response_format="",
+        )
+        api, path = self.open_api(saved_document(
+            ep1, ep2, routes={"generate": ["online:relay", "online:official"], "edit": []}
+        ))
+
+        current = api.output_configuration()
+        changes = dict(current["settings"])
+        changes["endpoints"] = [
+            {
+                **changes["endpoints"][0],
+                "name": "  Relay Endpoint  ",
+                "api_key": "  Bearer sk-test-123  \n",
+                "base_url": "  https://api.example.com/v1  ",
+                "model": "  gpt-image-2.6-flare-1k  ",
+            },
+            {
+                **changes["endpoints"][1],
+                "api_key": "bearer   sk-official-456\t",
+                "base_url": "\thttps://api.openai.com/v1 ",
+                "model": "  gpt-image-1  ",
+                "response_format": "b64_json",
+            },
+        ]
+        changes["sd_webui"] = {
+            **changes["sd_webui"],
+            "base_url": "  http://127.0.0.1:7860  ",
+            "api_key": "  BEARER sd-secret  ",
+        }
+        api.save_output_configuration(current["revision"], changes)
+
+        raw_doc = json.loads(path.read_text(encoding="utf-8"))["native_v2"]["output"]
+        raw = {item["id"]: item for item in raw_doc["endpoints"]}
+        self.assertEqual(raw["relay"]["name"], "Relay Endpoint")
+        self.assertEqual(raw["relay"]["api_key"], "sk-test-123")
+        self.assertEqual(raw["relay"]["base_url"], "https://api.example.com/v1")
+        self.assertEqual(raw["relay"]["model"], "gpt-image-2.6-flare-1k")
+        self.assertEqual(raw["official"]["api_key"], "sk-official-456")
+        self.assertEqual(raw["official"]["base_url"], "https://api.openai.com/v1")
+        self.assertEqual(raw["official"]["model"], "gpt-image-1")
+        self.assertEqual(raw["official"]["response_format"], "",
+                         "stripped official OpenAI host must still project response_format=''")
+        self.assertEqual(raw_doc["sd_webui"]["base_url"], "http://127.0.0.1:7860")
+        self.assertEqual(raw_doc["sd_webui"]["api_key"], "sd-secret")
+
+        # Whitespace-only or bare "Bearer " keeps existing key; keys starting with
+        # "bearer_" (no space) are preserved intact.
+        second = api.output_configuration()
+        changes2 = dict(second["settings"])
+        changes2["endpoints"] = [
+            {**changes2["endpoints"][0], "api_key": "   Bearer   "},
+            {**changes2["endpoints"][1], "api_key": "  bearer_real_key_789  "},
+        ]
+        api.save_output_configuration(second["revision"], changes2)
+
+        raw2 = {item["id"]: item for item in self.raw_endpoints(path)}
+        self.assertEqual(raw2["relay"]["api_key"], "sk-test-123")
+        self.assertEqual(raw2["official"]["api_key"], "bearer_real_key_789")
 
     def test_projection_flag_is_off_when_nothing_legacy_was_saved(self):
         missing_quality = saved_endpoint(quality="", response_format="")

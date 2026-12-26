@@ -2,13 +2,13 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title id="document-title">关系网 · 陪伴</title>
   <link rel="stylesheet" href="style.css">
   <script src="/api/plugin/page/bridge-sdk.js" defer></script>
   <script src="../陪伴小屋/assets/lucide.min.js" defer></script>
   <script src="member-editor.js?v=cleanup-scope-contract-20261027" defer></script>
-  <script src="app.js?v=discovered-routes-20261122" defer></script>
+  <script src="app.js?v=hide-idle-20261121" defer></script>
 </head>
 <body>
   <main class="relationship-app" data-view="network">
@@ -148,7 +148,7 @@
             <select id="stranger-account" required></select>
           </label>
           <label class="stranger-field">对方账号
-            <input id="stranger-peer" type="text" inputmode="numeric" maxlength="64"
+            <input id="stranger-peer" type="text" maxlength="64"
                    placeholder="如 QQ 号或平台账号" required>
           </label>
           <button type="submit" class="secondary" id="stranger-submit">提前添加</button>

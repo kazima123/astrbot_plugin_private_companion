@@ -81,6 +81,7 @@ function createNavAndSearchContext(overrides = {}) {
     "memory-settings-section.js",
     "perception-native-page.js",
     "contact-page.js",
+    "phone-usage.js",
   ]) {
     vm.runInContext(readPage(name), context, {filename: name});
   }
@@ -118,6 +119,7 @@ function collectKnownDomIdsAndClasses(ctx) {
     ctx.run("renderDecisionOriginal()"),
     ctx.run("['profile','relationship','knowledge'].map(p => { selfPane = p; return renderGovernanceOriginal(); }).join('\\n')"),
     ctx.run("renderModelsPage()"),
+    ctx.run("renderMaintenancePage()"),
     ctx.run("renderContactPage()"),
     ctx.run("renderPhoneUsage()"),
     ctx.run("renderMobileConnection()"),
@@ -173,7 +175,7 @@ test("Contract: ALL config search entries resolve to valid routes, subtabs, DOM 
   ];
   const validOutputTabs = new Set(["visual", "capabilities", "gallery", "materials", "creation"]);
   const validExpressionModules = new Set(["expression-text", "expression-voice", "expression-reaction", "expression-platform", "expression-group"]);
-  const validDecisionViews = new Set(["overview", "response", "tempo", "safety", "guard", "group"]);
+  const validDecisionViews = new Set(["laya", "overview", "response", "tempo", "safety", "guard", "group"]);
   const validUnderstandingTabs = new Set(["overview", "image", "video", "file", "web", "forwards"]);
   const validContactViews = new Set(["dial", "morning", "tests", "purposes", "gates", "budgets", "sources", "materials"]);
   const validModelsTabs = new Set(["fn", "voice", "image", "search", "laya", "pricing", "quota"]);
@@ -940,6 +942,34 @@ test("Modal UX: state-home-settings and detail-dialog-settings enforce three-tie
   }
 });
 
+test("history reasoning aliases target the existing plugin switch", () => {
+  const { context, window } = createNavAndSearchContext();
+  vm.runInContext(readPage("search-engine.js"), context, {filename: "search-engine.js"});
+  const registry = window.CompanionSearchRegistry;
+  const field = "trim_historical_reasoning";
+  const schema = JSON.parse(fs.readFileSync(path.join(PAGE_DIR, "..", "..", "_conf_schema.json"), "utf8"));
+  const setting = schema[field];
+  registry.setCatalog({
+    plugin_config: [{
+      path: field, section: field, field, label: setting.description, hint: setting.hint,
+      type: setting.type, current_value: false,
+    }],
+  });
+  const settings = registry.collectSettings();
+  const result = settings.find(entry => entry.field === field);
+  assert.ok(result);
+  assert.equal(result.location.tab, "maintenance");
+  assert.equal(result.location.subtab, "cache");
+  assert.equal(result.location.cottageControl, true);
+  assert.equal(result.location.hostConfigHint, undefined);
+
+  const engine = window.CompanionSearchEngine;
+  const index = engine.prepare(settings);
+  for (const query of ["清理历史思考", "思考过程剥离", "reasoning_content", "省 Token"]) {
+    assert.ok(engine.search(index, query).slice(0, 3).some(match => match.item.field === field), query);
+  }
+});
+
 test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota non-primary fallback", async () => {
   const h = createNavAndSearchContext();
   vm.runInContext(readPage("search-engine.js"), h.context, {filename: "search-engine.js"});
@@ -970,8 +1000,20 @@ test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota n
     const loc = registry.pluginConfigLocation({section: "qq_pre_reply_reaction", field, path: `qq_pre_reply_reaction.${field}`});
     assert.equal(loc.tab, "expression");
     assert.equal(loc.expressionModule, "expression-platform");
-    assert.equal(loc.root, "#expression-panel-expression-platform");
-    assert.ok(loc.hostConfigHint);
+    assert.equal(loc.root, "#pokePolicyWorkspace");
+    assert.equal(loc.cottageControl, true);
+    assert.equal(loc.hostConfigHint, undefined);
+  }
+  for (const field of ["max_per_turn", "max_per_message", "max_messages_per_turn", "group_rate_limit_per_min", "pacing_min_ms", "pacing_max_ms", "allow_private"]) {
+    const loc = registry.pluginConfigLocation({section: "qq_emoji_react", field, path: `qq_emoji_react.${field}`});
+    assert.equal(loc.tab, "expression");
+    assert.equal(loc.subtab, "platform");
+    assert.equal(loc.expressionModule, "expression-platform");
+    assert.equal(loc.root, "#pokePolicyWorkspace");
+    assert.equal(loc.targetField, field);
+    assert.match(loc.selector, new RegExp(`#qqEmojiReactPolicySection \\[data-wb-field="${field}"\\]`));
+    assert.equal(loc.cottageControl, true);
+    assert.equal(loc.hostConfigHint, undefined);
   }
   for (const field of ["enabled", "notify_admin"]) {
     const loc = registry.pluginConfigLocation({section: "qzone_credential_watch", field, path: `qzone_credential_watch.${field}`});
@@ -983,8 +1025,11 @@ test("PR-18: plugin_config routes, deduplication, state dirty toast, and quota n
     const loc = registry.pluginConfigLocation({section: "private_debounce_semantic", field, path: `private_debounce_semantic.${field}`});
     assert.equal(loc.tab, "decision");
     assert.equal(loc.decisionView, "tempo");
-    assert.equal(loc.root, "#decisionReplyWorkspace");
-    assert.match(loc.selector, /private_debounce_semantic_mode/);
+    assert.equal(loc.root, "#groupToolBudgetWorkspace");
+    assert.equal(loc.targetField, `semantic_debounce_${field}`);
+    assert.equal(loc.cottageControl, true);
+    assert.equal(loc.hostConfigHint, undefined);
+    assert.match(loc.selector, new RegExp(`#semanticDebounceHostSection \\[data-wb-field="semantic_debounce_${field}"\\]`));
   }
   for (const field of ["quiet_seconds", "maximum_wait_seconds", "turn_timeout_seconds", "part_gap_seconds", "foreground_slots", "queued_per_lane", "retained_tasks"]) {
     const loc = registry.pluginConfigLocation({section: "runtime", field, path: `runtime.${field}`});
@@ -1378,5 +1423,50 @@ test("PR-20: room.editor search/openRoomEditor dispatch and expanded SEARCH_EXTE
     "data-output-native-field",
   ]) {
     assert.ok(selectorStr.includes(`[${attr}]`), `SEARCH_EXTENDED_FIELD_SELECTOR missing [${attr}]`);
+  }
+});
+
+test("qq_emoji_react Chinese search queries rank in top results and target #pokePolicyWorkspace", () => {
+  const h = createNavAndSearchContext();
+  vm.runInContext(readPage("search-engine.js"), h.context, {filename: "search-engine.js"});
+  const engine = h.window.CompanionSearchEngine;
+  const registry = h.window.CompanionSearchRegistry;
+  registry.setCatalog({
+    plugin_config: [
+      {path: "qq_emoji_react.max_per_turn", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "max_per_turn", label: "单轮最多贴表情数", hint: "0 表示不限制"},
+      {path: "qq_emoji_react.max_per_message", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "max_per_message", label: "单条消息最多贴表情数", hint: "0 跟随 QQ 协议上限"},
+      {path: "qq_emoji_react.max_messages_per_turn", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "max_messages_per_turn", label: "单轮最多跨消息数", hint: "0 表示不限制"},
+      {path: "qq_emoji_react.group_rate_limit_per_min", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "group_rate_limit_per_min", label: "同群每分钟防风控上限", hint: "默认 40，0 关闭限频"},
+      {path: "qq_emoji_react.pacing_min_ms", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "pacing_min_ms", label: "连贴最小点击间隔（毫秒）", hint: "默认 220"},
+      {path: "qq_emoji_react.pacing_max_ms", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "pacing_max_ms", label: "连贴最大点击间隔（毫秒）", hint: "默认 450"},
+      {path: "qq_emoji_react.allow_private", section: "qq_emoji_react", section_title: "QQ 主动贴表情（工具）", field: "allow_private", label: "允许私聊贴表情", hint: "默认关闭"},
+    ],
+  });
+  const index = engine.prepare(
+    registry.collectSettings(),
+    item => ({
+      title: item.label,
+      subtitle: `${item.sectionTitle} ${item.help}`,
+      aliases: [item.field, ...(item.aliases || [])],
+      keys: [item.field],
+    }),
+  );
+  for (const [query, expectedField] of [
+    ["贴表情", "qq_emoji_react.max_per_turn"],
+    ["表情上限", "qq_emoji_react.max_per_turn"],
+    ["qq_emoji_react", "qq_emoji_react.max_per_turn"],
+    ["私聊贴表情", "qq_emoji_react.allow_private"],
+    ["连贴间隔", "qq_emoji_react.pacing_min_ms"],
+    ["表情限频", "qq_emoji_react.group_rate_limit_per_min"],
+  ]) {
+    const hits = engine.search(index, query, {limit: 7});
+    assert.ok(hits.length > 0, `Expected hits for "${query}"`);
+    assert.ok(
+      hits.some(hit => hit.item.field === expectedField),
+      `Expected "${expectedField}" in top 7 for "${query}", got ${JSON.stringify(hits.map(hit => hit.item.field))}`,
+    );
+    const matched = hits.find(hit => hit.item.field === expectedField);
+    assert.equal(matched.item.location.root, "#pokePolicyWorkspace");
+    assert.equal(matched.item.location.expressionModule, "expression-platform");
   }
 });

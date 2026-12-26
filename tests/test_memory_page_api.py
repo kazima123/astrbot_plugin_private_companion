@@ -114,6 +114,24 @@ class _FakeRuntime:
 
 
 class MemoryPageSnapshotDataTests(unittest.IsolatedAsyncioTestCase):
+    async def test_nested_journals_fit_memory_companion_snapshot(self):
+        from types import SimpleNamespace
+
+        date = "2026-10-28"
+        draft = {"body": "画" * 550, "summary": "晴" * 230, "afterglow": "雨" * 200}
+        journals = [
+            {"kind": "diary", "local_date": date, "content_json": json.dumps({"draft": draft, "body": "old"})},
+            {"kind": "dream", "local_date": date, "content_json": json.dumps({"draft": {"body": "梦见海"}})},
+        ]
+        adapter = MemoryPageAPI(SimpleNamespace(runtime=_FakeRuntime([], [], journals)))
+        snapshot = await adapter.export_snapshot(
+            target_plugin_id="astrbot_plugin_memory_companion", selected_date=date)
+        diary, dream = snapshot["day"]["diaries"]
+        self.assertEqual(diary["body"], "画" * 520)
+        self.assertEqual(diary["summary"], "晴" * 220)
+        self.assertEqual(diary["share_seed"], "雨" * 180)
+        self.assertEqual(dream["summary"], "梦见海")
+
     def test_anchor_date_and_clock_follow_the_schedule_timezone(self):
         from astrbot_host.memory_page_api import _calendar_plans, _record_date
         record = {"kind": "role_plan", "state": "accepted", "title": "夜读",
@@ -319,6 +337,53 @@ class MemoryPageSnapshotDataTests(unittest.IsolatedAsyncioTestCase):
             rf"^mphoto_{adapter.instance_generation[:12]}_[A-Za-z0-9_-]{{22}}$",
         )
         self.assertEqual(result["content_base64"], base64.b64encode(content).decode("ascii"))
+
+    async def test_snapshot_respects_configured_role_timezone_across_date_boundary(self):
+        from types import SimpleNamespace
+
+        # 2026-10-28 02:30+08:00 == 2026-10-27 11:30-07:00 (America/Los_Angeles)
+        shanghai_now = datetime.fromisoformat("2026-10-28T02:30:00+08:00")
+        record = {
+            "id": "plan-west-coast",
+            "kind": "role_plan",
+            "state": "accepted",
+            "title": "上午散步",
+            "detail": "顺着公园慢慢走。",
+            "duration_minutes": 60,
+            "planning": {"slot": "daily:America/Los_Angeles:2026-10-27:settings:xyz"},
+            "schedule": {
+                "anchor": "2026-10-27T18:00:00+00:00",
+                "timezone_name": "America/Los_Angeles",
+            },
+        }
+        configuration = [{
+            "value_json": json.dumps("America/Los_Angeles"),
+            "target_json": json.dumps({
+                "installation_id": "test-installation",
+                "layer": "role",
+                "role_id": "role-west",
+            }),
+        }]
+        runtime = _FakeRuntime(
+            [{"record_json": json.dumps(record, ensure_ascii=False)}],
+            [],
+            configuration=configuration,
+        )
+        adapter = MemoryPageAPI(SimpleNamespace(runtime=runtime))
+
+        with patch("astrbot_host.memory_page_api._local_now", return_value=shanghai_now):
+            snapshot = await adapter.export_snapshot(
+                target_plugin_id="astrbot_plugin_memory_companion",
+                selected_date="2026-10-27",
+            )
+            empty_adapter = MemoryPageAPI(SimpleNamespace(runtime=None, timezone_name="America/Los_Angeles"))
+            empty_snapshot = await empty_adapter.export_snapshot(
+                target_plugin_id="astrbot_plugin_memory_companion",
+            )
+
+        self.assertEqual(snapshot["day"]["plan"]["source"], "live")
+        self.assertEqual(snapshot["day"]["current_item"]["activity"], "上午散步")
+        self.assertEqual(empty_snapshot["selected_date"], "2026-10-27")
 
 
 if __name__ == "__main__":

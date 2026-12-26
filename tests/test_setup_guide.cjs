@@ -101,6 +101,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     isDirty: () => false, isBusy: () => modelBusy};
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-review.js'), 'utf8'), sandbox);
   vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'migration-config-table.js'), 'utf8'), sandbox);
+  vm.runInNewContext(fs.readFileSync(path.join(path.dirname(sourcePath), 'legacy-migration-wizard.js'), 'utf8'), sandbox);
   vm.runInNewContext(source, sandbox);
   return {
     calls,
@@ -109,6 +110,7 @@ function harness({status, responses = {}, targets = [], refreshedTargets = targe
     prompts,
     get html() { return html; },
     mount: options => sandbox.window.CompanionSetup.mount(node, options),
+    refresh: () => sandbox.window.CompanionSetup.refresh(),
     mountMigration: () => sandbox.window.CompanionSetup.mountMigration(node),
     promptUpgradeAtStartup: callback => sandbox.window.CompanionSetup.promptUpgradeAtStartup(callback),
     continueUpgrade: upgrade => sandbox.window.CompanionSetup.continueUpgrade(upgrade),
@@ -613,6 +615,18 @@ test('first-run stages follow the old guide layout with grouped steps, time hint
   assert.match(page.html, /选择插件通用模型/);
 });
 
+test('the ready guide flags confirmed empty profiles and leaves unread profiles alone', async () => {
+  const page = harness({status: {...readyStatus(), profile_summary: {
+    role_profile_saved: false, relationship_profile_saved: null,
+  }}});
+  page.mount();
+  await settle();
+
+  assert.match(page.html, /首次设置已完成/);
+  assert.match(page.html, /角色档案为空/);
+  assert.doesNotMatch(page.html, /关系档案为空/);
+});
+
 test('confirming the core window advances to model without preparing early', async () => {
   const page = harness({status: {step: 'binding', mode: {accounts: 'single', personas: 'single'},
     mode_requires_reload: false, binding: {pending: true, account_id: '100', participant_id: '200'},
@@ -626,6 +640,27 @@ test('confirming the core window advances to model without preparing early', asy
 
   assert.ok(page.calls.some(item => item.method === 'POST' && item.route === 'setup/binding/confirm'));
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
+});
+
+test('invalid setup progress exposes a confirmed backup and reset action', async () => {
+  const invalid = Object.assign(new Error('setup_progress_invalid_json'), {code: 'setup_progress_invalid_json'});
+  const restored = {step: 'binding', binding_confirmed: false, ready: false};
+  const page = harness({status: restored, responses: {
+    'GET setup/status': [invalid, restored],
+    'POST setup/progress/reset': {reset: true, backup: 'progress.invalid-fixture.json'},
+  }});
+  page.mount();
+  await settle();
+  assert.match(page.html, /setup\/progress\.json 的 JSON 格式有误/);
+  assert.match(page.html, /备份并重置引导进度/);
+
+  page.click('reset-progress');
+  await settle();
+  assert.match(page.prompts.at(-1).message, /备份到插件的 setup 目录/);
+  assert.equal(page.calls.find(item => item.route === 'setup/progress/reset').body.confirm, true);
+  assert.match(page.html, /原文件已备份到 setup\/progress\.invalid-fixture\.json/);
+  assert.doesNotMatch(page.html, /备份并重置引导进度/);
+  page.unmount();
 });
 
 test('fixed profile binding conflicts remain visible after plugin reload', async () => {
@@ -705,6 +740,58 @@ test('setup uses loaded providers directly for task routing', async () => {
     changes: {provider: 'secondary-model', fallback: ''}, reset: []});
   assert.ok(!page.calls.some(item => item.route === 'setup/prepare'));
   assert.match(page.html, /世界知识/);
+});
+
+test('offline profile shows saved data read-only until the bound Bot reconnects', async () => {
+  const status = {step: 'relationships', prepared: true, binding_confirmed: true, completed: ['relationships']};
+  const card = {settings: {default_nickname: '阿晴<姐姐>', interaction: '提醒休息'}};
+  const page = harness({status, responses: {'GET setup/profile': [
+    {read_only: true, offline_reason: 'host_account_offline', relationship_profile: card},
+    {relationship_profile: {...card, edit_token: 'a'.repeat(64)}},
+  ]}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /历史进度 · 已标记完成/);
+  assert.match(page.html, /本地档案只读/);
+  assert.match(page.html, /Bot 账号离线/);
+  assert.match(page.html, /阿晴&lt;姐姐&gt;/);
+  assert.match(page.html, /提醒休息/);
+  assert.match(page.html, /data-setup-action="refresh"[^>]*>重新读取/);
+  assert.match(page.html, /data-setup-action="generate-profile" disabled/);
+  assert.match(page.html, /data-setup-action="complete-step" disabled/);
+  assert.doesNotMatch(page.html, /正在读取档案|host_account_offline/);
+  await page.refresh();
+  assert.doesNotMatch(page.html, /本地档案只读|历史进度|data-setup-action="generate-profile" disabled/);
+  assert.match(page.html, /从人格生成熟人卡/);
+  assert.ok(page.calls.every(call => call.method === 'GET' && call.options?.bypassCache));
+});
+
+test('offline profile counts only saved role fields and ignores default controls', async () => {
+  const status = {step: 'knowledge', prepared: true, binding_confirmed: true};
+  const role = {settings: {name: '小伴', worldview_adaptation: 'default-mode', expression_private_source_mode: 'owner'},
+    provenance: {name: {layer: 'role'}, worldview_adaptation: {layer: null}}};
+  const page = harness({status, responses: {'GET setup/profile': {
+    read_only: true, offline_reason: 'host_account_offline', role_profile: role,
+  }}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /已保存 1 项/);
+  assert.match(page.html, /小伴/);
+  assert.doesNotMatch(page.html, /default-mode|expression_private_source_mode/);
+});
+
+test('offline profile without a local card explains how to reconnect and retry', async () => {
+  const status = {step: 'relationships', prepared: true, binding_confirmed: true, completed: ['relationships']};
+  const error = Object.assign(new Error('读取没有完成'), {code: 'host_platform_unavailable'});
+  const page = harness({status, responses: {'GET setup/profile': error}});
+  page.mount();
+  await settle();
+  assert.match(page.html, /历史进度 · 已标记完成/);
+  assert.match(page.html, /平台实例不可用/);
+  assert.match(page.html, /账号与会话/);
+  assert.match(page.html, /data-setup-action="refresh"[^>]*>重新读取/);
+  assert.match(page.html, /暂时跳过/);
+  assert.doesNotMatch(page.html, /正在读取档案|host_platform_unavailable|本地档案只读/);
 });
 
 test('persona drafting and acquaintance-card saving stay inside the setup guide', async () => {

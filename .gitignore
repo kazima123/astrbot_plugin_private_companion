@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+.ruff_cache/
 .pytest_astrbot312/
 /.verify-shards/
 /.p4-tmp/
@@ -12,6 +13,8 @@ __pycache__/
 *.patch
 *.tmp
 *.bak
+*.log.err
+/_uibody.md
 # 感知总览测试的渲染快照（曾经写在仓库根，现改到系统临时目录）
 /dash-debug.html
 /.zcode/
@@ -24,6 +27,7 @@ __pycache__/
 /pages/陪伴小屋/theme-preview.html
 /pages/陪伴小屋/v2-surface-preview.html
 /pages/陪伴小屋/_probe-timeline.html
+/pages/陪伴小屋/assets/*.glb
 
 # AstrBot host runtime data must never be packaged with this plugin.
 /data/
@@ -53,5 +57,4 @@ astrbot_plugin_*_config.json
 # 临时预览与调试产物（页面截图、临时代理、调试页）
 /_tmp-preview/
 /_tmp_preview/
-/dash-debug.html
 /=ro

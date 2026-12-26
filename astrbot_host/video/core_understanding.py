@@ -20,7 +20,10 @@ from companion_v2.conversation.media.understanding import LIMITS as UNDERSTANDIN
 from companion_v2.conversation.media.video.narration import KIND, PROMPT
 from companion_v2.execution.models import TaskError
 
+from ..live_provider_catalog import get_live_provider, list_live_text_providers
+
 from .cache import VisionCache, VisionFlights, build_vision_cache_key
+from .compressor import DEFAULT_MAX_DURATION_SECONDS
 from .container import inspect_container
 from .gemini_provider import _prepare_generation_config
 from .limits import format_seconds
@@ -53,8 +56,7 @@ def _is_eligible_video_route_provider(provider) -> bool:
 
 def select_native_video_routes(application, native_context, context, event, now):
     """Try V2 primary/fallback routes first, then host Gemini and OpenAI-compat vision routes."""
-    getter = getattr(native_context, "get_provider_by_id", None)
-    if not callable(getter):
+    if native_context is None:
         return ()
     routes = []
     seen = set()
@@ -76,7 +78,7 @@ def select_native_video_routes(application, native_context, context, event, now)
             for idx, item in enumerate(providers or ()):
                 cand_id = item.binding.provider
                 cand_model = model if idx == 0 else item.model
-                include(getter(cand_id), cand_model)
+                include(get_live_provider(native_context, cand_id, kind="text"), cand_model)
         except (TaskError, TypeError, ValueError, AttributeError):
             pass
 
@@ -86,11 +88,10 @@ def select_native_video_routes(application, native_context, context, event, now)
     except Exception:
         config = {}
     config = config if isinstance(config, Mapping) else {}
+    from ..astrbot_compat import fallback_chat_provider_ids
     provider_settings = config.get("provider_settings", {})
-    agent_settings = config.get("agent_runner", {}).get("config", {})
-    model_settings = agent_settings.get("model", {})
     selected = event.get_extra("selected_provider") if event is not None else None
-    fallback_ids = model_settings.get("fallback_provider_ids", ())
+    _, fallback_ids = fallback_chat_provider_ids(config)
     ids = (
         selected,
         provider_settings.get("default_image_caption_provider_id"),
@@ -99,19 +100,17 @@ def select_native_video_routes(application, native_context, context, event, now)
     for provider_id in ids:
         if not isinstance(provider_id, str) or not provider_id:
             continue
-        provider = getter(provider_id)
+        provider = get_live_provider(native_context, provider_id, kind="text")
         if _is_eligible_video_route_provider(provider):
             include(provider, extract_model_name(provider))
 
-    all_providers = getattr(native_context, "get_all_providers", None)
-    if callable(all_providers):
-        discovered = list(all_providers())
-        for provider in discovered:
-            if _is_native_gemini(provider) and not genai_lacks_video_modality(provider):
-                include(provider, extract_model_name(provider))
-        for provider in discovered:
-            if not _is_native_gemini(provider) and _is_eligible_video_route_provider(provider):
-                include(provider, extract_model_name(provider))
+    discovered = list(list_live_text_providers(native_context))
+    for provider in discovered:
+        if _is_native_gemini(provider) and not genai_lacks_video_modality(provider):
+            include(provider, extract_model_name(provider))
+    for provider in discovered:
+        if not _is_native_gemini(provider) and _is_eligible_video_route_provider(provider):
+            include(provider, extract_model_name(provider))
     return tuple(routes)
 
 
@@ -140,6 +139,35 @@ def _sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def resolve_max_duration_ms(settings) -> int:
+    raw = (
+        settings.get("video_understanding_max_duration_seconds", DEFAULT_MAX_DURATION_SECONDS)
+        if isinstance(settings, Mapping)
+        else DEFAULT_MAX_DURATION_SECONDS
+    )
+    try:
+        seconds = max(1.0, float(raw))
+    except (TypeError, ValueError):
+        seconds = float(DEFAULT_MAX_DURATION_SECONDS)
+    return max(1000, int(round(seconds * 1000)))
+
+
+def validate_native_video_container(
+    content: bytes,
+    *,
+    mime_type: str = "video/mp4",
+    settings=None,
+):
+    """Run MP4 security & duration validation once without local OpenCV decode caps."""
+    if mime_type != "video/mp4":
+        return None
+    return inspect_container(
+        content,
+        max_duration_ms=resolve_max_duration_ms(settings),
+        enforce_decode_budget=False,
+    )
+
+
 async def summarize_original_video(
     content,
     provider,
@@ -150,6 +178,7 @@ async def summarize_original_video(
     question: str = "",
     vision_cache: VisionCache | None = None,
     vision_flights: VisionFlights | None = None,
+    _container_validated: bool = False,
 ):
     """Send original/compressed bytes via native Gemini or OpenAI-compat relay; return bounded narration."""
     max_chars = int(settings.get("video_understanding_max_chars", 2400))
@@ -158,8 +187,13 @@ async def summarize_original_video(
         raise TaskError("video_narration_timeout", "视频理解等待预算已耗尽。")
     deadline = time.monotonic() + wait_seconds
     max_tokens = int(settings.get("video_understanding_max_tokens", 1024))
-    if mime_type == "video/mp4":
-        await asyncio.to_thread(inspect_container, content)
+    if mime_type == "video/mp4" and not _container_validated:
+        await asyncio.to_thread(
+            validate_native_video_container,
+            content,
+            mime_type=mime_type,
+            settings=settings,
+        )
     prompt = _build_video_prompt(settings, question=question)
     route_info = extract_relay_route_info(provider, model)
     effective_model = route_info.model or str(model or "")
@@ -195,6 +229,14 @@ async def summarize_original_video(
     call_timeout = max(wait_seconds, config_ceiling) if use_flight else remaining
 
     async def execute_call():
+        from companion_v2.model_gateway.aux_dispatch import adapt_aux_llm_output_tokens
+
+        effective_max_tokens = adapt_aux_llm_output_tokens(
+            max_tokens,
+            provider,
+            model_name=effective_model,
+            reasoning_policy="inherit",
+        )
         if not is_gemini_provider(provider) and is_openai_compat_video_provider(provider):
             text = await relay_video_with_openai_compat(
                 provider,
@@ -203,14 +245,14 @@ async def summarize_original_video(
                 mime_type=mime_type,
                 prompt=prompt,
                 wait_seconds=call_timeout,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
             )
             return text[:max_chars]
 
         async def generate():
             try:
                 config = await _prepare_generation_config(
-                    provider, {"model": effective_model, "max_tokens": max_tokens}, None, "auto", None, ["TEXT"], 0
+                    provider, {"model": effective_model, "max_tokens": effective_max_tokens}, None, "auto", None, ["TEXT"], 0
                 )
                 result = await provider.client.models.generate_content(
                     model=effective_model,
@@ -271,3 +313,6 @@ async def summarize_original_video(
     if vision_cache is not None and cache_key is not None and text:
         vision_cache.set(cache_key, text)
     return text[:max_chars]
+
+
+summarize_original_video.validate_container = validate_native_video_container

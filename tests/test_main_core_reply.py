@@ -43,6 +43,9 @@ class CoreReplyEvent:
     def stop_event(self):
         self.stopped = True
 
+    def is_stopped(self):
+        return getattr(self, "stopped", False)
+
     async def _send(self, message):
         self.sent.append(message)
         self._has_send_oper = True
@@ -52,6 +55,167 @@ class CoreReplyEvent:
 
 
 class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
+    async def test_native_group_bare_mention_prefers_the_same_speakers_unanswered_text(self):
+        from astrbot.core.agent.message import TextPart
+        from astrbot.core.message.components import At, Plain
+        from astrbot.core.provider.entities import ProviderRequest
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin.staging = NS()
+        native_prompt = (
+            "注意，你正在社交媒体上中与用户进行聊天，用户只是通过@来唤醒你，但并未在这条消息中输入内容，他可能会在接下来一条发送他想发送的内容。"
+            "你友好地询问用户想要聊些什么或者需要什么帮助，回复要符合人设，不要太过机械化。"
+            "请注意，你仅需要输出要回复用户的内容，不要输出其他任何东西"
+        )
+        group_history = TextPart(text="[甲/20:01:20]: 扣掉的发给我吧\n[乙/20:01:24]: 刚回家")
+        for group_id, components, use_continuation in (
+            ("group", [At(qq="100")], True),
+            ("group", [At(qq="201")], False),
+            ("group", [At(qq="100"), Plain("在吗")], False),
+            ("", [At(qq="100")], False),
+        ):
+            with self.subTest(group_id=group_id, components=components):
+                event = CoreReplyEvent()
+                event.message_obj = NS(group_id=group_id, self_id="100", message=components)
+                wrapped_prompt = f"[回复风格] {native_prompt} [结束]"
+                request = ProviderRequest(prompt=wrapped_prompt, extra_user_content_parts=[group_history])
+
+                await plugin.prepare_companion_core_request(event, request)
+
+                self.assertEqual(request.extra_user_content_parts, [group_history])
+                if use_continuation:
+                    self.assertTrue(request.prompt.startswith("[回复风格] "))
+                    self.assertTrue(request.prompt.endswith(" [结束]"))
+                    self.assertIn("先看同一发言人刚在本群说过的话", request.prompt)
+                    self.assertIn("衔接明确且你还没回应过前文时，直接接着答", request.prompt)
+                    self.assertNotIn("他可能会在接下来一条发送", request.prompt)
+                else:
+                    self.assertEqual(request.prompt, wrapped_prompt)
+
+    async def test_private_text_image_quote_and_followup_reach_one_latest_event(self):
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        target = NS(key="target", target_id="target")
+        policy = Policy(enabled=True, min_seconds=0.8, max_seconds=0.8, total_seconds=2.0)
+        context_ready = [asyncio.Event() for _ in range(4)]
+        image = NS(type="Image", file="cached-image")
+        quote = NS(type="Reply", id="123", chain=[])
+        events = []
+        for index, (text, parts) in enumerate((
+                ("看看这个", []), ("图", [image]), ("我说的是前一条", [quote]), ("你觉得呢？", []))):
+            event = CoreReplyEvent()
+            event.message_obj.message_id = f"native-{index}"
+            event.message_obj.sender = NS(user_id="200")
+            event.message_obj.message = [NS(type="Plain", text=text), *parts]
+            event.message_str = text
+            event.created_at = 1_700_000_000 + index
+            events.append(event)
+        events[1]._temporary_local_files = ["cached-image", "unrelated"]
+        events[1].untrack_temporary_local_file = events[1]._temporary_local_files.remove
+        for event in events[2:]:
+            event._temporary_local_files = []
+            event.track_temporary_local_file = event._temporary_local_files.append
+            event.untrack_temporary_local_file = event._temporary_local_files.remove
+
+        async def prepare_context(event, _target, **_kwargs):
+            context_ready[events.index(event)].set()
+            return Outcome.success(NS(captured=NS(text=event.message_str), context=NS(key="context"),
+                                      debounce=policy))
+
+        async def prepare(event, _target, **kwargs):
+            return Outcome.success({
+                "context": object(), "instruction": "Use this companion persona.",
+                "target_id": target.target_id, "channel": "private",
+                "event_id": event.message_obj.message_id, "text": kwargs["plan"].captured.text,
+            })
+
+        plugin.staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _event: True,
+            target_for_event=lambda _event: target, settings=NS(enabled=True),
+            session=NS(profile=NS(target=target)),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            prepare_core_reply_context=prepare_context,
+            prepare_core_reply=AsyncMock(side_effect=prepare),
+        )
+        tasks = []
+        try:
+            for event, ready in zip(events, context_ready):
+                tasks.append(asyncio.create_task(plugin.receive_companion_message(event)))
+                await asyncio.wait_for(ready.wait(), 1)
+                plugin.staging.prepare_core_reply.assert_not_awaited()
+            await asyncio.wait_for(asyncio.gather(*tasks), 3)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+        plugin.staging.prepare_core_reply.assert_awaited_once()
+        self.assertIs(plugin.staging.prepare_core_reply.await_args.args[0], events[-1])
+        self.assertIs(events[-1].message_obj.message[-2], image)
+        self.assertIs(events[-1].message_obj.message[-1], quote)
+        self.assertEqual(events[-1].message_str, "看看这个\n图\n我说的是前一条\n你觉得呢？")
+        self.assertEqual(events[1]._temporary_local_files, ["unrelated"])
+        self.assertEqual(events[-1]._temporary_local_files, ["cached-image"])
+
+    async def test_completed_handoff_without_model_or_delivery_records_silence(self):
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        target = NS(target_id="target")
+        plugin.staging = NS(target_for_event=lambda _: target,
+            authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True)))
+        plugin._core_followup_guard = ENTRY.CoreReplyFollowUpGuard(host_serializes_media=True)
+        plugin._record_no_reply = Mock()
+        prepared = {"event_ref": "silent-event", "origin_key": "origin", "channel": "private"}
+
+        async def pipeline(*, request_seen=False, sent=False, stopped=False, delay=False):
+            event = CoreReplyEvent()
+            event.get_sender_id = lambda: "200"
+            ENTRY.prepare_core_reply_event(event, prepared, authorize=AsyncMock())
+            await plugin._enter_core_reply_followup_guard(
+                event, prepared=prepared, event_ref=prepared["event_ref"], channel="private")
+            event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)["_core_request_seen"] = request_seen
+            event._has_send_oper = sent
+            if stopped:
+                event.stop_event()
+            if delay:
+                plugin._watch_core_handoff_delay(event, prepared["event_ref"], timeout_seconds=0)
+                await asyncio.sleep(0.001)
+            return event
+
+        for options in ({"request_seen": True}, {"sent": True}, {"stopped": True}):
+            await asyncio.create_task(pipeline(**options))
+        plugin._record_no_reply.assert_not_called()
+
+        silent = await asyncio.create_task(pipeline())
+        await asyncio.sleep(0)
+        plugin._record_no_reply.assert_called_once_with(
+            silent, "core_pipeline_silent", origin_key="origin", channel="private",
+            event_ref="silent-event", stage="core_handoff", turn="silent-event")
+        self.assertTrue(silent.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)["_presence_finished"])
+        await asyncio.gather(*plugin._silent_core_notices)
+        self.assertIn("可以再发一次", silent.sent[0].chain[0].text)
+        plugin.staging.authorize_core_reply.assert_awaited_once_with(silent, target, prepared)
+
+        plugin.staging.authorize_core_reply.return_value = Outcome.failed("message_withdrawn", "withdrawn")
+        denied = await asyncio.create_task(pipeline())
+        await asyncio.sleep(0)
+        await asyncio.gather(*plugin._silent_core_notices)
+        self.assertEqual(denied.sent, [])
+
+        plugin.staging.authorize_core_reply.return_value = Outcome.success(True)
+        plugin._record_no_reply.reset_mock()
+        completed = await asyncio.create_task(pipeline(request_seen=True, delay=True))
+        self.assertEqual(completed.sent, [])
+        with self.assertRaises(asyncio.CancelledError):
+            await asyncio.create_task(pipeline(delay=True))
+        await asyncio.sleep(0)
+        plugin._record_no_reply.assert_called_once()
+        timed_out = plugin._record_no_reply.call_args.args[0]
+        self.assertEqual(plugin._record_no_reply.call_args.args[1], "core_pipeline_stalled")
+        await asyncio.gather(*plugin._silent_core_notices)
+        self.assertEqual(len(timed_out.sent), 1)
+        self.assertIn("可以再发一次", timed_out.sent[0].chain[0].text)
+
     async def test_same_native_message_id_is_suppressed_before_a_second_turn(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         target = NS(target_id="target")
@@ -119,7 +283,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(request.extra_user_content_parts[-1]._no_save)
         steps = event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)["_preparation_steps"]
         self.assertEqual([item["name"] for item in steps], ["request_authorization", "prompt_injection",
-            "send_tool_injection", "perception_injection"])
+            "parallel_prefetch", "passive_cadence", "send_tool_injection", "perception_injection"])
         self.assertTrue(all(type(item["elapsed_ms"]) is int and item["elapsed_ms"] >= 0 for item in steps))
         staging.authorize_core_reply.assert_awaited_once()
         authorization_args = staging.authorize_core_reply.await_args.args
@@ -530,6 +694,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
                 "prompt_instruction": "Reply conversationally.",
                 "stable_prompt_instruction": "Use the configured companion voice.",
                 "perception_options": (True, True, True),
+                "diagnostic_route_enabled": True,
                 "configured_voice_reply_policy": VoiceReplyPolicy(provider_id="voice-route", trigger_mode="request"),
                 "target_id": "target", "channel": "private", "event_id": "event-1",
             })),
@@ -541,7 +706,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         request = NS(system_prompt="AstrBot base prompt", model=None, image_urls=[], audio_urls=[], func_tool=None)
         await plugin.prepare_companion_core_request(event, request)
 
-        self.assertIn("自然交谈", request.system_prompt)
+        self.assertIn("陪伴感知与自然表达", request.system_prompt)
         self.assertIn("Use the configured companion voice.", request.system_prompt)
         self.assertNotIn("Reply conversationally.", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)
@@ -627,6 +792,39 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         state = event.get_extra("_companion_v2_core_reply_context")
         self.assertEqual(state["prepared"]["channel"], "group")
 
+    async def test_silent_admitted_group_photo_is_kept_for_the_same_speaker(self):
+        from astrbot.core.message.components import Image
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        target = NS(target_id="group-target", key="group-target")
+        event = CoreReplyEvent()
+        event.message_obj.type = NS(value="GroupMessage")
+        event.message_obj.sender = NS(user_id="200")
+        event.message_obj.message_id = "photo"
+        event.message_obj.message = [Image(file="https://example.invalid/photo.jpg")]
+        event.message_str = ""
+        prepared = {
+            "context": NS(scope=object()), "instruction": "Group persona", "prompt_instruction": "Reply",
+            "target_id": target.target_id, "channel": "group", "event_id": "photo",
+            "native_input": NS(principal=NS(native_account_id="200")),
+        }
+        plugin.staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _: True, target_for_event=lambda _: target,
+            session=NS(profile=NS(target=target)), settings=NS(enabled=True),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            group_reply_candidate=AsyncMock(return_value=Outcome.success({"admitted": True, "reason": "candidate"})),
+            prepare_core_reply=AsyncMock(return_value=Outcome.success(prepared)),
+            authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
+        )
+        decision = {"suppress_reply": True, "applied_decision": {"action": "silent"}}
+        with patch.object(ENTRY, "group_event_route", return_value=NS(sender_id="200", account_id="100")), \
+                patch.object(ENTRY, "prepare_core_reply_decision", AsyncMock(return_value=decision)) as decide:
+            await plugin.receive_companion_message(event)
+        decide.assert_awaited_once()
+        cache = plugin._recent_bare_image_cache()
+        self.assertEqual([item.message_id for item in cache.peek(target.target_id, "200")], ["photo"])
+        self.assertEqual(cache.peek(target.target_id, "201"), ())
+
     async def test_group_text_burst_runs_one_candidate_on_latest_event(self):
         plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
         plugin._group_debounce = GroupDebounce(policy=Policy(
@@ -670,7 +868,7 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
             authorize_core_reply=AsyncMock(return_value=Outcome.success(True)))
         plugin.staging = staging
 
-        with patch.object(ENTRY, "group_event_route", side_effect=lambda event: NS(sender_id="200")):
+        with patch.object(ENTRY, "group_event_route", return_value=NS(sender_id="200", account_id="100")):
             first_task = asyncio.create_task(plugin.receive_companion_message(first))
             await asyncio.sleep(0.01)
             second_task = asyncio.create_task(plugin.receive_companion_message(second))
@@ -740,8 +938,9 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         old_authorize = AsyncMock(return_value=Outcome.failed(
             "host_not_claimed", "the native event is outside the active configured targets"))
         on_denied = Mock()
+        old_owner = object()
         ENTRY.prepare_core_reply_event(
-            event, prepared, authorize=old_authorize, on_denied=on_denied, owner=object())
+            event, prepared, authorize=old_authorize, on_denied=on_denied, owner=old_owner)
         ENTRY.activate_core_reply_delivery_guard(event)
 
         with self.assertRaises(TaskError):
@@ -760,6 +959,14 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
 
         await plugin.guard_companion_core_delivery(event)
         state = event.get_extra(ENTRY.CORE_REPLY_CONTEXT_EXTRA)
+        self.assertIs(state["owner"], old_owner)
+        self.assertTrue(state["denial_notified"])
+        new_authorize.assert_not_awaited()
+
+        require_running = Mock()
+        plugin.staging.session.application = NS(require_running=require_running)
+        await plugin.guard_companion_core_delivery(event)
+        require_running.assert_called_once()
         self.assertIs(state["owner"], plugin._core_reply_owner_token())
         self.assertFalse(state["denial_notified"])
 
@@ -805,6 +1012,608 @@ class MainCoreReplyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("这条已生成的回复没有发出", template)
         self.assertEqual(arguments[1], "host_client_offline")
         self.assertEqual(arguments[2], ENTRY.CORE_REPLY_SEND_DENIAL_HINTS["host_client_offline"])
+
+    async def test_recall_before_followup_start_suppresses_msg1_and_corrected_msg2_runs_cleanly(self):
+        """Recall before follow-up window start suppresses msg #1 so corrected msg #2 runs cleanly."""
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin._record_no_reply = Mock()
+        scope = ScopeRef(
+            installation_id="inst-test", platform="qq-main", kind=ScopeKind.PRIVATE,
+            native_scope_id="200", bot_id="bot-1", account_id="100",
+            conversation_id="conv-1", session_id="200",
+        )
+        recalled_ids: set[str] = set()
+        application = NS(
+            messages=NS(recalls=NS(recalled=lambda _s, mid, _sender: str(mid) in recalled_ids)),
+            reply_settings=NS(capture=lambda _ctx, _at: {"settings": {"recall_silence_enabled": True}}),
+            tasks=NS(now=lambda: None),
+        )
+        target = NS(key="target", target_id="target")
+
+        first, second = CoreReplyEvent(), CoreReplyEvent()
+        first_text = "你能看到我的具体位置吗？\n我目前在一什么方式出行？"
+        second_text = "你能看到我的具体位置吗？\n我目前在以什么方式出行？"
+        for ev, text, mid, ts in (
+            (first, first_text, "-100101", 1_700_000_000),
+            (second, second_text, "-100102", 1_700_000_008),
+        ):
+            ev.message_str = text
+            ev.message_obj.message = [NS(type="Plain", text=text)]
+            ev.message_obj.message_id = mid
+            ev.message_obj.raw_message["message_id"] = int(mid)
+            ev.created_at = ts
+
+        async def prepare(ev, _target, **_kwargs):
+            mid = ev.message_obj.message_id
+            # Simulate user recalling msg #1 while prepare_core_reply is in flight
+            # (before PrivateReplyFollowUps.start runs).
+            if ev is first:
+                recalled_ids.add(mid)
+            return Outcome.success({
+                "context": NS(scope=scope, actor=NS(principal=NS(native_account_id="200"))),
+                "instruction": "Use this companion persona.",
+                "prompt_instruction": "Reply conversationally.",
+                "stable_prompt_instruction": "Use the configured companion voice.",
+                "target_id": "target", "channel": "private",
+                "event_id": mid, "event_ref": f"ref-{mid}",
+                "text": ev.message_str,
+                "native_input": NS(text=ev.message_str, event_id=mid, principal=NS(native_account_id="200")),
+            })
+
+        async def authorize(_ev, _target, current):
+            ids = current.get("surviving_event_ids")
+            if ids is None:
+                ids = (current["event_id"],)
+            if not any(mid not in recalled_ids for mid in ids):
+                return Outcome.failed("message_withdrawn", "the trigger message was withdrawn")
+            return Outcome.success(True)
+
+        plan = NS(captured=NS(text=first_text), context=NS(key="context"), debounce=Policy(enabled=False))
+        staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _ev: True,
+            target_for_event=lambda _ev: target,
+            settings=NS(enabled=True),
+            session=NS(profile=NS(target=target), application=application,
+                       core_reply_observations=NS(phase=Mock())),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+            prepare_core_reply=AsyncMock(side_effect=prepare),
+            authorize_core_reply=AsyncMock(side_effect=authorize),
+        )
+        plugin.staging = staging
+
+        # 1. Msg #1 arrives and is recalled before follow-up window opens.
+        await plugin.receive_companion_message(first)
+        self.assertFalse(first.is_wake)
+        self.assertTrue(first.is_stopped())
+        self.assertIsNone(plugin._private_reply_followups().active_for("target"))
+
+        # 2. Corrected msg #2 arrives 4 seconds later: runs its own full turn cleanly!
+        await plugin.receive_companion_message(second)
+        self.assertTrue(second.is_wake)
+        self.assertFalse(second.call_llm)
+        self.assertEqual(staging.prepare_core_reply.await_count, 2)
+        window = plugin._private_reply_followups().active_for("target")
+        self.assertIsNotNone(window)
+        self.assertIs(window.event, second)
+
+        request = NS(system_prompt="AstrBot base prompt", prompt=second_text,
+                     retrieval_query=second_text, conversation=NS(cid="cid-2"),
+                     extra_user_content_parts=[])
+        await plugin.prepare_companion_core_request(second, request)
+        self.assertFalse(second.is_stopped())
+        self.assertEqual(request.prompt, second_text)
+        self.assertIsNotNone(request.conversation)
+
+    async def test_recall_abort_immediately_releases_followup_window_so_corrected_msg2_is_never_folded(self):
+        import sys
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        entry_core_reply = sys.modules[ENTRY.__package__ + ".astrbot_host.core_reply"]
+        abort_active_core_reply = entry_core_reply.abort_active_core_reply
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin._record_no_reply = Mock()
+        scope = ScopeRef(
+            installation_id="inst-test", platform="qq-main", kind=ScopeKind.PRIVATE,
+            native_scope_id="200", bot_id="bot-1", account_id="100",
+            conversation_id="conv-1", session_id="200",
+        )
+        recalled_ids: set[str] = set()
+        application = NS(
+            messages=NS(recalls=NS(recalled=lambda _s, mid, _sender: str(mid) in recalled_ids)),
+            reply_settings=NS(capture=lambda _ctx, _at: {"settings": {"recall_silence_enabled": True}}),
+            tasks=NS(now=lambda: None),
+        )
+        target = NS(key="target", target_id="target")
+
+        first, second = CoreReplyEvent(), CoreReplyEvent()
+        for ev, text, mid, ts in (
+            (first, "错别字消息", "-100101", 1_700_000_000),
+            (second, "修正后的完整提问", "-100102", 1_700_000_004),
+        ):
+            ev.message_str = text
+            ev.message_obj.message = [NS(type="Plain", text=text)]
+            ev.message_obj.message_id = mid
+            ev.message_obj.raw_message["message_id"] = int(mid)
+            ev.created_at = ts
+
+        async def prepare(ev, _target, **_kwargs):
+            mid = ev.message_obj.message_id
+            return Outcome.success({
+                "context": NS(scope=scope, actor=NS(principal=NS(native_account_id="200"))),
+                "instruction": "Use this companion persona.",
+                "prompt_instruction": "Reply conversationally.",
+                "stable_prompt_instruction": "Use the configured companion voice.",
+                "target_id": "target", "channel": "private",
+                "event_id": mid, "event_ref": f"ref-{mid}",
+                "text": ev.message_str,
+                "native_input": NS(text=ev.message_str, event_id=mid, principal=NS(native_account_id="200")),
+            })
+
+        plan = NS(captured=NS(text="错别字消息"), context=NS(key="context"), debounce=Policy(enabled=False))
+        staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _ev: True,
+            target_for_event=lambda _ev: target,
+            settings=NS(enabled=True),
+            session=NS(profile=NS(target=target), application=application,
+                       core_reply_observations=NS(phase=Mock())),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+            prepare_core_reply=AsyncMock(side_effect=prepare),
+            authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
+        )
+        plugin.staging = staging
+
+        # 1. Msg #1 is admitted and opens the follow-up window.
+        await plugin.receive_companion_message(first)
+        self.assertIsNotNone(plugin._private_reply_followups().active_for("target"))
+
+        # 2. User recalls msg #1 -> abort_active_core_reply aborts msg #1 AND releases window.
+        recalled_ids.add("-100101")
+        aborted = abort_active_core_reply(scope, "-100101", application=application)
+        self.assertEqual(aborted, 1)
+        self.assertTrue(first.is_stopped())
+        self.assertIsNone(plugin._private_reply_followups().active_for("target"))
+
+        # 3. Corrected msg #2 arrives and starts its own clean turn (never folded into msg #1).
+        await plugin.receive_companion_message(second)
+        self.assertTrue(second.is_wake)
+        self.assertFalse(second.call_llm)
+        self.assertEqual(staging.prepare_core_reply.await_count, 2)
+        self.assertIs(plugin._private_reply_followups().active_for("target").event, second)
+        ENTRY.restore_core_reply_event(first)
+        ENTRY.restore_core_reply_event(second)
+
+    async def test_folded_followup_survives_recalled_first_message_and_strips_recalled_text(self):
+        import sys
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        entry_core_reply = sys.modules[ENTRY.__package__ + ".astrbot_host.core_reply"]
+        abort_active_core_reply = entry_core_reply.abort_active_core_reply
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin._record_no_reply = Mock()
+        scope = ScopeRef(
+            installation_id="inst-test", platform="qq-main", kind=ScopeKind.PRIVATE,
+            native_scope_id="200", bot_id="bot-1", account_id="100",
+            conversation_id="conv-1", session_id="200",
+        )
+        recalled_ids: set[str] = set()
+        application = NS(
+            messages=NS(recalls=NS(recalled=lambda _s, mid, _sender: str(mid) in recalled_ids)),
+            reply_settings=NS(capture=lambda _ctx, _at: {"settings": {"recall_silence_enabled": True}}),
+            tasks=NS(now=lambda: None),
+        )
+        target = NS(key="target", target_id="target")
+
+        first, second = CoreReplyEvent(), CoreReplyEvent()
+        first_text = "你能看到我的具体位置吗？\n我目前在一什么方式出行？"
+        second_text = "你能看到我的具体位置吗？\n我目前在以什么方式出行？"
+        for ev, text, mid, ts in (
+            (first, first_text, "-100101", 1_700_000_000),
+            (second, second_text, "-100102", 1_700_000_002),
+        ):
+            ev.message_str = text
+            ev.message_obj.message = [NS(type="Plain", text=text)]
+            ev.message_obj.message_id = mid
+            ev.message_obj.raw_message["message_id"] = int(mid)
+            ev.created_at = ts
+
+        prepared = {
+            "context": NS(scope=scope, actor=NS(principal=NS(native_account_id="200"))),
+            "instruction": "Use this companion persona.",
+            "prompt_instruction": "Reply conversationally.",
+            "stable_prompt_instruction": "Use the configured companion voice.",
+            "target_id": "target", "channel": "private",
+            "event_id": "-100101", "event_ref": "event-first",
+            "text": first_text,
+            "native_input": NS(text=first_text, event_id="-100101", principal=NS(native_account_id="200")),
+        }
+
+        async def authorize(_ev, _target, current):
+            ids = current.get("surviving_event_ids")
+            if ids is None:
+                ids = (current["event_id"],)
+            if not any(mid not in recalled_ids for mid in ids):
+                return Outcome.failed("message_withdrawn", "all turn inputs withdrawn")
+            return Outcome.success(True)
+
+        plan = NS(captured=NS(text=first_text), context=NS(key="context"), debounce=Policy(enabled=False))
+        staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _ev: True,
+            target_for_event=lambda _ev: target,
+            settings=NS(enabled=True),
+            session=NS(profile=NS(target=target), application=application,
+                       core_reply_observations=NS(phase=Mock())),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+            prepare_core_reply=AsyncMock(return_value=Outcome.success(prepared)),
+            authorize_core_reply=AsyncMock(side_effect=authorize),
+        )
+        plugin.staging = staging
+
+        # 1. Msg #1 admitted, msg #2 folded BEFORE msg #1 is recalled.
+        await plugin.receive_companion_message(first)
+        await plugin.receive_companion_message(second)
+        self.assertTrue(second.call_llm)
+
+        # 2. User recalls msg #1 -> surviving msg #2 keeps the turn alive!
+        recalled_ids.add("-100101")
+        self.assertEqual(abort_active_core_reply(scope, "-100101", application=application), 0)
+        self.assertFalse(first.is_stopped())
+
+        # 3. on_llm_request strips recalled msg #1 and runs LLM on surviving msg #2 only.
+        request = NS(system_prompt="AstrBot base prompt", prompt=first_text,
+                     retrieval_query=first_text, conversation=NS(cid="cid-surviving"),
+                     extra_user_content_parts=[])
+        await plugin.prepare_companion_core_request(first, request)
+        self.assertFalse(first.is_stopped())
+        self.assertEqual(request.prompt, second_text)
+        self.assertEqual(request.retrieval_query, second_text)
+        self.assertNotIn("一什么方式", request.prompt)
+        current = first.extra[ENTRY.CORE_REPLY_CONTEXT_EXTRA]["prepared"]
+        self.assertEqual(current["text"], second_text)
+        self.assertEqual([item["text"] for item in current["debounced_inputs"]], [second_text])
+        self.assertEqual(current["surviving_event_ids"], ("-100102",))
+        self.assertEqual(current["recalled_event_ids"], ("-100101",))
+
+        # 4. A second on_llm_request round (e.g. tool loop) does not clobber the prompt.
+        round2_req = NS(system_prompt="AstrBot base prompt", prompt="",
+                        conversation=NS(cid="cid-surviving"), extra_user_content_parts=[])
+        await plugin.prepare_companion_core_request(first, round2_req)
+        self.assertEqual(round2_req.prompt, "")
+
+        # 5. If surviving msg #2 is ALSO recalled, abort_active_core_reply now aborts it cleanly.
+        recalled_ids.add("-100102")
+        self.assertEqual(abort_active_core_reply(scope, "-100102", application=application), 1)
+        self.assertTrue(first.is_stopped())
+        self.assertIsNone(plugin._private_reply_followups().active_for("target"))
+        ENTRY.restore_core_reply_event(first)
+
+    async def test_prepare_companion_core_request_early_abort_never_leaks_followup_window(self):
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin._record_no_reply = Mock()
+        target = NS(key="target", target_id="target")
+        plan = NS(captured=NS(text="在吗"), context=NS(key="context"), debounce=Policy(enabled=False))
+
+        for case in ("recall_aborted", "authorize_denied"):
+            with self.subTest(case=case):
+                ev = CoreReplyEvent()
+                ev.message_str = "在吗"
+                ev.message_obj.message = [NS(type="Plain", text="在吗")]
+                ev.message_obj.message_id = f"mid-{case}"
+                ev.created_at = 1_700_000_000
+                prepared = {
+                    "context": object(), "instruction": "Persona",
+                    "prompt_instruction": "Reply", "stable_prompt_instruction": "Voice",
+                    "target_id": "target", "channel": "private",
+                    "event_id": f"mid-{case}", "event_ref": f"ref-{case}",
+                    "text": "在吗",
+                    "native_input": NS(text="在吗", event_id=f"mid-{case}"),
+                }
+                staging = NS(
+                    runtime=None, now=lambda: None, claims=lambda _e: True,
+                    target_for_event=lambda _e: target,
+                    settings=NS(enabled=True),
+                    session=NS(profile=NS(target=target), core_reply_observations=NS(phase=Mock())),
+                    session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+                    prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+                    prepare_core_reply=AsyncMock(return_value=Outcome.success(prepared)),
+                    authorize_core_reply=AsyncMock(
+                        return_value=Outcome.failed("message_withdrawn", "withdrawn")
+                        if case == "authorize_denied" else Outcome.success(True)
+                    ),
+                )
+                plugin.staging = staging
+                await plugin.receive_companion_message(ev)
+                self.assertIsNotNone(plugin._private_reply_followups().active_for("target"))
+                if case == "recall_aborted":
+                    ev.extra[ENTRY.CORE_REPLY_CONTEXT_EXTRA]["recall_aborted"] = True
+
+                req = NS(system_prompt="base", prompt="在吗", conversation=NS(cid="cid-leak"),
+                         extra_user_content_parts=[])
+                await plugin.prepare_companion_core_request(ev, req)
+
+                # Follow-up window MUST be closed immediately on every early abort!
+                self.assertIsNone(plugin._private_reply_followups().active_for("target"))
+                self.assertTrue(ev.is_stopped())
+                self.assertIsNone(req.conversation)
+                ENTRY.restore_core_reply_event(ev)
+
+    async def test_fold_private_follow_up_rejects_and_releases_window_when_owner_recalled_in_store(self):
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+        plugin._record_no_reply = Mock()
+        scope = ScopeRef(
+            installation_id="inst-test", platform="qq-main", kind=ScopeKind.PRIVATE,
+            native_scope_id="200", bot_id="bot-1", account_id="100",
+            conversation_id="conv-1", session_id="200",
+        )
+        recalled_ids: set[str] = set()
+        application = NS(
+            messages=NS(recalls=NS(recalled=lambda _s, mid, _sender: str(mid) in recalled_ids)),
+            reply_settings=NS(capture=lambda _ctx, _at: {"settings": {"recall_silence_enabled": True}}),
+            tasks=NS(now=lambda: None),
+        )
+        target = NS(key="target", target_id="target")
+        first, second = CoreReplyEvent(), CoreReplyEvent()
+        for ev, text, mid, ts in (
+            (first, "第一条被撤回但尚未中止", "-100101", 1_700_000_000),
+            (second, "第二条正常提问", "-100102", 1_700_000_005),
+        ):
+            ev.message_str = text
+            ev.message_obj.message = [NS(type="Plain", text=text)]
+            ev.message_obj.message_id = mid
+            ev.message_obj.raw_message["message_id"] = int(mid)
+            ev.created_at = ts
+
+        async def prepare(ev, _target, **_kwargs):
+            mid = ev.message_obj.message_id
+            return Outcome.success({
+                "context": NS(scope=scope, actor=NS(principal=NS(native_account_id="200"))),
+                "instruction": "Persona",
+                "prompt_instruction": "Reply",
+                "stable_prompt_instruction": "Voice",
+                "target_id": "target", "channel": "private",
+                "event_id": mid, "event_ref": f"ref-{mid}",
+                "text": ev.message_str,
+                "native_input": NS(text=ev.message_str, event_id=mid, principal=NS(native_account_id="200")),
+            })
+
+        plan = NS(captured=NS(text=first.message_str), context=NS(key="context"), debounce=Policy(enabled=False))
+        staging = NS(
+            runtime=None, now=lambda: None, claims=lambda _e: True,
+            target_for_event=lambda _e: target,
+            settings=NS(enabled=True),
+            session=NS(profile=NS(target=target), application=application,
+                       core_reply_observations=NS(phase=Mock())),
+            session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+            prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+            prepare_core_reply=AsyncMock(side_effect=prepare),
+            authorize_core_reply=AsyncMock(return_value=Outcome.success(True)),
+        )
+        plugin.staging = staging
+
+        await plugin.receive_companion_message(first)
+        self.assertIsNotNone(plugin._private_reply_followups().active_for("target"))
+
+        # Mark msg #1 recalled in store without invoking abort_active_core_reply:
+        # _fold_private_follow_up must still refuse to fold msg #2 and release stale window.
+        recalled_ids.add("-100101")
+        await plugin.receive_companion_message(second)
+        self.assertTrue(second.is_wake)
+        self.assertFalse(second.call_llm)
+        self.assertEqual(staging.prepare_core_reply.await_count, 2)
+        self.assertIs(plugin._private_reply_followups().active_for("target").event, second)
+        ENTRY.restore_core_reply_event(first)
+        ENTRY.restore_core_reply_event(second)
+
+    async def test_recalled_owner_never_leaks_text_or_forwards_when_followup_is_forward_or_text(self):
+        from astrbot_host.core_reply_forwards import (
+            PARSED_FORWARDS_EXTRA,
+            get_parsed_forwards,
+            set_parsed_forwards,
+        )
+        from companion_v2.foundation.refs import ScopeKind, ScopeRef
+
+        def _forward_payload(card_id: str, snippet: str, message_id: str) -> dict:
+            return {
+                "version": 1,
+                "source": "private_companion",
+                "cards": [{
+                    "forward_id": card_id,
+                    "message_id": message_id,
+                    "node_count": 1,
+                    "truncated": False,
+                    "summary_text": snippet,
+                    "image_urls": [],
+                    "failed": False,
+                }],
+                "combined_text": snippet,
+                "total_nodes": 1,
+                "image_urls": [],
+                "truncated": False,
+            }
+
+        scope = ScopeRef(
+            installation_id="inst-test", platform="qq-main", kind=ScopeKind.PRIVATE,
+            native_scope_id="200", bot_id="bot-1", account_id="100",
+            conversation_id="conv-1", session_id="200",
+        )
+        target = NS(key="target", target_id="target")
+
+        # Case A: Owner sent recalled plain text; folded surviving follow-up is forward-only (empty text).
+        with self.subTest(case="recalled_text_surviving_forward_only"):
+            plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+            plugin._record_no_reply = Mock()
+            recalled_ids: set[str] = set()
+            application = NS(
+                messages=NS(recalls=NS(recalled=lambda _s, mid, _sender: str(mid) in recalled_ids)),
+                reply_settings=NS(capture=lambda _ctx, _at: {"settings": {"recall_silence_enabled": True}}),
+                tasks=NS(now=lambda: None),
+            )
+            owner = CoreReplyEvent()
+            owner.message_str = "发错了的一段私密话"
+            owner.message_obj.message = [NS(type="Plain", text=owner.message_str)]
+            owner.message_obj.message_id = "-200101"
+            owner.message_obj.raw_message["message_id"] = -200101
+            owner.created_at = 1_700_000_000
+
+            followup = CoreReplyEvent()
+            followup.message_str = ""
+            followup.message_obj.message = [NS(type="Forward", id="fwd-keep")]
+            followup.message_obj.message_id = "-200102"
+            followup.message_obj.raw_message["message_id"] = -200102
+            followup.created_at = 1_700_000_002
+            set_parsed_forwards(followup, _forward_payload("fwd-keep", "保留的聊天记录内容", "-200102"))
+
+            prepared = {
+                "context": NS(scope=scope, actor=NS(principal=NS(native_account_id="200"))),
+                "instruction": "Persona",
+                "prompt_instruction": "Reply",
+                "stable_prompt_instruction": "Voice",
+                "target_id": "target", "channel": "private",
+                "event_id": "-200101", "event_ref": "ref-owner",
+                "text": owner.message_str,
+                "native_input": NS(text=owner.message_str, event_id="-200101",
+                                   principal=NS(native_account_id="200")),
+            }
+
+            async def authorize(_ev, _target, current):
+                ids = current.get("surviving_event_ids")
+                if ids is None:
+                    ids = (current["event_id"],)
+                if not any(mid not in recalled_ids for mid in ids):
+                    return Outcome.failed("message_withdrawn", "all inputs recalled")
+                return Outcome.success(True)
+
+            plan = NS(captured=NS(text=owner.message_str), context=NS(key="context"),
+                      debounce=Policy(enabled=False))
+            plugin.staging = NS(
+                runtime=None, now=lambda: None, claims=lambda _e: True,
+                target_for_event=lambda _e: target, settings=NS(enabled=True),
+                session=NS(profile=NS(target=target), application=application,
+                           core_reply_observations=NS(phase=Mock())),
+                session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+                prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+                prepare_core_reply=AsyncMock(return_value=Outcome.success(prepared)),
+                authorize_core_reply=AsyncMock(side_effect=authorize),
+            )
+
+            await plugin.receive_companion_message(owner)
+            self.assertTrue(plugin._fold_private_follow_up(
+                followup, target, "ref-fwd", "", allow_empty=True))
+
+            recalled_ids.add("-200101")
+            req = NS(system_prompt="base", prompt=owner.message_str,
+                     retrieval_query=owner.message_str, conversation=NS(cid="cid-a"),
+                     extra_user_content_parts=[])
+            await plugin.prepare_companion_core_request(owner, req)
+
+            self.assertFalse(owner.is_stopped())
+            self.assertEqual(req.prompt, " ")
+            self.assertEqual(req.retrieval_query, "")
+            self.assertNotIn("私密话", req.prompt)
+            self.assertNotIn("私密话", req.retrieval_query)
+            parsed = get_parsed_forwards(owner)
+            self.assertIsNotNone(parsed)
+            self.assertIn("保留的聊天记录内容", parsed["combined_text"])
+            current = owner.extra[ENTRY.CORE_REPLY_CONTEXT_EXTRA]["prepared"]
+            self.assertNotIn("私密话", current["text"])
+            self.assertIn("保留的聊天记录内容", current["text"])
+            injected_text = "\n".join(
+                getattr(p, "text", p.get("text", "") if isinstance(p, dict) else "")
+                for p in req.extra_user_content_parts
+            )
+            self.assertIn("保留的聊天记录内容", injected_text)
+            ENTRY.restore_core_reply_event(owner)
+
+        # Case B: Owner sent recalled forward card; folded surviving follow-up is plain text.
+        with self.subTest(case="recalled_forward_surviving_text"):
+            plugin = ENTRY.PrivateCompanionV2StagingPlugin.__new__(ENTRY.PrivateCompanionV2StagingPlugin)
+            plugin._record_no_reply = Mock()
+            recalled_ids = set()
+            application = NS(
+                messages=NS(recalls=NS(recalled=lambda _s, mid, _sender: str(mid) in recalled_ids)),
+                reply_settings=NS(capture=lambda _ctx, _at: {"settings": {"recall_silence_enabled": True}}),
+                tasks=NS(now=lambda: None),
+            )
+            owner = CoreReplyEvent()
+            owner.message_str = ""
+            owner.message_obj.message = [NS(type="Forward", id="fwd-recalled")]
+            owner.message_obj.message_id = "-200201"
+            owner.message_obj.raw_message["message_id"] = -200201
+            owner.created_at = 1_700_000_010
+            set_parsed_forwards(owner, _forward_payload("fwd-recalled", "已撤回的机密转发内容", "-200201"))
+
+            followup = CoreReplyEvent()
+            followup.message_str = "不用看那条了，只问你今天天气"
+            followup.message_obj.message = [NS(type="Plain", text=followup.message_str)]
+            followup.message_obj.message_id = "-200202"
+            followup.message_obj.raw_message["message_id"] = -200202
+            followup.created_at = 1_700_000_012
+
+            prepared = {
+                "context": NS(scope=scope, actor=NS(principal=NS(native_account_id="200"))),
+                "instruction": "Persona",
+                "prompt_instruction": "Reply",
+                "stable_prompt_instruction": "Voice",
+                "target_id": "target", "channel": "private",
+                "event_id": "-200201", "event_ref": "ref-owner-fwd",
+                "text": "[合并转发聊天记录]\n已撤回的机密转发内容",
+                "native_input": NS(text="[合并转发聊天记录]", event_id="-200201",
+                                   principal=NS(native_account_id="200")),
+            }
+
+            async def authorize(_ev, _target, current):
+                ids = current.get("surviving_event_ids")
+                if ids is None:
+                    ids = (current["event_id"],)
+                if not any(mid not in recalled_ids for mid in ids):
+                    return Outcome.failed("message_withdrawn", "all inputs recalled")
+                return Outcome.success(True)
+
+            plan = NS(captured=NS(text="[合并转发聊天记录]"), context=NS(key="context"),
+                      debounce=Policy(enabled=False))
+            plugin.staging = NS(
+                runtime=None, now=lambda: None, claims=lambda _e: True,
+                target_for_event=lambda _e: target, settings=NS(enabled=True),
+                session=NS(profile=NS(target=target), application=application,
+                           core_reply_observations=NS(phase=Mock())),
+                session_topology=NS(reply_enabled=AsyncMock(return_value=True), schedule_observe=Mock()),
+                prepare_core_reply_context=AsyncMock(return_value=Outcome.success(plan)),
+                prepare_core_reply=AsyncMock(return_value=Outcome.success(prepared)),
+                authorize_core_reply=AsyncMock(side_effect=authorize),
+            )
+
+            await plugin.receive_companion_message(owner)
+            self.assertTrue(plugin._fold_private_follow_up(
+                followup, target, "ref-text", followup.message_str))
+
+            recalled_ids.add("-200201")
+            req = NS(system_prompt="base", prompt="[合并转发聊天记录]",
+                     retrieval_query="[合并转发聊天记录]", conversation=NS(cid="cid-b"),
+                     extra_user_content_parts=[])
+            await plugin.prepare_companion_core_request(owner, req)
+
+            self.assertFalse(owner.is_stopped())
+            self.assertEqual(req.prompt, followup.message_str)
+            self.assertEqual(req.retrieval_query, followup.message_str)
+            self.assertIsNone(get_parsed_forwards(owner))
+            self.assertIsNone(owner.get_extra(PARSED_FORWARDS_EXTRA))
+            current = owner.extra[ENTRY.CORE_REPLY_CONTEXT_EXTRA]["prepared"]
+            self.assertEqual(current["text"], followup.message_str)
+            self.assertNotIn("机密转发", current["text"])
+            injected_text = "\n".join(
+                getattr(p, "text", p.get("text", "") if isinstance(p, dict) else "")
+                for p in req.extra_user_content_parts
+            )
+            self.assertNotIn("机密转发", injected_text)
+            ENTRY.restore_core_reply_event(owner)
 
 
 if __name__ == "__main__":

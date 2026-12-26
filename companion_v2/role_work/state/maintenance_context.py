@@ -3,6 +3,7 @@
 from datetime import timedelta
 import json
 
+from companion_v2.conversation.context_budgets import clamp_budget
 from companion_v2.conversation.native_history import dialogue
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.identity_policy.private_domain import source_ref
@@ -29,22 +30,23 @@ def dialogue_start(maintenance, context, at, *, lookback_days=None):
     if lookback_days is None:
         lookback = DIALOGUE_LOOKBACK
     else:
-        days = max(1, min(MAX_DIALOGUE_LOOKBACK_DAYS, int(lookback_days)))
+        days = clamp_budget(lookback_days, hard_cap=MAX_DIALOGUE_LOOKBACK_DAYS, minimum=1, default=DEFAULT_DIALOGUE_LOOKBACK_DAYS)
         lookback = timedelta(days=days)
     row = maintenance.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (cursor_key(context),))
     return max(stamp(at - lookback), json.loads(row["value"])["through"] if row else "")
 
 
 def recent_dialogue(maintenance, context, at, *, start, end,
-                    limit=DEFAULT_DIALOGUE_LIMIT, max_chars=DEFAULT_DIALOGUE_MAX_CHARS):
-    item_limit = max(0, min(MAX_DIALOGUE_LIMIT, int(limit)))
-    char_limit = max(0, min(MAX_DIALOGUE_MAX_CHARS, int(max_chars)))
-    if item_limit == 0 or char_limit == 0:
+                    limit=DEFAULT_DIALOGUE_LIMIT, max_chars=DEFAULT_DIALOGUE_MAX_CHARS, kind=None):
+    item_limit = clamp_budget(limit, hard_cap=MAX_DIALOGUE_LIMIT, default=DEFAULT_DIALOGUE_LIMIT)
+    char_limit = clamp_budget(max_chars, hard_cap=MAX_DIALOGUE_MAX_CHARS, default=DEFAULT_DIALOGUE_MAX_CHARS)
+    if item_limit == 0 or char_limit == 0 or start >= end:
         return ()
     # Each window is read with its own authority; raw private text is never pooled
     # into a different window's model request or shared state.
     return tuple(item for item in dialogue(maintenance.app.messages, context, at,
-        start=start, end=end, limit=item_limit, max_chars=char_limit) if item["at"] > start)
+        start=start, end=end, limit=item_limit, max_chars=char_limit, kind=kind)
+        if start < item["at"] <= end)
 
 
 def fingerprint(items):

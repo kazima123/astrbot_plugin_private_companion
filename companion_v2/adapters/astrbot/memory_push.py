@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import inspect
 import logging
 
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
@@ -258,10 +259,11 @@ def _prepare_push_fields(
             metadata["user_name"] = user_name
         scope_value = "private"
         visibility = "private_pair"
+        is_dream_fragment = metadata.get("event_type") == "dream_fragment"
         extra_kwargs = {
             "memory_type": memory_type,
-            "sayability": "direct",
-            "reality_level": "bot_action",
+            "sayability": "indirect" if is_dream_fragment else "direct",
+            "reality_level": "fictional_content" if is_dream_fragment else "bot_action",
             "lifecycle": "stable_memory",
             "review_status": "auto",
         }
@@ -285,6 +287,23 @@ def _prepare_push_fields(
         "group_id": group_id,
         "extra_kwargs": extra_kwargs,
     }
+
+
+def _accepts_event_time(method, bridge) -> bool:
+    """旧版 record_persona_life 和 record_proactive_message 会透传关键字给 record_event。"""
+    try:
+        params = inspect.signature(method).parameters
+        if "occurred_at" in params:
+            return True
+        if not any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+            return False
+        event = getattr(bridge, "record_event", None)
+        if not callable(event) or method == event:
+            return True
+        params = inspect.signature(event).parameters
+        return "occurred_at" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+    except (TypeError, ValueError):
+        return True
 
 
 class AstrBotMemoryPush:
@@ -317,6 +336,8 @@ class AstrBotMemoryPush:
             "metadata": prepared["metadata"],
             "context": memory_context_document(record.context) if record.context is not None else None,
         }
+        if _is_video_watch(record):
+            payload["content"] = _content(record)
         if prepared["visibility"]:
             payload["visibility"] = prepared["visibility"]
         if prepared["subject"] is not None:
@@ -343,7 +364,10 @@ class AstrBotMemoryPush:
             # 声明还在，但它这一版没有这个方法：当作对方没提供，不猜别的接口，
             # 也不退回写它的其它 API。
             return None
-        result = await method(content=_content(record), **self._arguments(record))
+        arguments = self._arguments(record)
+        if "occurred_at" in arguments and not _accepts_event_time(method, owner.handle):
+            arguments["metadata"]["occurred_at"] = arguments.pop("occurred_at")
+        result = await method(content=_content(record), **arguments)
         return result if isinstance(result, str) and result else None
 
     def _arguments(self, record: MemoryPushRecord) -> dict:
@@ -380,8 +404,14 @@ class AstrBotMemoryPush:
         return arguments
 
 
+def _is_video_watch(record: MemoryPushRecord) -> bool:
+    return "video_watch" in record.tags and dict(record.metadata).get("event_type") == "video_watch"
+
+
 def _content(record: MemoryPushRecord) -> str:
     text = record.content.strip()
+    if _is_video_watch(record):
+        text = "观看记录。以下文字描述看过的视频，情节和人物归属于视频内容。\n" + text
     if len(text) <= CONTENT_LIMIT:
         return text
     return text[:CONTENT_LIMIT - len(EXCERPT_SUFFIX)] + EXCERPT_SUFFIX

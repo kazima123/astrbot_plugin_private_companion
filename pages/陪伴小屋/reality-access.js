@@ -93,15 +93,29 @@ window.CompanionRealityAccess = (() => {
       : roleControlled && roleDisabled ? "已装配，但尚未为此角色启用；启用后本角色的会话即可使用。"
       : status?.invokable ? meta.ready
       : status ? messages[status.reason] || "此项能力尚未进入当前对话。" : "正在读取此项授权…");
+    const focused = focusKind === kind;
+    const savingRole = busy.has("role") || busy.has(kind);
+    const roleAction = roleDisabled ? "启用此角色" : "停用此角色";
     const button = command
       ? canManage ? `<button class="button small" type="button" data-reality-access-action="${kind}-retry" ${busy.has(kind) ? "disabled" : ""}>${busy.has(kind) ? "正在核对…" : "核对原请求"}</button>` : ""
       : status && paths[kind] && canManage
         ? unavailable
           ? `<button class="button small" type="button" disabled>${unavailable}</button>`
           : roleControlled
-            ? `<button class="button small ${roleDisabled ? "primary" : "secondary"}" type="button" data-reality-access-action="${kind}-${roleDisabled ? "role-enable" : "role-disable"}" ${busy.has(kind) ? "disabled" : ""}>${busy.has(kind) ? "正在保存…" : roleDisabled ? "启用此角色" : "停用此角色"}</button>`
+            ? `<button class="button small ${roleDisabled ? "primary" : "secondary"}" type="button" data-reality-access-action="${kind}-${roleDisabled ? "role-enable" : "role-disable"}" ${savingRole ? "disabled" : ""}>${savingRole ? "正在保存…" : focused ? roleAction + "的现实触及" : roleAction}</button>`
             : `<button class="button small ${status.consented ? "secondary" : "primary"}" type="button" data-reality-access-action="${kind}-${status.consented ? "disable" : "enable"}" ${busy.has(kind) ? "disabled" : ""}>${busy.has(kind) ? "正在保存…" : status.consented ? meta.revoke : meta.allowed}</button>`
         : "";
+    if (focused) {
+      const title = roleControlled ? "角色权限 · 全部现实触及工具"
+        : kind === "mobile" ? "私聊权限 · 位置与手机状态" : "私聊权限 · 摄像头单帧";
+      const note = notices[kind] || (!status || !canManage || unavailable || !status.invokable && !roleDisabled ? text : "");
+      return `<section class="device-access-line">
+        <i data-lucide="shield-check" aria-hidden="true"></i>
+        <div><strong>${title}</strong><small>${esc(identityLine())} · ${status || !busy.has(kind) ? stateLabel : "读取中"}</small>
+          <p role="status" aria-live="polite">${esc(note)}</p></div>
+        <div class="device-access-actions"><button class="button small" type="button" data-reality-access-action="refresh" ${busy.size ? "disabled" : ""}>刷新权限</button>${button}</div>
+      </section>`;
+    }
     return `<article class="reality-consent-panel ${status?.invokable ? "is-ready" : ""}">
       <header><span class="reality-consent-mark"><i data-lucide="${meta.icon}"></i></span><div><h4>${meta.title}</h4><small>${meta.description}</small></div>
         <span class="reality-consent-state ${status?.invokable ? "is-ready" : ""}">${stateLabel}</span></header>
@@ -111,20 +125,21 @@ window.CompanionRealityAccess = (() => {
   function render() {
     if (!node?.isConnected) return;
     if (focusKind && labels[focusKind]) {
-      node.innerHTML = `<div class="reality-consent-head"><div><strong>${esc(labels[focusKind].title)}</strong><small>${esc(identityLine())}</small></div>
-        <button class="button small" type="button" data-reality-access-action="refresh" ${busy.size ? "disabled" : ""}>重新读取</button></div>
-        <section class="reality-consent-group"><div class="reality-consent-grid is-single">${panel(focusKind)}</div></section>`;
-      window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+      node.innerHTML = panel(focusKind);
+      { const _n = [...(node.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
       return;
     }
     const primary = groups[0];
-    const advanced = groups.slice(1).map(([title, kinds]) => `<details class="reality-consent-advanced">
-      <summary>${title}</summary><div class="reality-consent-grid">${kinds.map(panel).join("")}</div></details>`).join("");
+    const advanced = groups.slice(1).map(([title, kinds]) => {
+      const detailId = `perception.reality-consent-advanced:${title}`;
+      return `<details class="reality-consent-advanced" data-collapsible-id="${esc(detailId)}"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr(detailId, false) : ""}>
+      <summary>${title}</summary><div class="reality-consent-grid">${kinds.map(panel).join("")}</div></details>`;
+    }).join("");
     const sections = `<section class="reality-consent-group" aria-label="${primary[0]}">
       <h4>${primary[0]}</h4><div class="reality-consent-grid">${primary[1].map(panel).join("")}</div></section>${advanced}`;
     node.innerHTML = `<div class="reality-consent-head"><div><strong>当前私聊的现实触及授权</strong><small>${esc(identityLine())} · 手机读取一次授权覆盖定位与手机状态，摄像头单独授权</small></div>
       <button class="button small" type="button" data-reality-access-action="refresh" ${busy.size ? "disabled" : ""}>重新读取</button></div>${sections}`;
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(node.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   async function loadOne(kind, ticket) {
     if (!current(ticket)) return;
@@ -170,6 +185,7 @@ window.CompanionRealityAccess = (() => {
         throw {code:"invalid_response"};
       statuses[kind] = result.status; statusByScope.set(statusKey(kind), result.status); pending[kind] = null;
       notices[kind] = command.enabled ? labels[kind].saved : labels[kind].removed;
+      window.CompanionPerceptionOverviewPage?.refresh?.();
     } catch (error) {
       if (current(ticket)) {
         notices[kind] = errorText(error);
@@ -183,31 +199,28 @@ window.CompanionRealityAccess = (() => {
   }
   async function saveRole(kind, enabled) {
     const status = statuses[kind];
-    if (!current(generation) || busy.has(kind) || !paths[kind] || !status) return;
+    if (!current(generation) || busy.has(kind) || busy.has("role") || !paths.mobile || !status) return;
     const ticket = generation;
     const command = {operation_key:`reality-role-${kind}-${nonce()}`,
       expected_revision:Number.isInteger(status.role_revision) ? status.role_revision : 0, enabled};
-    busy.add(kind); notices[kind] = ""; render();
+    busy.add(kind); busy.add("role"); notices[kind] = ""; render();
     try {
-      const result = await product.request("POST", paths[kind] + "/role-selection", command);
+      // 角色选择是现实触及整包的操作，宿主仅在基础路径注册该路由，回执是手机读取状态。
+      const result = await product.request("POST", paths.mobile + "/role-selection", command);
       if (!current(ticket)) return;
       const next = result?.status;
       if (!next || typeof next.role_enabled !== "boolean" || !Number.isInteger(next.role_revision)
           || typeof next.invokable !== "boolean") throw {code:"invalid_response"};
-      const reason = next.role_enabled
-        ? (next.invokable ? "" : (status.reason === "capability_role_disabled" ? "" : status.reason))
-        : "capability_role_disabled";
-      statuses[kind] = {...status, role_enabled: next.role_enabled, role_revision: next.role_revision,
-        auto_consent: next.auto_consent === true, installed: next.installed !== false,
-        active: next.active !== false, can_manage: next.can_manage !== false,
-        invokable: next.invokable, reason,
-        edit_token: typeof next.edit_token === "string" ? next.edit_token : status.edit_token};
-      statusByScope.set(statusKey(kind), statuses[kind]);
+      statuses.mobile = {...statuses.mobile, ...next};
+      statusByScope.set(statusKey("mobile"), statuses.mobile);
+      await Promise.all(Object.keys(labels).filter(other => other !== "mobile").map(other => loadOne(other, ticket)));
+      if (!current(ticket)) return;
+      window.CompanionPerceptionOverviewPage?.refresh?.();
       notices[kind] = enabled ? "已为此角色启用现实触及。"
         : "已为此角色停用现实触及；本角色的会话不再提供这些工具。";
     } catch (error) {
       if (current(ticket)) notices[kind] = errorText(error);
-    } finally { if (current(ticket)) { busy.delete(kind); render(); } }
+    } finally { if (current(ticket)) { busy.delete("role"); busy.delete(kind); render(); } }
   }
   function click(event) {
     const action = event.target.closest("[data-reality-access-action]")?.dataset.realityAccessAction;
@@ -229,7 +242,7 @@ window.CompanionRealityAccess = (() => {
   function unmount() {
     ++generation;
     node?.removeEventListener("click", click);
-    node = null; scope = ""; paths = {}; statuses = {}; pending = {}; busy = new Set(); notices = {};
+    node = null; scope = ""; focusKind = ""; paths = {}; statuses = {}; pending = {}; busy = new Set(); notices = {};
   }
   function mount(host) {
     unmount(); node = host; if (!node) return;

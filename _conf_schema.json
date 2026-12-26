@@ -1,15 +1,9 @@
 {
   "performance": {
-    "description": "性能模式（低配置设备）",
-    "hint": "放在官方配置页顶部。开启并重载插件后，陪伴小屋页面只显示轻量状态页，不再加载 3D 小屋、全部样式与工作区脚本；插件同时跳过陪伴小屋的页面管理路由注册。聊天、记忆与已配置的主动功能继续运行。关闭并重载即可恢复小屋。",
+    "description": "性能调优",
+    "hint": "由陪伴小屋「资料与维护 → 性能调优」管理的数据库与运行期性能档位。若在低配置浏览器中希望关闭首页 3D 小屋渲染，可直接在陪伴小屋内随时切换，无需重载插件。",
     "type": "object",
     "items": {
-      "enabled": {
-        "description": "启用性能模式",
-        "hint": "适合低配置设备或远程访问卡顿的环境。保存后请重载插件；性能模式下如需修改高级设置，请先关闭本项并重载。",
-        "type": "bool",
-        "default": false
-      },
       "profile": {
         "description": "性能调优档位",
         "hint": "自动推荐（auto）会根据本机可用内存与 CPU 核心数自动匹配；也可手动选省内存轻量化（eco）、平衡推荐（balanced）、高性能流畅（turbo）或兼容稳妥（compat）。请在「陪伴小屋 → 资料与维护 → 性能调优」中管理。",
@@ -33,20 +27,194 @@
       }
     }
   },
-  "qq_pre_reply_reaction": {
-    "description": "QQ 回复前表情",
-    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴表情。回复后自动撤销。",
+  "dsh_tasks": {
+    "description": "DSH 任务桥接（实验性）",
+    "hint": "连接本机DSH桥接；摘要使用指定文本提供商，结束判断复用插件内部Laya决策配置。动态摘要置于当前请求末尾。保存后重载插件。",
     "type": "object",
     "items": {
-      "enabled": {"description": "启用回复前表情", "type": "bool", "default": false},
-      "emoji_id": {"description": "QQ 表情编号", "type": "int", "default": 212},
+      "enabled": {
+        "description": "启用 DSH 任务桥接",
+        "type": "bool",
+        "default": false
+      },
+      "owner_ids": {
+        "description": "允许读取和控制 DSH 的主人 QQ",
+        "hint": "默认不授权任何人。仅填写可信任的主人；该账号还必须已绑定为陪伴插件的私聊对象。",
+        "type": "list",
+        "items": {
+          "type": "string"
+        },
+        "default": []
+      },
+      "endpoint_path": {
+        "description": "本机 endpoint.json 路径",
+        "hint": "留空读取当前系统用户目录下 .agents-anywhere/dsh-bridge/endpoint.json。仅连接数字 loopback 地址；勿在此填写 token。",
+        "type": "string",
+        "default": ""
+      },
+      "summary_provider_id": {
+        "description": "DSH 前置摘要模型",
+        "hint": "留空沿用通用模型；可填写已配置的轻量文本提供商ID。独立空上下文、无工具调用。",
+        "type": "string",
+        "default": ""
+      },
+      "poll_seconds": {
+        "description": "任务状态检查间隔（秒）",
+        "hint": "3–60 秒；只检查显式绑定的任务，连接失败时退避。",
+        "type": "int",
+        "default": 5
+      }
+    }
+  },
+  "qq_pre_reply_reaction": {
+    "description": "QQ 回复前表情",
+    "hint": "NapCat / OneBot v11 确认进入模型回复后，在原消息上贴气泡表情。支持「处理中指示灯（回复后自动撤回）」与「拟人情感贴表情（贴上即永久保留）」双轨语义。",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用回复前表情",
+        "type": "bool",
+        "default": false
+      },
+      "semantics_mode": {
+        "description": "预回应语义模式",
+        "hint": "auto（默认，平滑兼容）：静态固定表情走处理中指示灯并按开关撤回，Laya 动态情感选表情贴上即永久保留；emotional_keep（拟人情感保留）：贴上情感表情后永久保留、绝不在回复后自动撤回；processing_ack（处理中指示灯）：仅使用中性固定小表情（如 212 托腮 / 128064 👀 / 9203 ⏳），回复发出后自动撤回。",
+        "type": "string",
+        "options": [
+          "auto",
+          "emotional_keep",
+          "processing_ack"
+        ],
+        "default": "auto"
+      },
+      "emoji_id": {
+        "description": "QQ 表情编号",
+        "hint": "固定/兜底表情编号（<1000 走 QQ 系统表情，如 212 托腮、124 OK、76 赞、21 可爱；>=1000 自动走标准 Unicode 表情码点，如 128064 👀、9203 ⏳）。",
+        "type": "int",
+        "default": 212
+      },
       "scope": {
         "description": "适用回复范围",
         "type": "string",
-        "options": ["all", "companion"],
+        "options": [
+          "all",
+          "companion"
+        ],
         "default": "all"
       },
-      "clear_after_reply": {"description": "回复后撤销表情", "type": "bool", "default": true}
+      "channel_scope": {
+        "description": "适用会话渠道",
+        "hint": "group_only（默认）：仅在群聊贴气泡表情，私聊优雅跳过（避免 NapCat/QQNT 私聊不支持 set_msg_emoji_like 触发 ActionFailed 报错，私聊已有原生输入状态）；all：所有渠道均尝试贴表情。",
+        "type": "string",
+        "options": [
+          "group_only",
+          "all"
+        ],
+        "default": "group_only"
+      },
+      "clear_after_reply": {
+        "description": "回复后撤销处理中表情",
+        "hint": "仅作用于处理中指示灯（processing_ack）轨道；拟人情感贴表情（emotional_keep）贴上即永久保留，不会因回复发出而自动撤回。",
+        "type": "bool",
+        "default": true
+      },
+      "picker_mode": {
+        "description": "回复前表情挑选模式",
+        "hint": "auto_jev（默认）：优先复用本轮 Laya 意图，再尝试 Laya 分类。hybrid：用向量匹配，向量服务不可用时回退到 Laya。embedding：只用向量匹配，无法确定时跳过。向量模式使用语义服务配置的向量模型。static：使用固定表情编号。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "hybrid",
+          "embedding",
+          "static"
+        ],
+        "default": "auto_jev"
+      },
+      "turn_note_enabled": {
+        "description": "向主模型告知已保留的情感表情",
+        "hint": "仅在本轮确实贴上并保留情感预回应表情时，向本轮非缓存用户尾注附一行极短状态提示（不改系统提示词，0 KV-Cache 破坏），避免被问起贴表情时不知情。",
+        "type": "bool",
+        "default": true
+      }
+    }
+  },
+  "trim_historical_reasoning": {
+    "description": "裁剪历史轮次的未签名思考",
+    "hint": "在发送模型请求前裁剪已完成轮次的未签名思考，减小历史体积。签名思考和当前工具轮保留，AstrBot 的会话记录不受影响。",
+    "type": "bool",
+    "default": true
+  },
+  "trim_signed_historical_reasoning": {
+    "description": "同时裁剪历史纯聊天中的签名思考",
+    "hint": "需开启历史思考裁剪。仅清理已结束、带可见正文且没有工具调用的历史助手消息。当前轮次及工具链保留签名。",
+    "type": "bool",
+    "default": false
+  },
+  "host_fault_notice_enabled": {
+    "description": "宿主故障时通知核心管理员",
+    "hint": "正常运行的后台循环用尽恢复次数后，向「主动联系」中的测试收件人私聊发送一次故障通知。只有一位核心管理员时可直接使用该私聊。",
+    "type": "bool",
+    "default": false
+  },
+  "qq_emoji_react": {
+    "description": "QQ 主动贴表情（工具）",
+    "hint": "控制角色调用 qq_emoji_react 工具给消息气泡贴 QQ/Unicode 表情的上限、防风控限频、连贴间隔与私聊开关。多项上限默认 0（不限制），单条消息会自然贴到 QQ 协议真实上限（约 20 枚，65001）后优雅收口。保存后立即生效。",
+    "type": "object",
+    "items": {
+      "max_per_turn": {
+        "description": "单轮最多贴表情数",
+        "hint": "单轮回复允许贴表情的总数（0–200）。默认 0 表示不限制，随角色心意与 QQ 协议自然上限。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 200
+      },
+      "max_per_message": {
+        "description": "单条消息最多贴表情数",
+        "hint": "单条消息最多贴多少个不同表情（0–50）。默认 0 表示跟随 QQ 协议真实上限（约 20 枚，触发 65001 后自动优雅收口）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 50
+      },
+      "max_messages_per_turn": {
+        "description": "单轮最多跨消息数",
+        "hint": "单轮最多同时给多少条不同的群聊消息贴表情（0–20）。默认 0 表示不限制（自然受同群最近 12 条消息白名单约束）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 20
+      },
+      "group_rate_limit_per_min": {
+        "description": "同群每分钟防风控上限",
+        "hint": "单个群聊每分钟最多执行的贴表情次数（0–240）。默认 40（足够一次贴满单条消息并兼顾日常互动）；设为 0 表示关闭插件侧限频。",
+        "type": "int",
+        "default": 40,
+        "min": 0,
+        "max": 240
+      },
+      "pacing_min_ms": {
+        "description": "连贴最小点击间隔（毫秒）",
+        "hint": "连续贴多个表情时的最小自然点击间隔（0–2000 ms），默认 220。长连贴（≥10 枚）会自动温和退避保护账号。",
+        "type": "int",
+        "default": 220,
+        "min": 0,
+        "max": 2000
+      },
+      "pacing_max_ms": {
+        "description": "连贴最大点击间隔（毫秒）",
+        "hint": "连续贴多个表情时的最大自然点击间隔（0–2000 ms），默认 450。与最小间隔均设为 0 可关闭人工停顿。",
+        "type": "int",
+        "default": 450,
+        "min": 0,
+        "max": 2000
+      },
+      "allow_private": {
+        "description": "允许私聊贴表情",
+        "hint": "默认关闭。多数 OneBot v11 / NapCat 实现的 set_msg_emoji_like 仅支持群聊，私聊调用会触发 ActionFailed；若所用适配器支持私聊贴表情可按需开启。",
+        "type": "bool",
+        "default": false
+      }
     }
   },
   "qzone_credential_watch": {
@@ -54,8 +222,16 @@
     "hint": "空间已启用时在后台尝试恢复凭据，按连接状态退避。可向同一 QQ 账号下的核心管理员私聊报告状态。",
     "type": "object",
     "items": {
-      "enabled": {"description": "启用凭据自动恢复", "type": "bool", "default": false},
-      "notify_admin": {"description": "向核心管理员发送凭据状态", "type": "bool", "default": true}
+      "enabled": {
+        "description": "启用凭据自动恢复",
+        "type": "bool",
+        "default": false
+      },
+      "notify_admin": {
+        "description": "向核心管理员发送凭据状态",
+        "type": "bool",
+        "default": true
+      }
     }
   },
   "storage": {
@@ -116,16 +292,6 @@
         "hint": "仅可使用小写字母、数字、下划线和连字符。每个 ID 对应独立的 V2 数据；账号、私聊对象与人格由核心管理员窗口绑定。",
         "type": "string",
         "default": "main"
-      },
-      "delivery_mode": {
-        "description": "投递形态（旧字段）",
-        "hint": "仅保留旧配置兼容：正式宿主固定使用 OneBot 原生私聊发送，该字段不再影响行为。",
-        "type": "string",
-        "options": [
-          "onebot_private",
-          "preview"
-        ],
-        "default": "onebot_private"
       }
     }
   },
@@ -358,6 +524,12 @@
         "type": "string",
         "default": ""
       },
+      "fallback_provider_ids": {
+        "description": "全局备用模型顺序",
+        "hint": "在陪伴小屋的模型与连接中添加 AstrBot 文本模型，按从上到下的顺序尝试。旧版单个备用模型仍可读取。",
+        "type": "list",
+        "default": []
+      },
       "fallback_on_refusal": {
         "description": "明确拒答后尝试备用模型",
         "hint": "仅识别 Provider 的拒答标记或内容过滤结束信号；普通文本、解析失败和未知结果不触发替代。原模型的实际费用仍计入预算。需在回复任务中选择备用 Provider。",
@@ -366,7 +538,7 @@
       },
       "replacement_rules": {
         "description": "回复模型替换规则 JSON",
-        "hint": "默认 [] 关闭。示例：[{\"id\":\"code\",\"provider_id\":\"AstrBot Provider ID\",\"keywords\":[\"写代码\"],\"priority\":10}]。可加 model 覆盖模型名，费用按全局费率估算；time_window 支持 timezone、start/end（HH:MM）及 weekdays（0=周一）。仅匹配本轮消息，关键词和时段同时配置时须同时命中；同一任务的工具续答保持首次选择。",
+        "hint": "默认 [] 关闭。示例：[{\"id\":\"code\",\"provider_id\":\"AstrBot Provider ID\",\"keywords\":[\"写代码\"],\"priority\":10}]。可加 model 覆盖模型名；time_window 支持 timezone、start/end（HH:MM）、weekdays（0=周一）及可选 day_scope（all / workdays_only / holidays_only，自动识别中国法定节假日与周末调休上班日）。仅匹配本轮消息，关键词和时段同时配置时须同时命中；同一任务的工具续答保持首次选择。",
         "type": "text",
         "default": "[]"
       },
@@ -378,9 +550,67 @@
       },
       "streaming": {
         "description": "对话模型使用流式请求",
-        "hint": "启用后按分段配置选择收齐再发送或边生成边发送。中断时停止剩余内容，已确认发出的段落不重发；后台书写保持完整响应协议。",
+        "hint": "开启后日常聊天会边生成边逐条发气泡（无需另改宿主设置）；开启整段语音或表情包时文字照常先发，语音/表情包在文字发完后异步补发，不再整轮干等。中断时停止剩余内容，已确认发出的段落不重发；后台书写保持完整响应协议。",
         "type": "bool",
         "default": false
+      },
+      "conversation_temperature": {
+        "description": "对话温度",
+        "hint": "0–2；留空或 -1 表示不写这个字段、沿用 Provider 默认。只作用于对话回复，后台结构化任务不受影响。可在陪伴小屋「模型」页的「温度」卡片里用滑动条调整。",
+        "type": "float",
+        "default": -1
+      },
+      "background_temperature_locked": {
+        "description": "后台任务温度锁 0",
+        "hint": "默认关闭：非对话请求也不写 temperature，完全听 Provider 默认。开启后，记忆总结、角色状态、日程规划这类请求固定 temperature=0，换取解析稳定性。",
+        "type": "bool",
+        "default": false
+      },
+      "background_reasoning_policy": {
+        "description": "后台任务思考强度",
+        "hint": "控制角色状态、日程规划、主动判定、事实整理等后台结构化任务的思考强度（主对话与日记/梦境等创作型任务始终沿用原配置）。inherit（默认，推荐）：完全跟随 AstrBot 模型提供商页面配置，不修改思考参数也不重排思考模型优先级；smart（智能省流）：仅当后台任务自动复用主对话模型且提供商页未显式手配思考键时才轻度降思考，凡单独指定后台模型或手配思考参数的 100% 尊重；low（低思考省流）：后台结构化任务统一低思考（Gemini LOW / OpenAI low）；off（尽量关闭思考）：后台结构化任务尽量关闭或降至最低思考以节省 Token 与延迟。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "smart",
+          "low",
+          "off"
+        ],
+        "default": "inherit"
+      },
+      "background_thinking_max_output_tokens": {
+        "description": "后台思考模型输出上限覆盖",
+        "hint": "留空或填 0（推荐）：后台辅助任务命中思考模型时，自动沿用模型提供商自身的输出上限（未声明上限时保底 16384，且不低于已配思考预算 + 正文余量），避免思考过程被中途截断导致空回复浪费 Token。仅当需要硬性封顶单次后台总输出（思考 + 正文）时填写正整数（如 4096 / 8192）。",
+        "type": "int",
+        "default": 0
+      },
+      "thinking_empty_reply_continuation_enabled": {
+        "description": "推理模型纯思考空回复原地自愈",
+        "hint": "默认开启。当 Gemini Thinking、DeepSeek-R1、Claude Thinking 等推理模型偶尔只输出思考过程、却把可见正文和工具调用全部留空时，自动保留既有思考上下文与 KV 缓存前缀，在原地补做严格最多 1 次轻量续写把正文接出来；若已发过气泡、已调过工具或命中安全拒答则绝不误触，续写后仍空时干净交回原有兜底，不死循环、不重复发半截话。",
+        "search_aliases": [
+          "推理模型纯思考空回复原地自愈",
+          "纯思考空回复",
+          "思考空回复自愈",
+          "原地续写",
+          "空正文自愈",
+          "Gemini Thinking",
+          "DeepSeek-R1",
+          "Claude Thinking",
+          "thinking_empty_reply_continuation_enabled"
+        ],
+        "type": "bool",
+        "default": true
+      },
+      "background_streaming_policy": {
+        "description": "后台任务流式传输策略",
+        "hint": "控制后台结构化任务是否使用流式传输（主对话不受影响）。inherit（默认，推荐）：跟随当前 Provider 与主配置流式传输策略，保持原生流式与前缀缓存命中；on：后台任务显式启用流式保活，适用于长生成易被代理 524 断开的兼容中转站；off：后台结构化 JSON 任务显式切换非流式请求（仅按需手动开启）。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "on",
+          "off"
+        ],
+        "default": "inherit"
       },
       "maximum_input_estimate": {
         "description": "最大输入估算 Token",
@@ -420,13 +650,13 @@
     "items": {
       "streaming_mode": {
         "description": "流式分段发送方式",
-        "hint": "buffered：收齐并校验后再分段发送；incremental：流式生成时按分段词、正则或模型边界逐段发送。分段字数阈值在流式中按当前已收到的正文计算；已发送的段落不回改。语音、图片组合回复及未按协议输出的模型收齐后发送。",
+        "hint": "incremental（默认推荐）：流式生成时按模型边界、分段词或正则逐条发气泡，整段语音与文字后表情包会在文字发完后异步补发；buffered：整轮收齐校验后再逐段发送。仅语音或文字前发语音/表情包时会自动收齐。",
         "type": "string",
         "options": [
           "buffered",
           "incremental"
         ],
-        "default": "buffered"
+        "default": "incremental"
       },
       "enabled": {
         "description": "开启分段发送",
@@ -477,8 +707,8 @@
         "default": 5
       },
       "max_segments": {
-        "description": "最多消息数",
-        "hint": "范围 1–64，超出时合并相邻段，保留完整正文。",
+        "description": "最多消息条数",
+        "hint": "范围 1–64。超过上限会合并相邻消息并保留全文。调整回复长短请用陪伴小屋「表达」里的「回复篇幅倾向」。",
         "type": "int",
         "default": 5
       },
@@ -487,6 +717,19 @@
         "hint": "留空使用默认提示，最多 4000 字。{{split_marker}} 会替换成完整分段标记。",
         "type": "text",
         "default": ""
+      },
+      "strip_trailing_bubble_comma": {
+        "description": "气泡断句自动去尾逗号",
+        "hint": "默认开启。拆成多条 QQ 气泡时自动剥离口语气泡末尾孤零零的逗号、顿号或分号（保留问号、感叹号、波浪号与省略号），自动保护代码块、网址、数字列表与未闭合引号，并内置字符零篡改校验，更像真人打字。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "去尾逗号",
+          "气泡逗号",
+          "断句逗号",
+          "尾逗号",
+          "strip_trailing_bubble_comma"
+        ]
       }
     }
   },
@@ -536,10 +779,11 @@
           "off",
           "auto",
           "indextts2",
-          "fishaudio"
+          "fishaudio",
+          "breeze"
         ],
         "default": "auto",
-        "hint": "off 关闭；auto 只在选中引擎明确支持时生效（FishAudio Drama 3 / IndexTTS2）；indextts2 或 fishaudio 强制指定指令格式，引擎不匹配时不发指令。"
+        "hint": "off 关闭；auto 只在选中引擎明确支持时生效（FishAudio Drama 3 / IndexTTS2 / Breeze）；indextts2、fishaudio 或 breeze 强制按该引擎的表演写法下发，引擎不匹配时不发指令。"
       },
       "segment_mode": {
         "description": "语音分段范围",
@@ -620,6 +864,12 @@
         "type": "int",
         "default": 0
       },
+      "min_speech_chars": {
+        "description": "极短纯文字免配音字数阈值",
+        "type": "int",
+        "default": 0,
+        "hint": "默认 0（关闭，始终按语音规则配音）。设为大于 0（如 6）时，日常闲聊中清洗后有效字数少于该阈值的极短回复将跳过配音、直接纯文字秒回；明确求语音、唱歌或 ASMR 哄睡不受此限制。"
+      },
       "max_speech_chars": {
         "description": "单段最长朗读字符",
         "type": "int",
@@ -657,22 +907,49 @@
         "description": "指定 TTS Provider ID",
         "type": "string",
         "default": "",
-        "hint": "留空使用当前会话 TTS Provider。"
+        "hint": "留空使用当前会话 TTS Provider；支持逗号分隔多个备选 ID 按顺序故障切换。"
+      },
+      "fallback_provider_ids": {
+        "description": "通用备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个 TTS Provider ID 用逗号或换行分隔（最多 5 个），主 TTS 未加载或合成失败时依次切换。"
       },
       "zh_provider_id": {
         "description": "中文 TTS Provider ID",
         "type": "string",
-        "default": ""
+        "default": "",
+        "hint": "支持单个 ID 或逗号分隔的中文 TTS 备选链。"
+      },
+      "zh_fallback_provider_ids": {
+        "description": "中文备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个中文 TTS Provider ID 用逗号或换行分隔（最多 5 个），主中文 TTS 异常或未加载时自动顺次切换，再沿用通用备选链。"
       },
       "ja_provider_id": {
         "description": "日语 TTS Provider ID",
         "type": "string",
-        "default": ""
+        "default": "",
+        "hint": "支持单个 ID 或逗号分隔的日语 TTS 备选链。"
+      },
+      "ja_fallback_provider_ids": {
+        "description": "日语备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个日语 TTS Provider ID 用逗号或换行分隔（最多 5 个），主日语 TTS 异常或未加载时自动顺次切换，再沿用通用备选链。"
       },
       "en_provider_id": {
         "description": "英语 TTS Provider ID",
         "type": "string",
-        "default": ""
+        "default": "",
+        "hint": "支持单个 ID 或逗号分隔的英语 TTS 备选链。"
+      },
+      "en_fallback_provider_ids": {
+        "description": "英语备选 TTS Provider 链",
+        "type": "string",
+        "default": "",
+        "hint": "可选，多个英语 TTS Provider ID 用逗号或换行分隔（最多 5 个），主英语 TTS 异常或未加载时自动顺次切换，再沿用通用备选链。"
       },
       "private_zh_provider_id": {
         "description": "私聊中文 TTS Provider ID",
@@ -740,6 +1017,146 @@
         "min": -1,
         "max": 86400,
         "hint": "-1 继承基础会话冷却；0 不等待。"
+      },
+      "asmr_enabled": {
+        "description": "启用 ASMR 语音适配",
+        "type": "bool",
+        "default": false,
+        "hint": "开启后，角色在轻柔低语或深夜轻哄等语境下可通过结构化标签切换为贴耳气声与声学适配；关闭时零额外开销、零行为改变。"
+      },
+      "asmr_mode": {
+        "description": "ASMR 触发方式",
+        "type": "string",
+        "options": [
+          "auto",
+          "always",
+          "manual"
+        ],
+        "default": "auto",
+        "hint": "auto 按聊天氛围由模型自然决定；always 本窗口始终以轻柔 ASMR 风格朗读；manual 仅在对方主动要求时启用。"
+      },
+      "asmr_reference_id": {
+        "description": "ASMR 专属轻声音色 ID",
+        "type": "string",
+        "default": "",
+        "hint": "选填。填写轻声/气声参考音色 ID 后，ASMR 轮次自动切换、日常对话自动切回主音色；留空则无缝复用主音色。"
+      },
+      "asmr_dsp_profile": {
+        "description": "声学贴耳处理",
+        "type": "string",
+        "options": [
+          "off",
+          "close_whisper",
+          "binaural_ear"
+        ],
+        "default": "close_whisper",
+        "hint": "off 关闭后处理；close_whisper 贴耳温润降齿音单声道母带（兼容 QQ 语音条）；binaural_ear 近场双耳 3D 空间立体声（耳机体验最佳）。"
+      },
+      "asmr_ear_motion": {
+        "description": "双耳声像方位",
+        "type": "string",
+        "options": [
+          "auto",
+          "gentle_sway",
+          "center_close"
+        ],
+        "default": "auto",
+        "hint": "auto 由角色按语境自动决定左右耳与缓移；gentle_sway 轻柔左右耳缓缓移动；center_close 保持正中贴耳。"
+      },
+      "asmr_qq_stereo_mode": {
+        "description": "QQ 端双耳发送方式",
+        "type": "string",
+        "options": [
+          "voice_bubble_mono_safe",
+          "stereo_file"
+        ],
+        "default": "voice_bubble_mono_safe",
+        "hint": "voice_bubble_mono_safe 发 QQ 语音条并自动转单声道贴耳母带（避免 SILK 单声道混音相位抵消）；stereo_file 以立体声 MP3 音频文件发送以保留真双耳左右声道。"
+      },
+      "asmr_room_tone": {
+        "description": "静室氛围微底噪",
+        "type": "string",
+        "options": [
+          "off",
+          "night_quiet"
+        ],
+        "default": "off",
+        "hint": "off 关闭；night_quiet 叠加极轻 -52 dBFS 夜室微风底噪，避免气声停顿处显得像被突然静音。"
+      },
+      "drift_bridge_mode": {
+        "description": "群聊语音插楼衔接方式",
+        "type": "string",
+        "options": [
+          "persona_llm",
+          "minimal",
+          "off"
+        ],
+        "default": "persona_llm",
+        "hint": "群聊语音合成较慢、期间已有新消息刷过时，先借一条超短引用文字锚定原话再发语音气泡。persona_llm（贴合人设短引子，推荐）由轻量模型按角色语气随手写 3–12 字短引子，超时自动回退为极简短句；minimal（极简通用短句，零模型开销）；off（不发文字引子，直接发语音）。"
+      },
+      "group_ambient_max_stale_seconds": {
+        "description": "群聊自发语音超时放弃秒数",
+        "type": "int",
+        "default": 55,
+        "min": 0,
+        "max": 600,
+        "hint": "仅针对群友未主动要求、由角色自发附带的群聊语音：若文字早已发出且等待合成超过此秒数（期间群内已聊开新话题），则安静放弃补发过时语音，避免隔太久突兀插楼。设为 0 表示永不放弃；群友明确要求的语音、ASMR 与私聊语音不受此限制。"
+      },
+      "stream_read_idle_timeout_seconds": {
+        "description": "流式语音单块读取空闲超时秒数",
+        "type": "int",
+        "default": 20,
+        "min": 0,
+        "max": 180,
+        "hint": "流式 TTS 接收音频数据期间，若单次等待下一块字节超过此秒数仍无响应，则立即中止挂死连接并释放会话语音锁（触发备选 Provider 切换），避免卡满整轮总超时；设为 0 表示跟随合成总超时。"
+      }
+    }
+  },
+  "group_high_intensity_queue": {
+    "description": "群聊高峰合并（全局安装兜底）",
+    "hint": "设置所有群聊的默认合并方式。也可在「陪伴小屋 → 群聊回应决策 → 参与节奏」按角色或群聊选择预设，保存后下一条群消息生效。",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "在群消息密集时合并短时间内的纯文本（全局兜底）",
+        "hint": "若已在陪伴小屋为角色或单个群聊设置了群聊防抖档位，以陪伴小屋设置为准。",
+        "type": "bool",
+        "default": false
+      },
+      "merge_scope": {
+        "description": "群聊高峰合并范围",
+        "hint": "speaker 按发言人合并连发，group 在共用聊天窗口内合并多人讨论。",
+        "type": "string",
+        "options": ["speaker", "group"],
+        "default": "speaker"
+      },
+      "burst_window_seconds": {
+        "description": "统计群消息频率的时间窗口（秒）",
+        "type": "float",
+        "default": 10.0,
+        "min": 2.0,
+        "max": 60.0
+      },
+      "burst_rate_threshold": {
+        "description": "进入群聊高峰所需的消息数",
+        "type": "int",
+        "default": 4,
+        "min": 2,
+        "max": 30
+      },
+      "burst_merge_seconds": {
+        "description": "群聊高峰合并时间（秒）",
+        "type": "float",
+        "default": 6.0,
+        "min": 4.0,
+        "max": 8.0
+      },
+      "burst_max_messages": {
+        "description": "单次参与合并的消息数上限",
+        "type": "int",
+        "default": 8,
+        "min": 2,
+        "max": 16
       }
     }
   },
@@ -810,6 +1227,103 @@
         "default": 5,
         "minimum": 0,
         "maximum": 30
+      },
+      "super_poke_enabled": {
+        "description": "五连戳彩蛋",
+        "type": "bool",
+        "default": false
+      },
+      "super_poke_back_only_enabled": {
+        "description": "只回戳时也允许触发彩蛋",
+        "hint": "只增加回戳次数，保持原来的文字回复决定。回复或回戳概率为零时不触发彩蛋。",
+        "type": "bool",
+        "default": false
+      },
+      "super_poke_probability": {
+        "description": "符合条件时的彩蛋概率",
+        "type": "float",
+        "default": 0.01,
+        "minimum": 0.0,
+        "maximum": 1.0
+      },
+      "super_poke_times": {
+        "description": "触发彩蛋时回戳的总次数",
+        "type": "int",
+        "default": 5,
+        "minimum": 2,
+        "maximum": 5
+      },
+      "super_poke_cooldown_seconds": {
+        "description": "同一会话中同一人的彩蛋间隔（秒）",
+        "type": "int",
+        "default": 300,
+        "minimum": 0,
+        "maximum": 86400
+      },
+      "super_poke_trigger_mode": {
+        "description": "五连戳彩蛋触发方式",
+        "hint": "laya_semantic（默认推荐）：由 Laya 语义识别撒娇/调皮气氛自然触发；hybrid：语义与小概率混合触发；probability：仅按上方固定概率随机触发。",
+        "type": "string",
+        "options": [
+          "laya_semantic",
+          "hybrid",
+          "probability"
+        ],
+        "default": "laya_semantic"
+      },
+      "tool_max_times": {
+        "description": "主动戳一戳工具单次最大连戳次数",
+        "hint": "控制角色主动调用戳一戳工具时单次允许连戳的上限（默认 5 下；可填 0 表示不限制，或填 1–50；连戳较多时会自动放缓节拍防刷屏）。",
+        "type": "int",
+        "default": 5,
+        "minimum": 0,
+        "maximum": 50
+      },
+      "tool_rate_limit_per_min": {
+        "description": "主动戳一戳每分钟限频上限",
+        "hint": "同会话每分钟允许主动戳一戳的最高次数（0–300，默认 12；0 表示关闭插件侧限频）。",
+        "type": "int",
+        "default": 12,
+        "minimum": 0,
+        "maximum": 300
+      },
+      "poke_pacing_min_ms": {
+        "description": "连戳最小手指节拍间隔（毫秒）",
+        "hint": "连戳多下时每下之间的最短随机点击间隔（100–2000 毫秒，默认 350）。",
+        "type": "int",
+        "default": 350,
+        "minimum": 100,
+        "maximum": 2000
+      },
+      "poke_pacing_max_ms": {
+        "description": "连戳最大手指节拍间隔（毫秒）",
+        "hint": "连戳多下时每下之间的最长随机点击间隔（100–3000 毫秒，默认 700，须不小于最小间隔）。",
+        "type": "int",
+        "default": 700,
+        "minimum": 100,
+        "maximum": 3000
+      },
+      "poke_response_mode": {
+        "description": "戳一戳响应模式",
+        "hint": "控制文字回复与回戳的组合方式：independent（独立判定回复与回戳，支持纯回戳不发文字）、weighted_pool（权重随机池）、after_reply_legacy（仅回复后再回戳）。",
+        "type": "string",
+        "options": [
+          "independent",
+          "weighted_pool",
+          "after_reply_legacy"
+        ],
+        "default": "independent"
+      },
+      "poke_decision_engine": {
+        "description": "戳一戳智能决策引擎",
+        "hint": "auto_jev（自动优先 Laya JEV，不可用时静默回退本地概率规则）、llm（轻量 LLM 辅助，复用任务模型路由）、rules_only（仅概率规则）。",
+        "type": "string",
+        "options": [
+          "auto_jev",
+          "llm",
+          "rules_only"
+        ],
+        "default": "auto_jev"
       }
     }
   },
@@ -869,6 +1383,101 @@
         "type": "int",
         "default": 300
       },
+      "group_max_tool_steps": {
+        "description": "群聊单轮工具步数上限",
+        "hint": "默认 0（跟随 AstrBot 全局步数上限，不额外限制）；填写 1–256 时仅对群聊普通回复生效，达到上限后自动引导模型直接收敛作答，不影响私聊或后台子代理任务。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 256
+      },
+      "group_natural_view_without_laya_enabled": {
+        "description": "未开 Laya 时也保留低频自然看群",
+        "hint": "默认关闭。当全局 Laya 关闭或暂不可用时，开启后仍允许按克制的低频率（talk_value 上限 0.15）触发自然看群；关闭则仅在 Laya 在线把关时启用自然看群。",
+        "type": "bool",
+        "default": false
+      },
+      "group_talk_value": {
+        "description": "群聊自然活跃度（talk_value）",
+        "hint": "默认 0.0（关闭自然概率看群，保持原有触发策略不变）。设为 0.0–1.0（常用档位：0.15 安静 / 0.35 适中 / 0.60 活跃）后，按 talk_value² 概率触发自然查看并配合轮数还债与静默预测接话。",
+        "type": "float",
+        "default": 0.0,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "group_auto_quote_policy": {
+        "description": "群聊自动引用策略",
+        "hint": "smart_pushed（推荐）：紧挨着对方回复时不刷屏引用，中间被他人插话或隔楼时自动精准引用；auto 沿用原有滚屏/耗时阈值引用；probabilistic 按楼层距离平滑计算概率引用；always 总是引用；never 关闭自动引用。",
+        "type": "string",
+        "options": [
+          "auto",
+          "smart_pushed",
+          "probabilistic",
+          "always",
+          "never"
+        ],
+        "default": "auto"
+      },
+      "group_zone_c_temporal_elision_enabled": {
+        "description": "群聊连续对话精简重复时空提示",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，同一段连贯聊天里不再每轮重复塞入未变化的此刻时空与体感描写，减少角色反复念叨「大清早/深夜」等出戏口头禅。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "group_laya_peer_framing_enabled": {
+        "description": "群聊 Laya 熟人同伴视角判断",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，让 Laya 决策模型像群里的真实熟人而不是客服机器人一样判断是否该插话，减少机械捧哏和生硬抢答。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "group_voluntary_silence_enabled": {
+        "description": "允许群聊主模型主动选择安静旁听",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，在闲聊顺口插话或别人客套告别等非硬性提问场景下，允许主模型主动决定「算了不说了」保持安静，避免尬聊。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "group_post_gen_freshness_gate_enabled": {
+        "description": "群聊发前时效复检",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，如果生成期间群聊话题已经彻底翻篇或有人抢先答完，发送前会快速复核是否仍然贴合当下语境，避免迟到跑题。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "passive_cadence_opener_diversity_enabled": {
+        "description": "对话开场句式自然防复读",
+        "hint": "默认关闭（可在「灵动升级」一键开启）。开启后，自动察觉角色最近几轮是否连续用相同开头起手（不依赖固定词表），轻柔引导换种自然接话方式。",
+        "type": "bool",
+        "default": false,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "diary_backfill_max_days": {
+        "description": "往日日记最大补写回溯天数",
+        "hint": "范围 1–30 天，默认 30 天（与原始聊天/活动素材 30 天本地保留窗口一致）。超过该天数的历史日期将跳过补写以免素材缺失。",
+        "type": "int",
+        "default": 30,
+        "min": 1,
+        "max": 30,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
+      "qzone_life_publish_diary_lookback_days": {
+        "description": "空间生活说说默认回看日记天数",
+        "hint": "范围 1–7 天，默认 1 天（优先取材近期生活活动，并最多参考最近 1 篇新鲜日记，避免翻出几天前的旧日记发过时动态）。",
+        "type": "int",
+        "default": 1,
+        "min": 1,
+        "max": 7,
+        "config_view": "陪伴小屋",
+        "invisible": true
+      },
       "part_gap_seconds": {
         "description": "分段间隔秒数",
         "type": "int",
@@ -893,6 +1502,358 @@
         "description": "保留任务上限",
         "type": "int",
         "default": 10000
+      },
+      "kv_history_compaction_enabled": {
+        "description": "启用已完成历史轮次阶梯批量压缩",
+        "hint": "默认关闭（也可直接通过下方私聊/群聊独立开关分别开启）。开启后仅在出站视图按完整会话轮次整理较早历史，默认按当前模型上下文上限自动触发（如 1M 模型不提前人为截断），不改动当前进行中轮次与已落库历史。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_private_enabled": {
+        "description": "私聊独立启用历史对话压缩",
+        "hint": "默认关闭。可单独为私聊开启，不影响群聊开关；默认按当前模型上下文上限自动触发，保留长时私聊深度沉浸感。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_group_enabled": {
+        "description": "群聊独立启用历史对话压缩",
+        "hint": "默认关闭。可单独为群聊开启，不影响私聊体验；默认按当前模型上下文上限自动触发，也可按需自设群聊上限保持轻盈。",
+        "type": "bool",
+        "default": false
+      },
+      "kv_history_compaction_mode": {
+        "description": "历史对话压缩模式",
+        "hint": "默认 warm_llm：在主回复完成后后台异步复用热前缀 KV 缓存生成六维中文陪伴摘要（氛围情绪/话题/人物背景/进展/未完/约定），不阻塞回复并在下一轮无感切换；选择 extractive 则使用零额外调用的本地原文摘录。",
+        "type": "string",
+        "options": [
+          "warm_llm",
+          "extractive"
+        ],
+        "default": "warm_llm"
+      },
+      "kv_history_compaction_trigger_ratio": {
+        "description": "按模型上下文上限自动触发压缩比例",
+        "hint": "默认 0.75（默认按当前模型上下文上限自动触发，如 1M 模型约 750K tokens、128K 模型约 96K tokens 才触发，不提前人为截断，同时早于宿主阻塞压缩保护落库历史）。",
+        "type": "float",
+        "default": 0.75,
+        "min": 0.3,
+        "max": 0.95
+      },
+      "kv_history_compaction_private_max_messages": {
+        "description": "私聊手动消息数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；设为大于 0 的整数时，私聊已完成消息数达到该值也会触发压缩。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "kv_history_compaction_private_max_chars": {
+        "description": "私聊手动字符数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；设为大于 0 的整数时，私聊已完成字符数达到该值也会触发压缩。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 4000000
+      },
+      "kv_history_compaction_group_max_messages": {
+        "description": "群聊手动消息数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；若希望群聊更轻量省流量，可按需自设（例如 60）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 2000
+      },
+      "kv_history_compaction_group_max_chars": {
+        "description": "群聊手动字符数上限（0=跟随模型上限）",
+        "hint": "默认 0（按当前模型上下文上限自动触发，不提前人为截断）；若希望群聊更轻量省流量，可按需自设（例如 36000）。",
+        "type": "int",
+        "default": 0,
+        "min": 0,
+        "max": 4000000
+      },
+      "kv_history_compaction_provider_id": {
+        "description": "历史压缩专用模型 Provider ID（留空复用主模型）",
+        "hint": "默认留空：自动复用当前主回复模型，直接命中 95%+ 热前缀 KV 缓存；仅当你希望指定独立低价模型生成摘要时填写 AstrBot Provider ID。",
+        "type": "string",
+        "default": ""
+      },
+      "kv_history_compaction_timeout_seconds": {
+        "description": "后台热前缀摘要超时秒数",
+        "hint": "仅在 warm_llm 模式下生效（默认 45 秒）。超时会静默保留当前对话原样，绝不阻塞或中断正常聊天回复。",
+        "type": "float",
+        "default": 45.0,
+        "min": 5.0,
+        "max": 180.0
+      },
+      "kv_history_compaction_max_messages": {
+        "description": "摘录/兜底模式触发消息数上限",
+        "hint": "仅在 extractive 摘录模式（或无在线模型兜底）下生效。warm_llm 模式默认按当前模型上下文上限自动触发，不受此旧值限制。",
+        "type": "int",
+        "default": 40,
+        "min": 2,
+        "max": 500
+      },
+      "kv_history_compaction_max_chars": {
+        "description": "摘录/兜底模式触发字符数上限",
+        "hint": "仅在 extractive 摘录模式（或无在线模型兜底）下生效。warm_llm 模式默认按当前模型上下文上限自动触发，不受此旧值限制。",
+        "type": "int",
+        "default": 24000,
+        "min": 500,
+        "max": 500000
+      },
+      "kv_history_compaction_step_ratio": {
+        "description": "历史阶梯压缩保留比例",
+        "hint": "仅在启用历史轮次压缩时生效。触发压缩后保留最近已完成历史的比例（默认 0.2，即 20% 阶梯保留），且完整保留工具调用配对。",
+        "type": "float",
+        "default": 0.2,
+        "min": 0.05,
+        "max": 0.8
+      },
+      "tool_result_compaction_enabled": {
+        "description": "启用已完成轮次超长工具结果折叠",
+        "hint": "默认关闭。开启后对已完成历史轮次中的超长工具返回值执行确定性折叠，并注册 companion_v2_read_tool_result 工具按会话句柄回查完整内容；不改动当前进行中轮次，完整保留工具调用配对与原始元数据。",
+        "type": "bool",
+        "default": false
+      },
+      "tool_result_compaction_min_chars": {
+        "description": "超长工具结果折叠字符阈值",
+        "hint": "仅在启用超长工具结果折叠时生效。已完成历史轮次中单条工具返回值超过该字符数时在出站投影中确定性折叠。",
+        "type": "int",
+        "default": 2000,
+        "min": 100,
+        "max": 100000
+      },
+      "tool_result_compaction_max_chars": {
+        "description": "工具结果折叠后最大字符数",
+        "hint": "仅在启用超长工具结果折叠时生效。单条折叠后的工具结果不超过该字符预算，并保留关键路径、链接与结构化标识。",
+        "type": "int",
+        "default": 600,
+        "min": 120,
+        "max": 8000
+      },
+      "tool_result_compaction_preset": {
+        "description": "工具结果折叠预设档位",
+        "hint": "默认 off（保持原有独立开关行为）；选择 conservative_lossless 时自动采用 3500 字高阈值与 800 字无损可回查折叠，并配合 companion_v2_read_tool_result 随时按句柄回读原文。",
+        "type": "string",
+        "options": [
+          "off",
+          "conservative_lossless"
+        ],
+        "default": "off"
+      },
+      "post_reply_sticker_enabled": {
+        "description": "启用群聊回复后零额外轮次表情补片",
+        "hint": "默认关闭。开启后在群聊纯文本回复末尾复用本轮缓存向量与本地已嵌入表情库进行 <10ms 纯数值匹配，零额外模型往返、防连续复读，并自动尊重用户拒收与严肃语境。",
+        "type": "bool",
+        "default": false
+      },
+      "post_reply_sticker_min_score": {
+        "description": "顺手配表情最低契合度",
+        "hint": "默认 0.74（0.0–1.0）。群聊回复后补表情时，回复文本与表情包的语义契合度达到该分数才允许补发；越低越容易配图，越高越克制。仅在开启「群聊回复后零额外轮次表情补片」时生效。",
+        "type": "float",
+        "default": 0.74,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "post_reply_sticker_probability": {
+        "description": "顺手配表情触发概率",
+        "hint": "默认 0.38（0.0–1.0）。契合度达标后仍按该概率随机决定是否真的补发，避免每条回复都带表情刷屏；设为 1.0 表示达标即发，0.0 表示永不补发。",
+        "type": "float",
+        "default": 0.38,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "post_reply_sticker_placement_mode": {
+        "description": "表情包位置自然编排",
+        "hint": "控制群聊顺手配表情的位置节奏。选 after_text（默认）时表情始终附在文字后面；选 natural_mixed 时，短句强情绪回复会自动穿插「先甩表情再吐槽」或低概率「直接单甩一张表情包」，涉及问句、数字、链接或严肃话题时绝不吞字。",
+        "type": "string",
+        "options": [
+          "after_text",
+          "natural_mixed"
+        ],
+        "default": "after_text",
+        "search_aliases": [
+          "表情位置",
+          "先发表情再说话",
+          "单发表情包",
+          "表情自然混排",
+          "文前表情"
+        ]
+      },
+      "post_reply_sticker_context_borrow_enabled": {
+        "description": "群聊顺手「偷图」接梗",
+        "hint": "默认关闭。开启后仅在内存中短暂记住本群最近 10 分钟内群友发过的最多 8 张表情包（绝不写入永久图库、过期自动清空），接梗或气氛热闹时偶尔低频顺手复用接话，自带防刷屏冷却且零额外模型调用。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "偷图",
+          "顺手偷图",
+          "偷群友表情",
+          "接梗表情",
+          "群友表情复用"
+        ]
+      },
+      "post_reply_sticker_aesthetic_gate_enabled": {
+        "description": "群聊借用表情美学门禁",
+        "hint": "默认开启。开启后在群聊顺手借用群友表情包前，自动按当前角色已有表情库的向量美学质心与语境契合度把关，过滤画风违和或未经语义核验的突兀梗图，零硬编码词表、零额外模型调用。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "表情美学门禁",
+          "审美门禁",
+          "防发违和表情",
+          "画风过滤",
+          "aesthetic_gate"
+        ]
+      },
+      "post_reply_sticker_aesthetic_min_alignment": {
+        "description": "借用表情美学契合下限",
+        "hint": "默认 0.32（0.0–1.0）。借用群友表情包与角色自有表情美学质心及当前语境的向量余弦契合度低于该值时自动拦截，避免破坏角色人设画风。",
+        "type": "float",
+        "default": 0.32,
+        "min": 0.0,
+        "max": 1.0
+      },
+      "group_tool_discovery_enabled": {
+        "description": "启用群聊 KV 缓存安全延迟工具检索",
+        "hint": "默认关闭。开启后在群聊仅静态展开高频核心工具与 companion_tool_search，显著压降工具 Schema 体积且保持 tools_hash 跨轮 100% 恒定。",
+        "type": "bool",
+        "default": false
+      },
+      "group_banter_fast_path_enabled": {
+        "description": "启用群聊轻快纯聊通道",
+        "hint": "默认关闭。开启后仅对 Laya 判定为轻松闲聊/玩梗、且完全无需查记忆、无需工具、非负面情绪的群聊轮次生效：留空沿用主模型时只调整思考强度，保留原有提示词和工具；指定独立快模型时自动切入只读出站零工具极简纯聊通道。",
+        "type": "bool",
+        "default": false,
+        "search_aliases": [
+          "群聊轻快纯聊通道",
+          "群聊快通道",
+          "纯聊通道",
+          "轻快群聊",
+          "fast_path"
+        ]
+      },
+      "group_banter_fast_path_provider_id": {
+        "description": "群聊纯聊通道独立模型（留空沿用主模型）",
+        "hint": "留空（默认，推荐）沿用当前主模型，只调整思考强度，保留原有提示词和工具；填写独立轻量提供商 ID 时自动切换为零工具只读投影极简纯聊模式。",
+        "type": "string",
+        "default": "",
+        "search_aliases": [
+          "纯聊通道模型",
+          "群聊轻快模型",
+          "双脑分流模型"
+        ]
+      },
+      "group_banter_fast_path_thinking_mode": {
+        "description": "群聊纯聊通道思考强度档位",
+        "hint": "控制群聊轻快纯聊通道的推理深度：inherit（沿用模型默认）、low（低思考，推荐）、minimal（极简思考）、off（关闭思考）。",
+        "type": "string",
+        "options": [
+          "inherit",
+          "low",
+          "minimal",
+          "off"
+        ],
+        "default": "inherit",
+        "search_aliases": [
+          "纯聊思考档位",
+          "低思考群聊",
+          "群聊关闭思考",
+          "reasoning_effort"
+        ]
+      },
+      "group_banter_fast_path_max_turns": {
+        "description": "群聊纯聊通道保留对话轮数",
+        "hint": "默认 30（12–60）。仅在指定独立快模型进入零工具纯聊模式时生效：在只读出站投影中过滤旧工具调用碎片并保留最近指定条数的纯对话消息与较早摘要，绝不改动持久化聊天记录。",
+        "type": "int",
+        "default": 30,
+        "min": 12,
+        "max": 60
+      },
+      "pre_first_token_steering_enabled": {
+        "description": "首字发出前实时补话打断",
+        "hint": "默认开启。角色还在思考时，同一位发言人的补充消息会合并到原问题，每轮最多重试一次。开始发送第 1 条可见气泡或调用工具后，补充消息顺延处理，避免中断检索或重复执行发图等副作用工具。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "首字发出前实时补话打断",
+          "实时打断",
+          "思考中补话",
+          "steering",
+          "中途改口",
+          "首字前打断",
+          "补话合并",
+          "pre_first_token_steering_enabled",
+          "conversation.runtime.pre_first_token_steering_enabled",
+          "runtime.pre_first_token_steering_enabled"
+        ]
+      },
+      "async_subagent_research_enabled": {
+        "description": "重检索异步后台协查",
+        "hint": "默认开启。遇到需要连续多步翻阅知识库、交叉比对多个网页或长篇背景核实的耗时查证时，主角色先按自然口吻随口应一声并立刻释放群聊队列照常聊天，由只读后台协查子代理在干净独立上下文中异步完成查证后再精准回流原会话接话，彻底避免长检索堵死群聊数分钟。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "重检索异步后台协查",
+          "后台查资料",
+          "异步子代理",
+          "subagent",
+          "群聊卡顿",
+          "不堵队列",
+          "后台协查",
+          "async_subagent_research_enabled",
+          "conversation.runtime.async_subagent_research_enabled"
+        ]
+      },
+      "async_subagent_max_concurrent": {
+        "description": "后台协查每角色并发上限",
+        "hint": "范围 1–3，默认 3。单个角色同时允许运行的只读后台协查子代理数量上限；超过上限时优雅降级提示当前名额已满，避免过多并发长检索争抢模型与带宽资源。仅在开启「重检索异步后台协查」时生效。",
+        "type": "int",
+        "default": 3,
+        "min": 1,
+        "max": 3,
+        "search_aliases": [
+          "后台协查并发上限",
+          "异步子代理并发",
+          "subagent并发",
+          "重检索并发上限",
+          "async_subagent_max_concurrent",
+          "conversation.runtime.async_subagent_max_concurrent"
+        ]
+      },
+      "async_subagent_timeout_seconds": {
+        "description": "异步后台协查总超时（秒）",
+        "hint": "范围 15–600 秒，默认 180 秒。这是后台只读协查子代理在后台安心翻阅知识库、抓取比对网页的真实工作总时长预算——与主会话 <4 秒先自然应声并释放群队列完全独立，绝非 4 秒超时；外层任务信封会自动放宽至不低于本项设置，绝不会被较短的全局/母项超时静默截断。",
+        "type": "int",
+        "default": 180,
+        "min": 15,
+        "max": 600,
+        "search_aliases": [
+          "异步后台协查总超时",
+          "后台协查总超时",
+          "后台协查超时",
+          "异步子代理超时",
+          "subagent超时",
+          "async_subagent_timeout_seconds",
+          "conversation.runtime.async_subagent_timeout_seconds"
+        ]
+      },
+      "async_subagent_max_steps": {
+        "description": "异步后台协查最大步数",
+        "hint": "范围 1–20 步，默认 8 步。控制单次后台只读协查最多可执行的检索/推理步数上限；主模型未显式指定步数时默认按此上限执行，查到核心依据会提前收手不凑步数。",
+        "type": "int",
+        "default": 8,
+        "min": 1,
+        "max": 20,
+        "search_aliases": [
+          "异步后台协查最大步数",
+          "后台协查最大步数",
+          "后台协查步数",
+          "异步子代理步数",
+          "subagent步数",
+          "async_subagent_max_steps",
+          "conversation.runtime.async_subagent_max_steps"
+        ]
       },
       "forward_max_nodes": {
         "description": "单次合并转发最多读取节点数",
@@ -923,6 +1884,46 @@
         "type": "bool",
         "default": true,
         "invisible": true
+      }
+    }
+  },
+  "media": {
+    "description": "多模态｜图片视觉预算与分层清晰度",
+    "hint": "控制多轮历史图片的清晰度分层衰减与图文互斥，兼顾近期看图细节与长聊天视觉 Token 预算。",
+    "type": "object",
+    "items": {
+      "layered_image_decay_enabled": {
+        "description": "多图分层清晰度衰减与图文互斥",
+        "hint": "默认开启。多轮聊天中最近 3 张活跃图片保持高清细节，第 4～6 张较早历史图自动缩成 128px 轻量缩略图，超过 6 张配额的更早图片自动退回纯文字描述；凡作为真实图片传给模型的消息会自动去掉正文里重复的 [图片：...] 文字占位，滑出配额后立刻无损恢复文字描述，且只对保留下来的图片做解码和压缩，省约一半视觉 Token 又不丢上下文。",
+        "type": "bool",
+        "default": true,
+        "search_aliases": [
+          "多图分层衰减",
+          "多图清晰度衰减",
+          "视觉预算",
+          "图文互斥",
+          "延迟懒编码",
+          "缩略图衰减",
+          "640px",
+          "128px",
+          "layered_image_decay_enabled"
+        ]
+      },
+      "layered_image_active_max_edge": {
+        "description": "近期活跃图片高清最长边（像素）",
+        "hint": "范围 256–1024，默认 640 像素（兼顾清晰度与视觉 Token 成本）；高配或精细看图场景可调高至 1024 像素。仅在开启「多图分层清晰度衰减与图文互斥」时生效。",
+        "type": "int",
+        "default": 640,
+        "min": 256,
+        "max": 1024,
+        "search_aliases": [
+          "活跃图片分辨率",
+          "高清图片最长边",
+          "看图清晰度",
+          "1024px",
+          "640px",
+          "layered_image_active_max_edge"
+        ]
       }
     }
   },
@@ -1013,11 +2014,15 @@
       },
       "advanced_from_astrbot": {
         "description": "从 AstrBot 供应商读取余额连接配置",
-        "type": "bool", "default": false, "invisible": true
+        "type": "bool",
+        "default": false,
+        "invisible": true
       },
       "advanced_provider_id": {
         "description": "余额供应商 ID（空值跟随 AstrBot 默认模型所属供应商）",
-        "type": "string", "default": "", "invisible": true
+        "type": "string",
+        "default": "",
+        "invisible": true
       },
       "advanced_enabled": {
         "description": "启用高级设置",
@@ -1181,5 +2186,80 @@
       }
     },
     "hint": "仅在陪伴小屋「私聊节奏 · 连续输入 → 语义补话判断」选择「本地 ONNX 小模型」时需要配置：在 AstrBot 的 Python 环境安装 onnxruntime 和 tokenizers，填写模型目录并重载插件。若选择「复用 Laya 决策模型」，则无需配置此处。"
+  },
+  "native_v2": {
+    "description": "原生扩展配置（由陪伴小屋管理）",
+    "hint": "由「陪伴小屋 → 模型与连接 → 生图模型」及「产出 → 本地与工具后端」统一维护。",
+    "invisible": true,
+    "type": "object",
+    "items": {
+      "output": {
+        "description": "原生生图后端设置",
+        "type": "object",
+        "items": {
+          "comfyui": {
+            "description": "ComfyUI 本地连接设置",
+            "type": "object",
+            "items": {
+              "idle_unload_seconds": {
+                "description": "ComfyUI 空闲自动释放显存等待秒数",
+                "hint": "默认 0（关闭）；开启时填写 60–3600 秒。出图完成后空闲满该时长且队列为空时，自动通过 ComfyUI 官方 POST /free 安全卸载模型并释放显存，不中断队列任务、不终止进程。",
+                "type": "int",
+                "default": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "cep_v2_activity_grants": {
+    "description": "第三方扩展 · 角色活动只读授权",
+    "hint": "每个扩展 ID 仅填写一次。保存并重载陪伴插件后生效，删除该项并重载即可撤销。",
+    "type": "template_list",
+    "default": [],
+    "templates": {
+      "activity_reader": {
+        "name": "授权读取私聊角色活动",
+        "items": {
+          "extension_id": {
+            "description": "扩展注册 ID",
+            "type": "string",
+            "default": ""
+          },
+          "user_id": {
+            "description": "私聊参与者 ID",
+            "hint": "填写用户的平台账号，例如对方的 QQ 号。",
+            "type": "string",
+            "default": ""
+          },
+          "role_id": {
+            "description": "角色 ID",
+            "hint": "填写「账号与会话」中人格映射对应的 role_id。",
+            "type": "string",
+            "default": ""
+          },
+          "window_id": {
+            "description": "限定窗口 ID（可选）",
+            "hint": "留空时适用于上述用户和角色的所有匹配私聊窗口。",
+            "type": "string",
+            "default": ""
+          }
+        }
+      }
+    }
+  },
+  "mobile": {
+    "description": "移动端位置隐私选项",
+    "hint": "控制私聊中手机位置信息的展示精度。默认仅传入脱敏地点与行政区，不暴露精确经纬度；群聊始终强制屏蔽。",
+    "type": "object",
+    "items": {
+      "allow_prompt_coordinates": {
+        "description": "私聊允许传入精确坐标与轨迹",
+        "hint": "仅对私聊主人本人窗口生效（群聊始终强制关闭）。默认关闭；开启后在用户主动开启精确位置上报时，允许在私聊提示词中附带经纬度、精度、速度/航向与最近轨迹摘要。",
+        "type": "bool",
+        "default": false
+      }
+    }
   }
 }

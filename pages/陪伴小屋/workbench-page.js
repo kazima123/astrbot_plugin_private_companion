@@ -11,6 +11,85 @@
    - 幂等：保存沿用 operation_key + edit_token，结果未确认时锁编辑并只重试原请求。
    - 草稿：sessionStorage 按 installation + operator + 当前对象/角色 + group 隔离，切页不丢。 */
 "use strict";
+/* 三段式参数微词典（这是什么 / 推荐默认值 / 什么时候需要改）。
+   不承载界面精简开关，避免与三档配置视图（CompanionConfigTiers）产生多套互不连通的开关。 */
+window.CompanionGlossary = (() => {
+  const GLOSSARY = Object.freeze({
+    proactive_intensity_preset: {
+      what: "控制她平时主动找你说话的整体积极度与大致字数节奏。",
+      rec: "推荐「均衡」：既能自然寒暄，又不会频繁刷屏。",
+      when: "觉得太安静时可切到「偏活跃」，想极省流量时改「安静」或关闭主动总开关。",
+    },
+    max_contacts_24h: {
+      what: "限制 24 小时内她最多主动发起几次联系，不含你先发消息时的正常回复。",
+      rec: "默认 4–6 次最接近真人朋友的日常频率。",
+      when: "如果你希望她一天多惦记几次，或者想严控模型费用时调整。",
+    },
+    silence_min_confidence: {
+      what: "主动草稿写完后的「开口把握门槛」（0–1），把握不足就安静不发。",
+      rec: "默认值已经过日常对话校准，一般保持不变即可。",
+      when: "若觉得她经常欲言又止可略微调低；若觉得有些主动消息太生硬可略微调高。",
+    },
+    dedup_min_overlap_ratio: {
+      what: "检测新草稿与最近消息的文字重合度，避免反复说同一句话。",
+      rec: "默认阈值能拦住明显复读，同时不误伤正常问候。",
+      when: "仅当你发现她偶尔重复类似表达，或误杀太多正常消息时再微调。",
+    },
+    group_nsfw_image_review_enabled: {
+      what: "在群聊里发图前，先让视觉审核模型检查一次图片是否适合公开群聊。",
+      rec: "公共群聊强烈建议开启；纯私人测试群可按需关闭。",
+      when: "需要防止群聊误发擦边图、降低封群风险时开启。",
+    },
+    group_nsfw_image_review_mode: {
+      what: "审核发现敏感画面时的处理动作：拦截不发、仅记日志提醒等。",
+      rec: "推荐拦截不发，保护群聊安全。",
+      when: "仅调试审核灵敏度时才临时切到仅记录模式。",
+    },
+    group_nsfw_image_review_sensitivity: {
+      what: "判定敏感画面的松紧尺度：越严格越不容易漏过，但也可能多拦普通泳装/立绘。",
+      rec: "推荐「标准」档位。",
+      when: "群规很严时选「严格」，二次元画风误拦偏多时改「宽松」。",
+    },
+    max_calls_per_turn: {
+      what: "同一轮对话里，允许她最多连续生成几张图片。",
+      rec: "推荐 1–3 次（或选「不限」），防止单轮意外连发多图。",
+      when: "画图费用偏高或群里有人频繁刷图时调小即可。",
+    },
+    enable_daily_token_soft_limit: {
+      what: "每日 Token 软预算闸门：超过预算后优先暂停后台反思、整理等非核心消耗。",
+      rec: "按量付费 API 建议开启，正常聊天不受影响。",
+      when: "想控制每日账单上限时开启。",
+    },
+    part_gap_ms: {
+      what: "一条长回复拆成多句发出时，两句之间的自然打字停顿（毫秒）。",
+      rec: "默认 1200–1800ms 接近真人打字节奏。",
+      when: "希望回复更干脆可调小，喜欢慢节奏打字感可略调大。",
+    },
+    rest_reply_mode: {
+      what: "当角色处于「睡觉 / 休息」时段，你发消息时的回应策略。",
+      rec: "默认智能判断：普通闲聊会轻声迷糊回应，急事仍能叫醒。",
+      when: "希望她作息更严格或永远秒回时调整。",
+    },
+    quiet_enabled: {
+      what: "在设定的深夜/忙碌时段暂停主动联系，不会半夜把你吵醒。",
+      rec: "建议开启并设为 23:00–08:00。",
+      when: "作息昼夜颠倒或希望全天随时可主动找你时修改时段或关闭。",
+    },
+    followup_confidence_threshold: {
+      what: "群聊没人点名时，Laya 判断继续接话所需的最低置信度（0 表示关闭）。",
+      rec: "推荐 40%–55%：自然接住话题又不爱抢话。",
+      when: "觉得她在群里太爱插话就调高，觉得太安静就调低。",
+    },
+  });
+  const glossaryOf = name => (Object.prototype.hasOwnProperty.call(GLOSSARY, name) ? GLOSSARY[name] : null);
+  return {
+    GLOSSARY,
+    glossaryOf,
+    get: glossaryOf,
+    has: name => glossaryOf(name) !== null,
+  };
+})();
+
 window.CompanionWorkbench = (() => {
   const PREFIX = "/astrbot_plugin_private_companion/";
   const STORE = "companion-workbench.v1:";
@@ -50,7 +129,8 @@ window.CompanionWorkbench = (() => {
     configuration_window_selection_required: "此设置包含按窗口或用户关系生效的内容。请先在上方选择窗口，再查看和保存。",
     configuration_window_selection_mismatch: "此设置对应的私聊与所选窗口不同。请在上方选择需要配置的私聊窗口后编辑。",
     configuration_revision_conflict: "配置已经更新。草稿已保留，读取新版本后再核对。",
-    configuration_request_invalid: "请求格式有误或内容过大（角色头像上限 24 KB）。草稿已保留，请调整后再重试。",
+    configuration_payload_too_large: "提交内容过大（角色档案上限 96 KB、头像上限 24 KB，其他分区上限 32 KB）。草稿已保留，请精简内容或重新选择头像后再重试。",
+    configuration_request_invalid: "配置请求未通过校验，已有草稿会保留。请重新读取后重试。",
     configuration_target_unavailable: "所选会话当前不可用，请在账号与会话中重新选择。",
     configuration_target_inactive: "所选私聊与当前配置上下文不一致，请重新选择账号与会话。",
     configuration_target_changed: "所选会话或角色已经变化，请重新读取后再操作。",
@@ -167,7 +247,7 @@ window.CompanionWorkbench = (() => {
     recall_configuration_invalid: "请核对转写条数、字数与时间窗的取值范围。",
     screen_scope_invalid: "屏幕解读按会话生效，请选择一个已初始化的私聊对象。",
     screen_target_changed: "当前对象或角色绑定已变化，请重新读取。",
-    screen_configuration_invalid: "请核对开关与素材字数上限。",
+    screen_configuration_invalid: "请核对屏幕开关、字数上限以及轮询与冷却时长范围。",
     device_phone_scope_invalid: "手机感知设置按会话生效，请选择一个已初始化的私聊对象。",
     device_phone_target_changed: "当前对象或角色绑定已变化，请重新读取。",
     device_phone_configuration_invalid: "请核对手机感知开关与隐私配置参数。",
@@ -200,7 +280,7 @@ window.CompanionWorkbench = (() => {
     library_configuration_invalid: "请核对开关与两项数量上限的取值范围。",
     group_participation_scope_invalid: "群聊参与按会话生效，请选择一个已初始化的私聊对象。",
     group_participation_target_changed: "当前对象或角色绑定已变化，请重新读取。",
-    group_participation_configuration_invalid: "请核对群聊参与设置：概率需在 0 到 1 之间，数字项需在各自范围内；打断语只能是一行、不超过 80 字。",
+    group_participation_configuration_invalid: "请核对群聊参与设置：概率需在 0 到 1 之间，数字项需在各自范围内；打断语支持 1–20 句、单句不超过 80 字（总长不超过 1600 字）。",
     group_participation_configuration: "群聊参与设置未通过校验，请核对概率、时间窗与打断语格式。",
     group_participation_settings: "群聊参与设置未通过校验，请核对各项开关与数值范围。",
     group_behavior_command_invalid: "群聊互动习惯操作参数无效，请刷新列表后重试。",
@@ -235,7 +315,21 @@ window.CompanionWorkbench = (() => {
 
   const e = value => String(value ?? "").replace(/[&<>"']/g, c =>
     ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
-  const error = (code, confirmed = false) => Object.assign(new Error(code), {code, confirmed});
+  const error = (code, confirmed = false, reason = "") => Object.assign(new Error(code), {
+    code, confirmed, reason: typeof reason === "string" ? reason : "",
+  });
+  const REQUEST_INVALID_REASONS = {
+    "configuration request is too large": "单次提交的配置内容超出上限（角色档案 96 KB，其他分区 32 KB）。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 96 KB limit": "角色档案单次提交超过 96 KB 上限。草稿已保留，请精简长文本或重新选择头像后再重试。",
+    "configuration request exceeds 32 KB limit": "单次提交的配置内容超过 32 KB 上限。草稿已保留，请精简内容后再重试。",
+    "unexpected configuration query": "配置查询参数格式有误，请刷新页面后重试。",
+    "unknown configuration section": "当前接口不支持该配置分组，请刷新页面后重试。",
+    "setup uses the confirmed administrator window": "引导向导固定编辑已确认的核心管理员窗口，请刷新向导后重试。",
+    "unexpected or missing configuration fields": "配置请求缺少必要字段，请刷新页面后再保存。",
+    "provide a stable operation key, edit token and explicit changes": "配置版本令牌或变更内容无效，请重新读取配置后再保存。",
+    "duplicate field": "配置请求中存在重复字段，请刷新页面后重试。",
+    "nonfinite value": "配置数值包含非法非有限值，请核对数字输入后再保存。",
+  };
   function relative(path) {
     if (typeof path !== "string" || !path.startsWith(PREFIX)) throw error("invalid_response");
     const route = path.slice(PREFIX.length);
@@ -257,9 +351,16 @@ window.CompanionWorkbench = (() => {
     && ["ok", "error"].includes(value.status)
     && Object.keys(value).every(name => ENVELOPE_KEYS.has(name))
     && (value.status === "error" || hasOwn(value, "data"));
-  const localized = (problem, fallback) => errors[problem?.code]
-    || (isCode(problem?.message) ? errors[problem.message] : problem?.message)
-    || fallback;
+  const localized = (problem, fallback) => {
+    const code = problem?.code || (isCode(problem?.message) ? problem.message : "");
+    if (code === "configuration_request_invalid") {
+      const reason = typeof problem?.reason === "string" ? problem.reason.trim() : "";
+      if (reason && REQUEST_INVALID_REASONS[reason]) return REQUEST_INVALID_REASONS[reason];
+    }
+    return errors[problem?.code]
+      || (isCode(problem?.message) ? errors[problem.message] : problem?.message)
+      || fallback;
+  };
   /* 服务端的明确回绝与「结果未知」必须分开处理：
      - 明确回绝：待核对请求必须结束，否则一次校验失败就把编辑器永久锁死；
      - 结果未知：请求可能已落库，继续沿用同一个操作标识核对，不能重发新请求。
@@ -280,6 +381,16 @@ window.CompanionWorkbench = (() => {
     || (code ? `保存没有通过（错误码：${code}），草稿已保留，请按提示调整后再试。`
       : "保存没有通过，草稿已保留，请按提示调整后再试。");
   const icon = name => `<i data-lucide="${name}" aria-hidden="true"></i>`;
+  const hydrateLucide = scope => {
+    if (typeof window.lucide?.createIcons !== "function" || !scope?.querySelectorAll) return;
+    const nodes = [...scope.querySelectorAll("[data-lucide]:not(svg)")];
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  };
   let instanceSequence = 0;
   /* Short-lived stale-while-revalidate cache for workbench reads.  Page
      navigation often remounts the same configuration section; painting the
@@ -287,16 +398,73 @@ window.CompanionWorkbench = (() => {
      the background refresh still reconciles the edit token. */
   const READ_CACHE = new Map();
   const READ_CACHE_MS = 15000;
+  const IN_FLIGHT_GETS = new Map();
+  let getCacheEpoch = 0;
+  const stableQueryKey = value => {
+    if (value == null) return "";
+    if (typeof value !== "object") return String(value);
+    if (Array.isArray(value)) return "[" + value.map(stableQueryKey).join(",") + "]";
+    const keys = Object.keys(value).filter(k => value[k] !== undefined).sort();
+    return "{" + keys.map(k => JSON.stringify(k) + ":" + stableQueryKey(value[k])).join(",") + "}";
+  };
+  const clonePayload = payload => {
+    if (payload == null || typeof payload !== "object") return payload;
+    try { return JSON.parse(JSON.stringify(payload)); } catch (_) { return payload; }
+  };
+  const currentProductEpoch = () => Number(window.CompanionProduct?.getMutationEpoch?.() || 0);
   const readCache = key => {
     const item = READ_CACHE.get(key);
-    if (!item || Date.now() - item.at > READ_CACHE_MS) { READ_CACHE.delete(key); return null; }
-    return JSON.parse(JSON.stringify(item.payload));
+    if (!item || Date.now() - item.at > READ_CACHE_MS || item.epoch !== currentProductEpoch()) {
+      READ_CACHE.delete(key);
+      return null;
+    }
+    return clonePayload(item.payload);
   };
   const writeCache = (key, payload) => {
     if (READ_CACHE.size > 256) READ_CACHE.clear();
-    try { READ_CACHE.set(key, {at: Date.now(), payload: JSON.parse(JSON.stringify(payload))}); } catch {}
+    try {
+      READ_CACHE.set(key, {at: Date.now(), epoch: currentProductEpoch(), payload: clonePayload(payload)});
+    } catch {}
   };
-  const clearReadCache = () => READ_CACHE.clear();
+  const clearReadCache = (groupFilter = "") => {
+    getCacheEpoch += 1;
+    const filter = String(groupFilter || "").trim();
+    if (!filter) {
+      READ_CACHE.clear();
+      IN_FLIGHT_GETS.clear();
+      return;
+    }
+    const token = JSON.stringify(filter);
+    for (const k of [...READ_CACHE.keys()]) {
+      if (k.includes(token) || k.includes(filter)) READ_CACHE.delete(k);
+    }
+    for (const k of [...IN_FLIGHT_GETS.keys()]) {
+      if (k.includes(token) || k.includes(filter)) IN_FLIGHT_GETS.delete(k);
+    }
+  };
+  const localDedupGet = (cacheKey, fetcher, {bypassCache = false, dedupOnly = false} = {}) => {
+    if (bypassCache) {
+      try { return Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    }
+    if (!dedupOnly) {
+      const cached = readCache(cacheKey);
+      if (cached) return Promise.resolve(cached);
+    }
+    if (IN_FLIGHT_GETS.has(cacheKey)) return IN_FLIGHT_GETS.get(cacheKey).then(clonePayload);
+    const epochAtStart = getCacheEpoch;
+    let raw;
+    try { raw = Promise.resolve(fetcher()); } catch (err) { return Promise.reject(err); }
+    const shared = raw.then(value => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      if (epochAtStart === getCacheEpoch) writeCache(cacheKey, value);
+      return value;
+    }, err => {
+      if (IN_FLIGHT_GETS.get(cacheKey) === shared) IN_FLIGHT_GETS.delete(cacheKey);
+      throw err;
+    });
+    IN_FLIGHT_GETS.set(cacheKey, shared);
+    return shared.then(clonePayload);
+  };
 
   /* === 字段契约：把后端 FieldDefinition 收敛成渲染所需的最小形状 === */
   function contract(name, definition, choices = null) {
@@ -360,8 +528,79 @@ window.CompanionWorkbench = (() => {
       return pairs.every(Boolean) ? pairs : null;
     } catch { return null; }
   };
+  const parseRepeatImageGallery = value => {
+    if (Array.isArray(value)) {
+      return value.filter(item => item && typeof item === "object" && typeof item.path === "string" && item.path.trim())
+        .map((item, idx) => ({
+          id: String(item.id || `img-${idx}`).trim(),
+          path: String(item.path).trim(),
+          source: ["upload", "sticker", "manual"].includes(item.source) ? item.source : "upload",
+          label: typeof item.label === "string" ? item.label.slice(0, 60) : "",
+        }));
+    }
+    const text = String(value ?? "").trim();
+    if (!text || text === "[]") return [];
+    try {
+      const parsed = JSON.parse(text);
+      return Array.isArray(parsed) ? parseRepeatImageGallery(parsed) : [];
+    } catch {
+      return [];
+    }
+  };
+  const serializeRepeatImageGallery = items => JSON.stringify(
+    (Array.isArray(items) ? items : []).map(item => ({
+      id: String(item.id || "").trim(),
+      path: String(item.path || "").trim(),
+      source: ["upload", "sticker", "manual"].includes(item.source) ? item.source : "upload",
+      label: typeof item.label === "string" ? item.label.trim().slice(0, 60) : "",
+    })).filter(item => item.id && item.path)
+  );
+  const matchesVisibleWhenRule = (visibleWhen, draft) => {
+    if (!visibleWhen) return true;
+    if (typeof visibleWhen === "function") {
+      try { return Boolean(visibleWhen(draft)); } catch { return true; }
+    }
+    return Object.entries(visibleWhen).every(([field, expected]) => {
+      if (expected === "__has_repeat_interrupt_image__") {
+        return parseRepeatImageGallery(draft?.group_repeat_interrupt_images).length > 0
+          || (typeof draft?.group_repeat_interrupt_image_path === "string"
+              && draft.group_repeat_interrupt_image_path.trim().length > 0);
+      }
+      return Array.isArray(expected)
+        ? expected.includes(draft?.[field])
+        : draft?.[field] === expected;
+    });
+  };
   const COMPONENT_ORDER = ["voice", "at", "text", "face", "image"];
   const COMPONENT_LABELS = {voice: "语音", at: "@ 提及", text: "文字", face: "平台表情", image: "图片"};
+  /* 有序 TTS 备用链：与后端 voice_reply.parse_tts_provider_chain 共用同一分隔符集，
+     保持原始纯文本字符串存储（空串或逗号分隔 ID），向后 100% 兼容。 */
+  const TTS_FALLBACK_SPLIT = /[,，;；\r\n]+/;
+  const parseTtsFallbackList = (value, maxItems = null) => {
+    const rawItems = Array.isArray(value)
+      ? value.filter(item => typeof item === "string")
+      : String(value ?? "").split(TTS_FALLBACK_SPLIT);
+    const seen = new Set();
+    const ordered = [];
+    for (const item of rawItems) {
+      const id = item.trim();
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      ordered.push(id);
+      if (maxItems != null && ordered.length >= maxItems) break;
+    }
+    return ordered;
+  };
+  const formatTtsFallbackList = ids => (Array.isArray(ids) && ids.length ? ids.join(", ") : "");
+  const ttsFallbackCatalog = (item, status) => {
+    const raw = typeof item?.catalog === "function" ? (item.catalog(status) || {}) : {};
+    const entries = {};
+    for (const [key, label] of Object.entries(raw)) {
+      if (!key) continue;
+      entries[key] = typeof label === "string" && label.trim() ? label.trim() : key;
+    }
+    return entries;
+  };
   const visibleToken = value => value === "\n" ? "换行" : value === "\t" ? "制表符"
     : value === " " ? "空格" : value;
   const wordLabel = value => {
@@ -574,7 +813,9 @@ window.CompanionWorkbench = (() => {
       ? (parseReplacementList(value) || []).map(pair => `${visibleToken(pair.from)} → ${visibleToken(pair.to) || "删除"}`).join("、") || "（空）"
       : item.input === "order-list"
         ? (parseStringList(value) || []).map(kind => COMPONENT_LABELS[kind] || kind).join(" → ") || "自然顺序"
-        : item.choices ? choiceText(item, value) : value;
+        : item.input === "tts-fallback-list"
+          ? (parseTtsFallbackList(value).join(" → ") || "未设置")
+          : item.choices ? choiceText(item, value) : value;
 
   /* 下拉的选项键是字符串，而字段本身可能是整数；比较与写回都要先归一。 */
   const choiceKey = (item, value) => (item.choices ? String(value) : value);
@@ -617,6 +858,46 @@ window.CompanionWorkbench = (() => {
       return Boolean(order && order.length <= COMPONENT_ORDER.length
         && order.every(kind => COMPONENT_ORDER.includes(kind))
         && new Set(order).size === order.length);
+    }
+    if (item.input === "tts-fallback-list") {
+      if (typeof value !== "string") return false;
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems || 5;
+      const maxChars = item.maximumChars ?? policy.maxChars ?? 512;
+      if (Array.from(value).length > maxChars) return false;
+      const rawParts = value.split(TTS_FALLBACK_SPLIT).map(part => part.trim()).filter(Boolean);
+      return rawParts.length <= maxItems && new Set(rawParts).size === rawParts.length;
+    }
+    if (item.input === "quotes" && item.listPolicy) {
+      if (typeof value !== "string") return false;
+      const policy = item.listPolicy;
+      const lines = parseQuoteLines(value).map(line => line.trim()).filter(Boolean);
+      if (policy.minItems != null && lines.length < policy.minItems) return false;
+      if (policy.maxItems != null && lines.length > policy.maxItems) return false;
+      if (policy.lineMaxChars != null && lines.some(line => Array.from(line).length > policy.lineMaxChars)) return false;
+    }
+    if (item.input === "repeat-image-gallery") {
+      if (typeof value !== "string") return false;
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems ?? 10;
+      const labelMax = policy.labelMaxChars ?? 60;
+      const trimmed = value.trim();
+      if (!trimmed || trimmed === "[]") return true;
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (!Array.isArray(parsed) || parsed.length > maxItems) return false;
+        const ids = new Set();
+        for (const entry of parsed) {
+          if (!entry || typeof entry !== "object" || typeof entry.id !== "string" || !entry.id.trim()) return false;
+          if (ids.has(entry.id)) return false;
+          ids.add(entry.id);
+          if (typeof entry.path !== "string" || !entry.path.trim()) return false;
+          if (entry.label != null && (typeof entry.label !== "string" || Array.from(entry.label).length > labelMax)) return false;
+        }
+        return true;
+      } catch {
+        return false;
+      }
     }
     /* 有档位的字段只接受档位内的值；数字字段的草稿已是数字，比较前先归一成字符串。 */
     if (item.choices) return Object.hasOwn(item.choices, String(value));
@@ -848,6 +1129,71 @@ window.CompanionWorkbench = (() => {
         + (rows.join("") || `<div class="wb-empty-list">暂无当前角色已绑定的私聊对象</div>`)
         + `<span class="wb-source-count">已选 ${selectedSet.size} 项</span></div>`;
     }
+    if (item.kind === "text" && item.input === "tts-fallback-list") {
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems || 5;
+      const ids = parseTtsFallbackList(value, maxItems);
+      const catalog = ttsFallbackCatalog(item, state.status);
+      const catalogEntries = Object.entries(catalog);
+      const selectedSet = new Set(ids);
+      const atLimit = ids.length >= maxItems;
+      const manualOpen = Boolean(state.ttsManualOpen?.has?.(item.name));
+      const feedback = typeof state.ttsFeedback?.[item.name] === "string" ? state.ttsFeedback[item.name] : "";
+      const emptyText = policy.emptyText || "暂未配置备用模型，主引擎失败时将直接退回文字";
+      const rows = ids.map((id, index) => {
+        const known = Object.hasOwn(catalog, id);
+        const displayLabel = known ? catalog[id] : id;
+        const showSubtitle = known && displayLabel !== id;
+        const canDrag = !locked && ids.length > 1;
+        return `<li class="wb-tts-fb-row${known ? "" : " is-missing"}" data-wb-tts-fb-item="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" data-wb-tts-fb-id="${e(id)}" draggable="${canDrag ? "true" : "false"}">`
+          + `<span class="wb-tts-fb-handle${canDrag ? "" : " is-static"}" aria-hidden="true" title="${canDrag ? "拖拽调整顺序" : ""}">${icon("grip-vertical")}</span>`
+          + `<span class="wb-tts-fb-rank" aria-hidden="true">${index + 1}</span>`
+          + `<span class="wb-tts-fb-copy"><span class="wb-tts-fb-title-row">`
+          + `<strong class="wb-tts-fb-name" title="${e(displayLabel)}">${e(displayLabel)}</strong>`
+          + (known ? "" : `<span class="wb-tts-fb-badge is-missing">未在当前 TTS 列表</span>`)
+          + `</span>`
+          + (showSubtitle ? `<code class="wb-tts-fb-id" title="${e(id)}">${e(id)}</code>` : "")
+          + `</span>`
+          + `<span class="wb-tts-fb-ops">`
+          + `<button type="button" class="wb-tts-fb-op" data-wb-tts-fb-move="up" data-wb-tts-fb-field="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" aria-label="上移 ${e(displayLabel)}" title="上移"${locked || index === 0 ? " disabled" : ""}>${icon("chevron-up")}</button>`
+          + `<button type="button" class="wb-tts-fb-op" data-wb-tts-fb-move="down" data-wb-tts-fb-field="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" aria-label="下移 ${e(displayLabel)}" title="下移"${locked || index === ids.length - 1 ? " disabled" : ""}>${icon("chevron-down")}</button>`
+          + `<button type="button" class="wb-tts-fb-op is-remove" data-wb-tts-fb-remove="${e(item.name)}"`
+          + ` data-wb-tts-fb-index="${index}" aria-label="移除 ${e(displayLabel)}" title="移除"${dis}>${icon("x")}</button>`
+          + `</span></li>`;
+      }).join("");
+      const selectPlaceholder = atLimit
+        ? `已达上限（${maxItems} / ${maxItems}）`
+        : catalogEntries.length ? "＋ 添加备用 TTS 扩展…" : "当前暂无可选 TTS 扩展";
+      const selectOptions = catalogEntries.map(([pid, label]) => {
+        const added = selectedSet.has(pid);
+        return `<option value="${e(pid)}"${added ? " disabled" : ""}>${e(added ? `${label}（已添加）` : label)}</option>`;
+      }).join("");
+      const selectDisabled = locked || atLimit || !catalogEntries.length ? " disabled" : "";
+      const listMarkup = ids.length
+        ? `<ol class="wb-tts-fb-list" data-wb-tts-fb-list="${e(item.name)}" aria-label="${e(item.label || item.name)}优先级顺序">${rows}</ol>`
+        : `<div class="wb-tts-fb-empty" data-wb-tts-fb-empty="${e(item.name)}">${e(emptyText)}</div>`;
+      return `<div class="wb-tts-fallback" data-wb-tts-fallback="${e(item.name)}" data-wb-max="${maxItems}">`
+        + `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
+        + listMarkup
+        + `<div class="wb-tts-fb-bar">`
+        + `<select class="wb-tts-fb-select" data-wb-tts-fb-select="${e(item.name)}" aria-label="添加${e(item.label || "备用 TTS 扩展")}"${selectDisabled}>`
+        + `<option value="">${e(selectPlaceholder)}</option>${selectOptions}</select>`
+        + `<span class="wb-tts-fb-count${atLimit ? " is-full" : ""}" data-wb-tts-fb-count="${e(item.name)}">${ids.length} / ${maxItems}</span>`
+        + `<button type="button" class="wb-tts-fb-manual-toggle${manualOpen ? " is-open" : ""}" data-wb-tts-fb-manual-toggle="${e(item.name)}" aria-expanded="${manualOpen}"${dis}>`
+        + `${icon("pencil-line")}<span>手动输入 ID</span></button>`
+        + `</div>`
+        + `<div class="wb-tts-fb-manual" data-wb-tts-fb-manual="${e(item.name)}"${manualOpen ? "" : " hidden"}>`
+        + `<input type="text" class="wb-tts-fb-manual-input" data-wb-tts-fb-manual-input="${e(item.name)}"`
+        + ` placeholder="输入或粘贴 TTS 扩展 ID（支持逗号 / 换行分隔）" aria-label="手动输入${e(item.label || "备用 TTS 扩展")} ID"${locked || atLimit ? " disabled" : ""}>`
+        + `<button type="button" class="wb-keyword-add wb-tts-fb-manual-add" data-wb-tts-fb-manual-add="${e(item.name)}"${locked || atLimit ? " disabled" : ""}>`
+        + `${icon("plus")}<span>添加</span></button>`
+        + `</div>`
+        + (feedback ? `<p class="wb-tts-fb-feedback" data-wb-tts-fb-feedback="${e(item.name)}" role="status" aria-live="polite">${e(feedback)}</p>` : "")
+        + `</div>`;
+    }
     if (item.catalog) {
       /* 选项在读取之后才知道（如 TTS 扩展目录），所以由分区声明一个
          取选项的函数；当前值不在目录里时补一条标注，避免选择被静默改写。 */
@@ -1059,21 +1405,117 @@ window.CompanionWorkbench = (() => {
     }
     /* 台词气泡：口吻示例一句一行；每一句都是发给模型的样本。 */
     if (item.kind === "text" && item.input === "quotes") {
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems ?? null;
+      const lineMaxChars = policy.lineMaxChars ?? null;
+      const lineMaxAttr = lineMaxChars != null ? ` maxlength="${e(lineMaxChars)}"` : "";
       const lines = parseQuoteLines(value).map(line => line.trim()).filter(Boolean);
       const count = Array.from(String(value ?? "")).length;
+      const atMax = maxItems != null && lines.length >= maxItems;
       const bubbles = lines.map((line, index) =>
         `<div class="wb-quote" data-wb-quote><span class="wb-quote-no" aria-hidden="true">${index + 1}</span>`
-        + `<textarea data-wb-quote-line="${e(item.name)}" rows="1" aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"${dis}>${e(line)}</textarea>`
+        + `<textarea data-wb-quote-line="${e(item.name)}" rows="1"${lineMaxAttr} aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"${dis}>${e(line)}</textarea>`
         + `<button type="button" class="wb-quote-remove" data-wb-quote-remove="${e(item.name)}"`
         + ` data-wb-quote-index="${index}" aria-label="删除第 ${index + 1} 句" title="删除这句"${dis}>${icon("x")}</button></div>`).join("");
       return `<div class="wb-quotes" data-wb-quotes="${e(item.name)}">`
         + `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
-        + `<div class="wb-quote-list">${bubbles || `<span class="wb-empty-list">还没有示例；新增一句试试。</span>`}</div>`
-        + `<div class="wb-quote-tools"><button type="button" class="wb-keyword-add" data-wb-quote-add="${e(item.name)}"${dis}>`
+        + `<div class="wb-quote-list">${bubbles || `<span class="wb-empty-list">还没有句子；新增一句试试。</span>`}</div>`
+        + `<div class="wb-quote-tools"><button type="button" class="wb-keyword-add" data-wb-quote-add="${e(item.name)}"${dis || atMax ? " disabled" : ""}>`
         + icon("plus") + "<span>新增一句</span></button>"
-        + (item.maximumChars != null
-          ? `<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span>` : "")
+        + (maxItems != null || item.maximumChars != null
+          ? `<span class="wb-quote-meta">`
+            + (maxItems != null
+              ? `<span class="wb-text-length${lines.length > maxItems ? " is-over-limit" : ""}" data-wb-quote-count="${e(item.name)}">${lines.length} / ${e(maxItems)} 句</span>` : "")
+            + (item.maximumChars != null
+              ? `<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span>` : "")
+            + `</span>` : "")
         + `</div></div>`;
+    }
+    if (item.kind === "text" && item.input === "repeat-image-gallery") {
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems ?? 10;
+      const labelMax = policy.labelMaxChars ?? 60;
+      const entries = parseRepeatImageGallery(value);
+      const previews = state.repeatGalleryPreviews || {};
+      const atMax = entries.length >= maxItems;
+      const busy = Boolean(state.repeatGalleryBusy);
+      const pickerOpen = Boolean(state.repeatStickerPickerOpen?.[item.name]);
+      const stickerState = state.repeatStickerState?.[item.name] || {loading: false, loaded: false, items: [], error: ""};
+      const statusMsg = state.repeatGalleryMessage?.[item.name] || "";
+      const statusErr = Boolean(state.repeatGalleryError?.[item.name]);
+      const sourceLabels = {upload: "上传", sticker: "表情库", manual: "本机"};
+      const cards = entries.map((entry, index) => {
+        const preview = previews[entry.id] || previews[entry.path] || "";
+        const srcTag = sourceLabels[entry.source] || "图片";
+        const thumb = preview
+          ? `<img src="${e(preview)}" alt="${e(entry.label || `打断图 ${index + 1}`)}" loading="lazy">`
+          : `<span class="wb-gallery-placeholder" aria-hidden="true">${icon("image")}<span>已配置</span></span>`;
+        return `<div class="wb-gallery-card" data-wb-gallery-item="${e(entry.id)}">`
+          + `<div class="wb-gallery-thumb">${thumb}`
+          + `<span class="wb-gallery-source-pill">${e(srcTag)}</span>`
+          + `<button type="button" class="wb-gallery-remove" data-wb-gallery-remove="${e(item.name)}"`
+          + ` data-wb-gallery-index="${index}" aria-label="移除第 ${index + 1} 张打断图" title="移除"${dis || busy ? " disabled" : ""}>${icon("x")}</button></div>`
+          + `<input type="text" class="wb-gallery-label" maxlength="${e(labelMax)}" value="${e(entry.label || "")}"`
+          + ` placeholder="备注标签" aria-label="第 ${index + 1} 张打断图适用备注"`
+          + ` data-wb-gallery-label="${e(item.name)}" data-wb-gallery-index="${index}"${dis ? " disabled" : ""}>`
+          + `</div>`;
+      }).join("");
+      const existingIds = new Set(entries.map(entry => entry.id));
+      const existingPaths = new Set(entries.map(entry => entry.path));
+      let pickerBody = "";
+      if (pickerOpen) {
+        if (stickerState.loading) {
+          pickerBody = `<p class="wb-sticker-empty">正在读取当前角色表情包库…</p>`;
+        } else if (stickerState.error) {
+          pickerBody = `<p class="wb-sticker-empty is-error">${e(stickerState.error)}</p>`;
+        } else if (!stickerState.items.length) {
+          pickerBody = `<p class="wb-sticker-empty">当前角色表情包库暂无可用表情，可先直接点击「上传图片」。</p>`;
+        } else {
+          pickerBody = `<div class="wb-sticker-grid">${stickerState.items.map((st, idx) => {
+            const added = existingIds.has(st.id) || existingPaths.has(st.path);
+            const stThumb = st.preview_url
+              ? `<img src="${e(st.preview_url)}" alt="${e(st.label || `表情 ${idx + 1}`)}" loading="lazy">`
+              : `<span class="wb-gallery-placeholder" aria-hidden="true">${icon("smile")}</span>`;
+            return `<button type="button" class="wb-sticker-tile${added ? " is-selected" : ""}"`
+              + ` data-wb-gallery-sticker-pick="${e(item.name)}" data-wb-sticker-index="${idx}"`
+              + ` aria-pressed="${added ? "true" : "false"}"${dis || added || atMax ? " disabled" : ""}>`
+              + `<span class="wb-sticker-thumb">${stThumb}${added ? `<span class="wb-sticker-check">${icon("check")}已选</span>` : ""}</span>`
+              + `<span class="wb-sticker-caption">${e(st.label || "未命名表情")}</span></button>`;
+          }).join("")}</div>`;
+        }
+      }
+      return `<div class="wb-gallery" data-wb-gallery="${e(item.name)}">`
+        + `<input type="hidden" data-wb-field="${e(item.name)}" value="${e(value)}">`
+        + `<input type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden data-wb-gallery-file="${e(item.name)}"${dis || busy || atMax ? " disabled" : ""}>`
+        + `<div class="wb-gallery-bar">`
+        + `<div class="wb-gallery-actions">`
+        + `<button type="button" class="wb-gallery-btn is-primary" data-wb-gallery-upload="${e(item.name)}"${dis || busy || atMax ? " disabled" : ""}>`
+        + `${icon("upload")}<span>${busy ? "上传中…" : "上传图片"}</span></button>`
+        + `<button type="button" class="wb-gallery-btn${pickerOpen ? " is-active" : ""}" data-wb-gallery-sticker-toggle="${e(item.name)}"`
+        + ` aria-expanded="${pickerOpen ? "true" : "false"}"${dis ? " disabled" : ""}>`
+        + `${icon("smile-plus")}<span>从表情包库挑选</span></button>`
+        + `</div>`
+        + `<span class="wb-text-length${entries.length > maxItems ? " is-over-limit" : ""}" data-wb-gallery-count="${e(item.name)}">${entries.length} / ${e(maxItems)} 张</span>`
+        + `</div>`
+        + (statusMsg ? `<p class="wb-gallery-status${statusErr ? " is-error" : ""}" role="status">${e(statusMsg)}</p>` : "")
+        + (entries.length
+          ? `<div class="wb-gallery-grid" role="list" aria-label="已配置的打断复读图片">${cards}</div>`
+          : `<div class="wb-gallery-empty">${icon("images")}<span>暂未添加打断图；点击「上传图片」或「从表情包库挑选」（最多 ${e(maxItems)} 张）。</span></div>`)
+        + `<div class="wb-sticker-picker" data-wb-sticker-picker="${e(item.name)}"${pickerOpen ? "" : " hidden"}>`
+        + `<div class="wb-sticker-picker-head"><strong>角色表情包库（点击一键加入，不重复上传）</strong>`
+        + `<button type="button" class="wb-sticker-close" data-wb-gallery-sticker-toggle="${e(item.name)}" aria-label="收起表情包库">${icon("x")}<span>收起</span></button></div>`
+        + pickerBody
+        + `</div>`
+        + `</div>`;
+    }
+    if (item.kind === "text" && item.input === "legacy-path-fold") {
+      const hasLegacy = typeof value === "string" && value.trim().length > 0;
+      const isOpen = hasLegacy || Boolean(state.collapsibleOpen?.[`legacy_${item.name}`]);
+      return `<details class="wb-legacy-path-fold" data-wb-legacy-fold="${e(item.name)}"${isOpen ? " open" : ""}>`
+        + `<summary>${icon("folder-open")}<span>手动填写本机路径（兼容旧配置）</span>${hasLegacy ? `<span class="wb-legacy-badge">已填写</span>` : ""}</summary>`
+        + `<div class="wb-legacy-path-body">`
+        + `<input type="text" data-wb-field="${e(item.name)}" value="${e(value)}" placeholder="留空即可；或填写 AstrBot 本机图片完整路径"${dis}>`
+        + `</div></details>`;
     }
     if (item.kind === "text") {
       /* 记忆分区的整理时刻与时区是两个「文本」字段，但 textarea 既难读也难填：
@@ -1094,10 +1536,12 @@ window.CompanionWorkbench = (() => {
       }
       const rows = item.rows || 3;
       const autogrow = container?.presentation === "journal" ? ` data-wb-autogrow="area"` : "";
-      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow} rows="${rows}"${dis}>${e(value)}</textarea>`;
-      if (item.maximumChars == null) return textarea;
+      const placeholder = item.placeholder ? ` placeholder="${e(item.placeholder)}"` : "";
+      const textarea = `<textarea data-wb-field="${e(item.name)}"${autogrow}${placeholder} rows="${rows}"${dis}>${e(value)}</textarea>`;
+      const counterLimit = item.maximumChars ?? item.softMaxChars;
+      if (counterLimit == null) return textarea;
       const count = Array.from(String(value ?? "")).length;
-      return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > item.maximumChars ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(item.maximumChars)} 字</span></div>`;
+      return `<div class="wb-textarea-wrap">${textarea}<span class="wb-text-length${count > counterLimit ? " is-over-limit" : ""}" data-wb-counter="${e(item.name)}">${count} / ${e(counterLimit)} 字</span></div>`;
     }
     const formatBoundDisplay = bound => {
       if (typeof bound !== "number" || !Number.isFinite(bound)) return String(bound ?? "");
@@ -1117,7 +1561,8 @@ window.CompanionWorkbench = (() => {
     /* 0–1 的概率在界面上按百分数编辑：步长与上下界也必须换算，
        否则输入框写着 100%，下面却提示 0–1、每次只能加减 0.01。 */
     const percent = item.kind === "float" && item.maximum === 1 && item.minimum === 0;
-    const step = percent ? "1" : item.kind === "int" ? "1" : String(1 / Math.pow(10, item.decimals));
+    const step = item.step != null ? String(item.step)
+      : percent ? "1" : item.kind === "int" ? "1" : String(1 / Math.pow(10, item.decimals));
     const minRaw = toDisplay(item, item.minimum);
     const maxRaw = toDisplay(item, item.maximum);
     const minShown = percent ? minRaw : formatBoundDisplay(item.minimum);
@@ -1127,15 +1572,33 @@ window.CompanionWorkbench = (() => {
       ? ` title="允许范围：${e(exactRange)}"` : "";
     const bounds = item.hasBounds
       ? `<span class="wb-range"${rangeTitle}>${e(minShown)} – ${e(maxShown)}${percent ? "%" : ""}</span>` : "";
-    const unit = percent ? " %" : "";
+    const unit = percent ? "%" : (item.unit || "");
+    if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false) {
+      const numericVal = Number(value);
+      const isUnlimited = numericVal === -1;
+      const allowZero = item.quotaAllowZero !== false;
+      const isDisabledVal = allowZero && numericVal === 0;
+      const isCustom = !isUnlimited && !isDisabledVal;
+      return `<div class="wb-quota-control" data-wb-quota-control="${e(item.name)}">`
+        + `<div class="wb-quota-chips" role="group" aria-label="${e(item.label || item.name)}快捷预设">`
+        + `<button type="button" class="wb-quota-chip${isUnlimited ? " is-active" : ""}" data-wb-quota-preset="-1" data-wb-quota-field="${e(item.name)}" aria-pressed="${isUnlimited}"${dis}>∞ 不限</button>`
+        + (allowZero ? `<button type="button" class="wb-quota-chip${isDisabledVal ? " is-active" : ""}" data-wb-quota-preset="0" data-wb-quota-field="${e(item.name)}" aria-pressed="${isDisabledVal}"${dis}>禁止</button>` : "")
+        + `<button type="button" class="wb-quota-chip${isCustom ? " is-active" : ""}" data-wb-quota-preset="custom" data-wb-quota-field="${e(item.name)}" aria-pressed="${isCustom}"${dis}>自定义</button>`
+        + `</div>`
+        + `<span class="wb-number wb-quota-input${isCustom ? " is-custom" : " is-preset"}">`
+        + `<input type="number" data-wb-field="${e(item.name)}" min="${e(minRaw)}" max="${e(maxRaw)}" step="${e(step)}" value="${shown}"${isCustom ? "" : ' tabindex="-1" aria-hidden="true"'} aria-label="${e(item.label || item.name)}自定义数值"${dis}>`
+        + (unit && isCustom ? `<span class="wb-unit">${e(unit)}</span>` : "")
+        + `${isCustom ? bounds : ""}</span></div>`;
+    }
     return `<span class="wb-number"><input type="number" data-wb-field="${e(item.name)}"`
       + ` min="${e(minRaw)}" max="${e(maxRaw)}"`
-      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${unit.trim()}</span>` : ""}${bounds}</span>`;
+      + ` step="${e(step)}" value="${shown}"${dis}>${unit ? `<span class="wb-unit">${e(unit)}</span>` : ""}${bounds}</span>`;
   }
 
   function isWideFieldItem(item) {
     if (!item || item.kind === "bool" || item.segmented) return false;
     if (item.choices && item.input !== "chips") return false;
+    if (item.catalog && !["source-checklist", "identity-checklist", "tts-fallback-list"].includes(item.input)) return false;
     if (item.kind !== "text") return false;
     if (item.input === "time" || item.input === "line") return false;
     if (item.input === "chips" && item.chipOptions?.mode !== "multi") return false;
@@ -1232,7 +1695,35 @@ window.CompanionWorkbench = (() => {
     return "";
   }
 
-  function fieldMarkup(state, container, name, spanClass = "") {
+  function glossaryMarkup(state, name) {
+    const entry = window.CompanionGlossary?.glossaryOf?.(name);
+    if (!entry) return "";
+    const open = Boolean(state.openGlossaries?.has?.(name));
+    const popId = `${state.instanceId}-gloss-${name}`;
+    return `<button type="button" class="wb-glossary-btn${open ? " is-open" : ""}" data-wb-glossary-btn="${e(name)}" aria-expanded="${open}" aria-controls="${e(popId)}" title="查看通俗说明">?</button>`
+      + (open
+        ? `<div class="wb-glossary-card" id="${e(popId)}" role="region" aria-label="参数通俗说明">`
+          + `<div><strong>这是什么：</strong><span>${e(entry.what)}</span></div>`
+          + `<div><strong>推荐默认值：</strong><span>${e(entry.rec)}</span></div>`
+          + `<div><strong>什么时候需要改：</strong><span>${e(entry.when)}</span></div>`
+          + `</div>`
+        : "");
+  }
+
+  function resolvePausedMeta(item, draft) {
+    const rule = item?.pausedWhen;
+    if (!rule || typeof rule !== "object") return null;
+    const matches = Object.entries(rule)
+      .filter(([key]) => key !== "note" && key !== "badge")
+      .every(([field, expected]) => draft?.[field] === expected);
+    if (!matches) return null;
+    return {
+      badge: rule.badge || "同频暂停生效",
+      note: rule.note || "",
+    };
+  }
+
+  function fieldMarkup(state, container, name, spanClass = "", tierBadge = "") {
     const item = container.fields[name];
     if (!item) return "";
     const value = state.draft[name];
@@ -1241,22 +1732,29 @@ window.CompanionWorkbench = (() => {
     const writeLayer = item.writeLayer || container.writeLayer;
     const windowOverridden = provenance.explicit === true && provenance.layer === "window"
       && writeLayer === "window" && container.layers.length > 1;
+    const layerOverridden = provenance.explicit === true && provenance.layer === writeLayer
+      && container.layers.length > 1;
     const layerEditable = !item.editable.length || item.editable.includes(writeLayer);
-    const locked = state.locked() || !layerEditable;
+    const pausedMeta = resolvePausedMeta(item, state.draft);
+    const locked = state.locked() || !layerEditable || Boolean(pausedMeta);
     const label = e(item.label || name);
     const provBadge = provenanceBadgeMarkup(state, name, item, state.status?.provenance, container);
+    const pausedBadge = pausedMeta
+      ? `<span class="wb-prov-badge is-paused" data-wb-policy-paused-badge>${e(pausedMeta.badge)}</span>` : "";
+    const glossary = glossaryMarkup(state, name);
     const reset = windowOverridden && !locked && container.resetWindowPath
       ? `<button type="button" class="wb-reset wb-reset-window" data-wb-reset-window="${e(name)}"`
         + ` title="清除本会话覆盖，立即恢复跟随角色默认">${icon("undo-2")}恢复跟随角色</button>`
       : windowOverridden && !locked && container.resettable
         ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复跟随角色</button>`
-        : inherited && !locked
+        : layerOverridden && !locked && container.resettable
           ? `<button type="button" class="wb-reset" data-wb-reset="${e(name)}">${icon("undo-2")}恢复继承</button>` : "";
     const dirty = state.base && value !== state.base[name] ? " is-dirty" : "";
-    const inheritClass = inherited ? " is-inherited" : "";
+    const inheritClass = inherited && !dirty ? " is-inherited" : "";
     const overrideClass = windowOverridden ? " is-window-override" : "";
-    const visible = !item.visibleWhen || Object.entries(item.visibleWhen)
-      .every(([field, expected]) => state.draft?.[field] === expected);
+    const pausedClass = pausedMeta ? " is-policy-paused" : "";
+    const pausedAttr = pausedMeta ? ' data-wb-policy-paused="true"' : "";
+    const visible = matchesVisibleWhenRule(item.visibleWhen, state.draft);
     /* 说明与错误各自有个 id：控件的 aria-describedby 在 paint() 之后统一挂
        （见 wireFieldDescriptions）。只写 aria-invalid 不告诉读屏「为什么无效」。 */
     const helpId = `${state.instanceId}-help-${name}`;
@@ -1266,26 +1764,32 @@ window.CompanionWorkbench = (() => {
       const html = item.note(value, state) || "";
       return `<div class="wb-field-note" data-wb-field-note="${e(item.name)}">${html}</div>`;
     };
+    const pausedNoteMarkup = pausedMeta?.note
+      ? `<p class="wb-paused-note" data-wb-paused-note="${e(name)}">${e(pausedMeta.note)}</p>` : "";
+    const fieldErr = typeof state.fieldErrors?.[name] === "string" ? state.fieldErrors[name] : "";
+    const invalidClass = fieldErr ? " is-invalid" : "";
     if (container.presentation === "policy") {
       const overridden = provenance.explicit === true && provenance.layer === writeLayer
         && container.layers.length > 1;
       const pendingReset = Array.isArray(state.resetFields) && state.resetFields.includes(name);
-      const policyReset = !locked && (overridden || pendingReset)
+      const policyReset = !locked && container.resettable && (overridden || pendingReset)
         ? `<button type="button" class="wb-reset wb-policy-reset${pendingReset ? " is-pending" : ""}" data-wb-reset="${e(name)}">${icon("undo-2")}<span>${pendingReset ? "已标记恢复继承" : "恢复继承"}</span></button>` : "";
-      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
-        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>${policyReset}</div>`
+      return `<div class="wb-field${dirty}${inheritClass}${overridden ? " is-overridden" : ""}${pendingReset ? " is-reset-pending" : ""}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${invalidClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
+        + `<div class="wb-field-main"><div class="wb-field-head"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>${policyReset}</div>`
         + (item.help ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
         + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+        + pausedNoteMarkup
         + fieldNoteMarkup(item, value, state)
-        + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div></div>`;
+        + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error>${e(fieldErr)}</p></div></div>`;
     }
-    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${spanClass}" data-wb-row="${e(name)}"${visible ? "" : " hidden"}>`
+    return `<div class="wb-field${dirty}${inheritClass}${overrideClass}${layerEditable ? "" : " is-layer-locked"}${pausedClass}${spanClass}${invalidClass}" data-wb-row="${e(name)}"${pausedAttr}${visible ? "" : " hidden"}>`
       + (container.presentation === "journal" ? "" : railMarkup(state, name, item, state.status?.provenance, container))
-      + `<div class="wb-field-main"><span class="wb-label">${label}${provBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}</span>`
+      + `<div class="wb-field-main"><span class="wb-label">${label}${tierBadge}${provBadge}${pausedBadge}${fieldScopeMarkup(state, name, item, state.status?.provenance, container)}${glossary}</span>`
       + (item.help && container.presentation !== "journal" ? `<p class="wb-help" id="${e(helpId)}" title="${e(item.help)}">${e(item.help)}</p>` : "")
       + `<div class="wb-control">${controlMarkup(item, value, locked, state, container)}</div>`
+      + pausedNoteMarkup
       + fieldNoteMarkup(item, value, state)
-      + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error></p></div>`
+      + `<p class="wb-field-error" id="${e(errorId)}" data-wb-field-error>${e(fieldErr)}</p></div>`
       + `<div class="wb-field-side">${reset}</div></div>`;
   }
 
@@ -1293,24 +1797,62 @@ window.CompanionWorkbench = (() => {
     const s = state;
     /* 分区可以把自己的字段分成若干逻辑段落（如「分段」「拟人」「语音」）。
        分组只是阅读顺序，不改变作用范围：整张卡仍然共用一个编辑令牌与一次保存。 */
-    const groups = state.visibleGroupIds
+    const rawGroups = state.visibleGroupIds
       ? container.groups.filter(group => state.visibleGroupIds.has(group.id))
       : container.groups;
-    const grouped = groups.length > 1;
     const journal = container.presentation === "journal";
     const policy = container.presentation === "policy";
+    const tiersApi = !journal ? window.CompanionConfigTiers : null;
+    const activeTier = tiersApi?.getTier?.() || "expert";
+    const tierFiltering = Boolean(tiersApi && activeTier !== "expert" && s.status);
+    const groupExpanded = tierFiltering && Boolean(tiersApi.isGroupExpanded?.(container.group));
+    const dirtyFieldSet = tierFiltering
+      ? new Set(Object.keys(container.fields).filter(name =>
+          (s.base && s.draft?.[name] !== s.base[name])
+          || Object.hasOwn(s.conflicts || {}, name)
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name))))
+      : null;
+    const groupTierResults = new Map();
+    let hiddenByTierTotal = 0;
+    const groups = tierFiltering
+      ? rawGroups.filter(group => {
+          const existing = group.fields.filter(name => container.fields[name]);
+          const filtered = tiersApi.filterFields({
+            tier: activeTier,
+            group: container.group,
+            section: group.id || "",
+            fields: existing,
+            dirtySet: dirtyFieldSet,
+            expandedGroup: groupExpanded,
+          });
+          groupTierResults.set(group, filtered);
+          hiddenByTierTotal += filtered.hiddenCount;
+          return filtered.visibleFields.length > 0;
+        })
+      : rawGroups;
+    const grouped = groups.length > 1;
     const groupMarkup = (group, index) => {
-      const names = group.fields.filter(name => container.fields[name]);
+      const tierResult = groupTierResults.get(group) || null;
+      const names = tierResult ? tierResult.visibleFields : group.fields.filter(name => container.fields[name]);
       if (!names.length) return "";
       const visibleNames = names.filter(name => {
         const item = container.fields[name];
-        return !item?.visibleWhen || Object.entries(item.visibleWhen)
-          .every(([field, expected]) => s.draft?.[field] === expected);
+        return matchesVisibleWhenRule(item?.visibleWhen, s.draft);
       });
       const {spans, gridMode} = !journal && !policy
         ? computeGroupSpans(visibleNames, container.fields)
         : {spans: new Map(), gridMode: ""};
-      let rows = names.map(name => fieldMarkup(s, container, name, spans.get(name) || "")).join("");
+      let rows = names.map(name => {
+        const detail = tierResult?.details?.get?.(name);
+        const badge = detail && (detail.pinnedByDirty || detail.penetratedBySearch)
+          ? tiersApi.renderTierBadge(detail.fieldTier, {
+              dirtyPinned: detail.pinnedByDirty,
+              penetrated: detail.penetratedBySearch,
+              compact: true,
+            })
+          : "";
+        return fieldMarkup(s, container, name, spans.get(name) || "", badge);
+      }).join("");
       if (journal && container.group === "role_profile" && group.id === "identity") {
         /* 原来这里左侧还有一块 3:4 的虚线「像位」，只画姓名首字：
            它不读头像、不可点击、对屏幕阅读器隐藏，纯粹占掉 96px 宽。
@@ -1335,6 +1877,29 @@ window.CompanionWorkbench = (() => {
         : `${heading}${groupHelp}`;
       const gridAttr = gridMode ? ` data-wb-grid="${e(gridMode)}"` : "";
       const singleClass = !journal && !policy && visibleNames.length === 1 ? " is-single-field" : "";
+      if (group.collapsible && !journal && !policy) {
+        const groupId = String(group.id || index);
+        const hasDirty = names.some(name => (s.base && s.draft?.[name] !== s.base[name])
+          || (Array.isArray(s.resetFields) && s.resetFields.includes(name)));
+        const hasPenetration = names.some(name => {
+          const d = tierResult?.details?.get?.(name);
+          return Boolean(d && (d.pinnedByDirty || d.penetratedBySearch));
+        });
+        const enabledOpen = Boolean(group.openWhenField && s.draft?.[group.openWhenField] === true);
+        const remembered = state.collapsibleOpen && Object.prototype.hasOwnProperty.call(state.collapsibleOpen, groupId)
+          ? Boolean(state.collapsibleOpen[groupId])
+          : null;
+        const isOpen = remembered !== null ? remembered : Boolean(group.defaultOpen || enabledOpen || hasDirty || hasPenetration);
+        const statePill = group.openWhenField
+          ? `<span class="wb-group-state ${enabledOpen ? "is-on" : "is-off"}">${enabledOpen ? "已启用" : "未启用"}</span>`
+          : "";
+        return `<details class="wb-group wb-group-collapsible${singleClass}" data-wb-group="${e(groupId)}"${isOpen ? " open" : ""}>`
+          + `<summary class="wb-group-summary" data-wb-collapsible-toggle="${e(groupId)}">`
+          + `<div class="wb-group-copy">${heading}${groupHelp}</div>`
+          + `<span class="wb-group-summary-meta">${statePill}<span class="wb-group-count">${visibleNames.length} 项</span>`
+          + `<span class="wb-group-chevron" aria-hidden="true">›</span></span></summary>`
+          + `<div class="wb-fields"${gridAttr} data-wb-field-count="${visibleNames.length}">${rows}</div></details>`;
+      }
       return `<section class="wb-group${singleClass}" data-wb-group="${e(group.id || index)}">${headerMarkup}`
         + `<div class="wb-fields"${gridAttr} data-wb-field-count="${visibleNames.length}">${rows}</div></section>`;
     };
@@ -1417,11 +1982,27 @@ window.CompanionWorkbench = (() => {
           : "")
         + `</div>`
       : "";
+    const titleRow = container.scopeBadge
+      ? `<div class="wb-card-title-row">${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}<span class="wb-scope-pill">${e(container.scopeBadge)}</span></div>`
+      : (titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`);
     const heading = journal ? "" : `<header class="wb-card-head"><div class="wb-card-copy">`
-      + `${titleAbove === container.title ? "" : `<h3>${e(container.title)}</h3>`}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
+      + `${titleRow}${container.note ? `<p>${e(container.note)}</p>` : ""}</div>`
       + `${policyMeta}</header>`;
     const actionsDirty = s.dirty() || s.stale || Object.keys(s.conflicts).length > 0 || s.busy;
-    return `<section class="wb-card${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}">`
+    const reviewCollapsed = container.group === "image_review" && s.draft?.enable_group_nsfw_private_fallback === false;
+    const reviewHint = reviewCollapsed
+      ? `<p class="wb-review-collapsed-hint" role="status">已关闭：群聊生成图片将直接发送，不经视觉模型审核。</p>` : "";
+    const tierFoldBar = tierFiltering && (hiddenByTierTotal > 0 || groupExpanded)
+      ? `<div class="wb-tier-fold-bar" data-wb-tier-fold="${e(container.group)}" role="status">`
+        + `<span>${hiddenByTierTotal > 0
+          ? `当前为「${e(tiersApi.tierMeta(activeTier).label)}」视图，已收起 ${hiddenByTierTotal} 项高阶设置（有未保存改动时自动保留显示）。`
+          : `已临时展开本区全部高阶设置。`}</span>`
+        + `<div class="wb-tier-fold-actions">`
+        + `<button type="button" class="button small" data-cfg-expand-group="${e(container.group)}">${groupExpanded ? "恢复按层级收起" : "展开本区全部"}</button>`
+        + (hiddenByTierTotal > 0 ? `<button type="button" class="button small" data-cfg-tier="expert">切到专家实验室</button>` : "")
+        + `</div></div>`
+      : "";
+    return `<section class="wb-card${container.embedded ? " wb-card--embedded" : ""}${journal ? " wb-journal" : policy ? " wb-policy" : ""}" data-wb-card="${e(container.group)}"${reviewCollapsed ? ' data-review-collapsed="true"' : ""}>`
       + heading + `<div class="wb-card-body">`
        + (s.pending ? `<div class="wb-pending"><p>${e(pendingText)}</p>`
            + `<div class="wb-pending-actions">`
@@ -1430,7 +2011,7 @@ window.CompanionWorkbench = (() => {
            + ` title="不再核对这次请求，读取服务端当前值；草稿会保留">放弃核对并重新读取</button>`
            + `</div></div>` : "")
       + layerBannerMarkup(s, container)
-      + legend + body
+      + legend + body + reviewHint + tierFoldBar
       + `<div class="wb-actions${actionsDirty ? " is-dirty" : ""}">`
       + `<span class="wb-save-context"><button type="button" class="wb-save${s.busy ? " is-busy" : ""}${s.savedState || ""}"`
       + ` data-wb-action="save"${s.locked() || Object.keys(s.conflicts).length ? " disabled" : ""}>`
@@ -1446,18 +2027,24 @@ window.CompanionWorkbench = (() => {
       + `</div></div></section>`;
   }
 
-   function noticeMarkup(state) {
+   function noticeMarkup(state, restrictionAction = null) {
      /* 未确认保存已经有一个带操作按钮的待核对块；顶部再画同一句失败提示，
         用户会误以为发生了两次保存问题。真正的原因放进待核对块，保留一个入口。 */
      if (!state.notice || state.pending) return "";
-    const tone = state.bad ? " is-error" : state.ok ? " is-ok" : "";
+    const tone = state.bad ? " is-error" : state.partial ? " is-partial" : state.ok ? " is-ok" : "";
+    const extraAction = typeof restrictionAction === "function"
+      ? restrictionAction(state.restrictionCode, state)
+      : (restrictionAction && (!restrictionAction.code || restrictionAction.code === state.restrictionCode)
+        ? restrictionAction : null);
     return `<div class="wb-notice${tone}" role="status" aria-live="polite">`
-      + `${icon(state.bad ? "alert-circle" : state.ok ? "check-circle-2" : "info")}`
+      + `${icon(state.bad ? "alert-circle" : state.partial ? "alert-triangle" : state.ok ? "check-circle-2" : "info")}`
       + `<span>${e(state.notice)}</span>`
       + (state.restrictionCode?.startsWith("configuration_window_selection_")
         ? `<button type="button" class="button small primary" data-wb-action="pick-window">选择窗口</button>` : "")
+      + (extraAction?.label
+        ? `<button type="button" class="button small" data-wb-action="restriction-secondary">${e(extraAction.label)}</button>` : "")
       + (state.stale ? `<button type="button" class="button small" data-wb-action="reconcile"${state.busy || state.loading || state.pending ? " disabled" : ""}>核对最新配置</button>` : "")
-      + (!state.status && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
+      + ((!state.status || state.bad) && !state.stale ? `<button type="button" class="button small" data-wb-action="reload"${state.busy || state.loading ? " disabled" : ""}>重新读取</button>` : "")
       + `</div>`;
   }
 
@@ -1465,14 +2052,15 @@ window.CompanionWorkbench = (() => {
   function create(spec) {
     const {
       group, title, note = "", labels = {}, helps = {}, choices = {}, sections = null,
-      catalogs = {}, fieldNotes = {}, rows = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
-      visibility = {}, listFields = {}, chipOptions = {}, navigationLimit = 8,
-      presentation = "", sectionTabPrefix = "", initialSection = null,
+      catalogs = {}, fieldNotes = {}, rows = {}, placeholders = {}, softMaxChars = {}, inputs = {}, suggestions = {}, segmentedChoices = [],
+      visibility = {}, pausedWhen = {}, listFields = {}, chipOptions = {}, steps = {}, navigationLimit = 8,
+      presentation = "", embedded = false, sectionTabPrefix = "", initialSection = null,
+      quotaNoZero = [], quotaUnits = {},
       mount: mountPoint, endpoint, order = null, pollMs = 0, query = null,
-      prefetch = null, unavailable = "", statusRestriction = null,
+      prefetch = null, unavailable = "", statusRestriction = null, restrictionAction = null,
       audit = null, onStatus = null, scopeKey: scopeKeyOverride = null,
       /* 可选补充说明；保存范围始终由后端 scope 和字段 write_layer 确定。 */
-      scopeNote = "", scopeObject = null,
+      scopeNote = "", scopeBadge = "", scopeObject = null,
       /* 有分区的读取键不是 `settings`、保存端点不是 `/configure`、
          令牌字段与重置字段也各有叫法。这些在 spec 里声明，不一处分叉一份内核。
          `resetKey` 默认不发送：只有真的支持恢复继承的分区才声明它，
@@ -1486,6 +2074,8 @@ window.CompanionWorkbench = (() => {
       outbound = null,
       /* 旧枚举值在进入表单前归一到当前选项，避免已保存的数据被误判为非法。 */
       normalizeDraft = null,
+      /* 档案等长表单支持后端容错局部保存：合法字段照常落盘，不合法字段标红保留草稿。 */
+      allowPartial = false,
     } = spec;
     const wireName = outbound || (name => name);
     /* 读取快照时先把词条字段收敛成编辑器写出的 JSON 数组串，draft 与 base 都从
@@ -1511,11 +2101,16 @@ window.CompanionWorkbench = (() => {
     const state = {
        status: null, draft: null, base: null, pending: null, pendingReason: "",
       busy: false, loading: false, denied: false, stale: false, conflicts: {},
-      notice: "", bad: false, ok: false, savedState: "", ticket: 0,
+      notice: "", bad: false, ok: false, partial: false, fieldErrors: {}, savedState: "", ticket: 0,
       drawRails: true, container: null, timer: null, restrictionCode: "",
       instanceId: `wb-${++instanceSequence}`, activeGroupId: initialSection, resetFields: [],
-      visibleGroupIds: null, navigationLimit,
+      visibleGroupIds: null, navigationLimit, collapsibleOpen: {},
+      ttsManualOpen: new Set(), ttsFeedback: {},
+      repeatGalleryPreviews: {}, repeatGalleryBusy: false,
+      repeatStickerPickerOpen: {}, repeatStickerState: {},
+      repeatGalleryMessage: {}, repeatGalleryError: {},
     };
+    const ttsDrag = {field: "", fromIndex: -1, position: "before"};
     /* 被显式「恢复继承」的字段：保存时要作为 reset_to_inherit 发出去，
        而不是留一份与继承值相同的显式副本。 */
     let resets_ = [];
@@ -1630,19 +2225,31 @@ window.CompanionWorkbench = (() => {
         fields[name].label = labels[name] || name;
         fields[name].help = helps[name] || "";
         fields[name].writeLayer = definitions[name].write_layer || "";
+        if (definitions[name].default !== undefined) fields[name].default = definitions[name].default;
+        if (definitions[name].tier) fields[name].tier = definitions[name].tier;
         /* 目录型控件（选项来自读取结果，如 TTS 扩展）与多行文本框行数。 */
         if (typeof catalogs[name] === "function") fields[name].catalog = catalogs[name];
         if (typeof fieldNotes[name] === "function") fields[name].note = fieldNotes[name];
         if (rows[name]) fields[name].rows = rows[name];
+        if (placeholders[name]) fields[name].placeholder = placeholders[name];
+        if (softMaxChars[name] != null) fields[name].softMaxChars = softMaxChars[name];
         /* 控件类型：默认按 kind 决定，`inputs` 覆盖成 time / line。
            time 值仍是字符串（'23:50'），所以 kind 保持 text，只换控件。 */
        if (inputs[name]) fields[name].input = inputs[name];
        if (Array.isArray(suggestions[name])) fields[name].suggestions = suggestions[name];
         if (segmentedChoices.includes(name)) fields[name].segmented = true;
-        if (visibility[name]) fields[name].visibleWhen = {...visibility[name]};
+        if (visibility[name]) {
+          fields[name].visibleWhen = typeof visibility[name] === "function"
+            ? visibility[name]
+            : {...visibility[name]};
+        }
+        if (pausedWhen[name]) fields[name].pausedWhen = {...pausedWhen[name]};
         if (listFields[name]) fields[name].listPolicy = {...listFields[name]};
+        if (steps[name] != null) fields[name].step = steps[name];
         /* 词条快选的候选与模式（single/multi）：候选只是往 data-wb-field 里填值。 */
         if (chipOptions[name]) fields[name].chipOptions = {...chipOptions[name]};
+        if (Array.isArray(quotaNoZero) && quotaNoZero.includes(name)) fields[name].quotaAllowZero = false;
+        if (quotaUnits && quotaUnits[name]) fields[name].unit = quotaUnits[name];
       }
       /* 段落：spec.sections 声明 [{id, title, help, fields}]。
          没声明时退化成一段，标题留空——单段不强加小标题。
@@ -1655,7 +2262,8 @@ window.CompanionWorkbench = (() => {
         members.forEach(name => declared.add(name));
         if (members.length) {
           groups.push({id: group.id || `g${index}`, title: group.title || "", help: group.help || "",
-                       fields: members});
+                       fields: members, collapsible: Boolean(group.collapsible),
+                       defaultOpen: Boolean(group.defaultOpen), openWhenField: group.openWhenField || ""});
         }
       }
       const rest = names.filter(name => !declared.has(name));
@@ -1666,10 +2274,10 @@ window.CompanionWorkbench = (() => {
       const layers = Array.isArray(status.layers) && status.layers.length
         ? status.layers : ["installation", "role", "window"];
       return {
-        group, title, note, order: names, fields, layers, groups, scopeNote,
+        group, title, note, order: names, fields, layers, groups, scopeNote, scopeBadge,
         navigationLimit: state.navigationLimit,
         scopeObject: typeof scopeObject === "function" ? scopeObject() : scopeObject || scopeObjectForEndpoint(endpoint),
-        presentation, sectionTabPrefix,
+        presentation, embedded: Boolean(embedded), sectionTabPrefix,
         writeLayer: status.scope || layers[layers.length - 1],
         /* 只有声明了 resetKey 的分区才提供「全部恢复继承」：
            没有这条协议的分区点了会写出错误请求。 */
@@ -1685,54 +2293,86 @@ window.CompanionWorkbench = (() => {
       paint();
     }
 
-    async function api(method, path, body, query) {
-      let timer;
-      try {
-        /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
-           写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
-           用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
-           undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
-           「去等」根本没发生。 */
-        const product = window.CompanionProduct;
-        const bridge = product?.bridgeNow?.() || (product?.bridgeFor
-          ? await product.bridgeFor() : window.AstrBotPluginPage);
-        if (!bridge?.apiGet) throw error("bridge_unavailable");
-        const route = relative(path);
-        /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
-           目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
-           `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
-           「未找到该路由」+「Plugin bridge endpoint is invalid.」。
-           同一约定见 product-page.js 的 relative() 注释。 */
-        const response = await Promise.race([
-          method === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
-          new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
-        ]);
-        const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
-        if (wrapped?.status === "error") throw error(codeOf(wrapped) || "invalid_response", true);
-        let value = wrapped ? wrapped.data : response;
-        /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
-        if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
-            && !hasOwn(response, "status") && hasOwn(response, "data")
-            && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
-          value = response.data;
-        }
-        if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
-        if (method !== "GET") clearReadCache();
-        return value;
-      } catch (problem) {
-        /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
-           常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
-           别把宿主原文同时摊到四张卡上。 */
-        if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
-          throw error("plugin_route_missing");
-        }
-        /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
-           code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
-           confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
-        const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
-        if (routed && errors[routed] && !isUncertainCode(routed)) throw error(routed, true);
-        throw problem;
-      } finally { clearTimeout(timer); }
+    function api(method, path, body, query, options = {}) {
+      const verb = String(method || "GET").toUpperCase();
+      const execute = async () => {
+        let timer;
+        try {
+          /* 等桥注进来，别一眼看空就报「未连接」：桥的注入晚于脚本执行是正常时序。
+             写法必须是 `bridgeNow() || await bridgeFor()`，不能是对 `whenBridgeReady`
+             用 `??`——`??` 的右半边会立刻求值，product 没提供等待器时捕到的是
+             undefined，接着 bridge?.apiGet 判空就报「没接上」，而真正该发生的
+             「去等」根本没发生。 */
+          const product = window.CompanionProduct;
+          const bridge = product?.bridgeNow?.() || (product?.bridgeFor
+            ? await product.bridgeFor() : window.AstrBotPluginPage);
+          if (!bridge?.apiGet) throw error("bridge_unavailable");
+          const route = relative(path);
+          /* 发给桥的必须是**插件相对**路径：桥的 endpoint 不带前导斜杠、也不带插件
+             目录名，宿主自己拿插件名与它拼成真实路由。这里原来发的是拼回全路径的
+             `path`（`route` 算完就被丢掉），于是宿主再拼一次插件名 →
+             「未找到该路由」+「Plugin bridge endpoint is invalid.」。
+             同一约定见 product-page.js 的 relative() 注释。 */
+          const response = await Promise.race([
+            verb === "GET" ? bridge.apiGet(route, query || body) : bridge.apiPost(route, body),
+            new Promise((_, reject) => {timer = setTimeout(() => reject(error("bridge_timeout")), 15000);}),
+          ]);
+          const wrapped = isEnvelope(response) ? response : isEnvelope(response?.data) ? response.data : null;
+          if (wrapped?.status === "error") {
+            throw error(codeOf(wrapped) || "invalid_response", true, typeof wrapped.reason === "string" ? wrapped.reason : "");
+          }
+          let value = wrapped ? wrapped.data : response;
+          /* Some Dashboard bridge versions leave one anonymous {data: ...} wrapper. */
+          if (!wrapped && response && typeof response === "object" && !Array.isArray(response)
+              && !hasOwn(response, "status") && hasOwn(response, "data")
+              && response.data && typeof response.data === "object" && !Array.isArray(response.data)) {
+            value = response.data;
+          }
+          if (!value || typeof value !== "object" || Array.isArray(value)) throw error("invalid_response");
+          if (verb !== "GET") {
+            clearReadCache();
+            product?.invalidateGetCache?.();
+          }
+          return value;
+        } catch (problem) {
+          /* 未注册的路由会被宿主直接拒绝，消息就是「未找到该路由」，没有机器码。
+             常见于插件刚更新但没重载，或角色路由还没挂上；换成可操作的提示，
+             别把宿主原文同时摊到四张卡上。 */
+          if (typeof problem?.message === "string" && /未找到该路由|route not found/i.test(problem.message)) {
+            throw error("plugin_route_missing");
+          }
+          /* 页面桥只把信封里的 message 转发过来：机器码落在 Error.message 上，
+             code 与 confirmed 都没有。认识的域内码说明服务端确实回过话，补上
+             confirmed，保存循环才会按「明确回绝」结束，而不是无限核对。 */
+          const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+          const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+          const routed = !problem?.code && isCode(problem?.message) ? problem.message : "";
+          if (routed && !isUncertainCode(routed)) throw error(routed, true);
+          if (isClient4xx && !isUncertainCode(problem?.code || routed)) {
+            throw error(
+              problem?.code || (httpStatus === 413 ? "configuration_payload_too_large" : "configuration_request_invalid"),
+              true,
+              typeof problem?.reason === "string" ? problem.reason : "",
+            );
+          }
+          throw problem;
+        } finally { clearTimeout(timer); }
+      };
+      if (verb !== "GET") {
+        clearReadCache();
+        window.CompanionProduct?.invalidateGetCache?.();
+        return execute();
+      }
+      const product = window.CompanionProduct;
+      const scopePart = scopeKeyOverride || product?.scopeKey?.() || "";
+      const route = relative(path);
+      const dedupKey = `wb|${scopePart}|GET|${route}|${stableQueryKey(query || body)}`;
+      const bypassCache = options?.bypassCache === true;
+      const dedupOnly = options?.dedupOnly === true;
+      if (typeof product?.dedupGet === "function") {
+        return product.dedupGet(dedupKey, execute, {ttlMs: READ_CACHE_MS, bypassCache, dedupOnly});
+      }
+      return localDedupGet(dedupKey, execute, {bypassCache, dedupOnly});
     }
 
     /* 说明与错误接到控件上。屏幕阅读器停在某个输入框时，
@@ -1788,6 +2428,31 @@ window.CompanionWorkbench = (() => {
       return `${label}的取值不合法，请核对。`;
     }
 
+    function formatBackendFieldError(item) {
+      if (!item || typeof item !== "object") return "该项取值未通过校验，请核对。";
+      const name = String(item.field || "");
+      const label = state.container?.fields?.[name]?.label || labels[name] || name || "该项";
+      if (item.code === "max_length_exceeded" && item.limit != null) {
+        const actual = item.actual != null ? `（当前 ${item.actual} 字）` : "";
+        return `${label}超过了 ${item.limit} 字上限${actual}，请精简后再保存。`;
+      }
+      if (typeof item.message === "string" && item.message.trim()) {
+        return `${label}：${item.message.trim()}`;
+      }
+      const fieldMeta = state.container?.fields?.[name];
+      if (fieldMeta && state.draft && Object.hasOwn(state.draft, name)) {
+        return explainInvalid(fieldMeta, state.draft[name]);
+      }
+      return `${label}的取值未通过校验，请核对。`;
+    }
+
+    function applyFieldErrorsMap(errorMap, {jumpFirst = true} = {}) {
+      const entries = Object.entries(errorMap || {}).filter(([name]) => Boolean(name));
+      entries.forEach(([name, message], index) => {
+        markInvalid(name, message, {jump: jumpFirst && index === 0});
+      });
+    }
+
     function markInvalid(name, message, {jump = false} = {}) {
       const row = fieldRow(name);
       if (!row) return;
@@ -1797,6 +2462,11 @@ window.CompanionWorkbench = (() => {
       const control = row.querySelector("[data-wb-field]");
       control?.setAttribute?.("aria-invalid", "true");
       if (!jump) return;
+      const details = row.closest?.("details");
+      if (details) {
+        if (details.dataset?.wbGroup) openCollapsibleGroup(details.dataset.wbGroup);
+        details.open = true;
+      }
       /* 保存按钮在表单底部，出错的字段可能在顶部：不跳过去的话，
          用户按完保存看到的只是「什么都没发生」。 */
       row.scrollIntoView?.({block: "center", behavior: REDUCED() ? "auto" : "smooth"});
@@ -1804,6 +2474,7 @@ window.CompanionWorkbench = (() => {
     }
 
     function clearInvalid(name) {
+      if (state.fieldErrors && Object.hasOwn(state.fieldErrors, name)) delete state.fieldErrors[name];
       const row = fieldRow(name);
       if (!row || !row.classList.contains("is-invalid")) return;
       row.classList.remove("is-invalid");
@@ -1816,17 +2487,17 @@ window.CompanionWorkbench = (() => {
       const root = mountPoint();
       if (!root) return;
       if (!state.status && !state.loading) {
-        root.innerHTML = noticeMarkup(state);
+        root.innerHTML = noticeMarkup(state, restrictionAction);
         return;
       }
       if (!state.container) {
-        root.innerHTML = `<div class="wb">${noticeMarkup(state)}`
+        root.innerHTML = `<div class="wb">${noticeMarkup(state, restrictionAction)}`
           + `<p class="wb-notice">${icon("info")}<span>正在读取设置…</span></p></div>`;
         return;
       }
       const wasDrawing = state.drawRails;
       state.resetFields = resets_;
-      root.innerHTML = `<div class="wb">${noticeMarkup(state)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
+      root.innerHTML = `<div class="wb">${noticeMarkup(state, restrictionAction)}${conflictMarkup()}${cardMarkup(state, state.container, root.closest?.(".console-section, .decision-stage")?.querySelector?.(":scope > header h2")?.textContent?.trim())}</div>`;
       /* 层轨绘制只做一次：重绘之后不再重播。 */
       if (wasDrawing && state.status) {
         state.drawRails = false;
@@ -1837,7 +2508,7 @@ window.CompanionWorkbench = (() => {
         });
         setTimeout(() => rails.forEach(node => node.classList.remove("is-drawing")), 900);
       }
-      window.lucide?.createIcons({nodes: root.querySelectorAll("[data-lucide]")});
+      hydrateLucide(root);
       wireFieldDescriptions(root);
       /* 台词气泡与手帐长描述字段按内容自动长高；重绘后统一量一次。 */
       growQuotes(root);
@@ -1962,6 +2633,23 @@ window.CompanionWorkbench = (() => {
         addTag(tagInput.dataset.wbTagInput, tagInput.value);
         return;
       }
+      const ttsManualInput = event.target.closest?.("[data-wb-tts-fb-manual-input]");
+      if (ttsManualInput && !event.isComposing) {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          addTtsFallback(ttsManualInput.dataset.wbTtsFbManualInput, ttsManualInput.value, {focusManual: true});
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          const name = ttsManualInput.dataset.wbTtsFbManualInput;
+          state.ttsManualOpen.delete(name);
+          delete state.ttsFeedback[name];
+          paint();
+          mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-toggle="${name}"]`)?.focus?.();
+          return;
+        }
+      }
       const replacementFrom = event.target.closest?.("[data-wb-replacement-from]");
       const replacementTo = event.target.closest?.("[data-wb-replacement-to]");
       if (event.key === "Enter" && !event.isComposing && (replacementFrom || replacementTo)) {
@@ -2030,6 +2718,102 @@ window.CompanionWorkbench = (() => {
        而 WeakSet 既不泄漏，也跟元素一起消失。 */
     const bound = new WeakSet();
 
+    function clearTtsDragIndicators(root = mountPoint()) {
+      root?.querySelectorAll?.(".wb-tts-fb-row.is-dragging, .wb-tts-fb-row.is-drop-before, .wb-tts-fb-row.is-drop-after")
+        ?.forEach?.(node => node.classList.remove("is-dragging", "is-drop-before", "is-drop-after"));
+    }
+
+    function onTtsDragStart(event) {
+      if (locked()) return;
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row || row.getAttribute?.("draggable") === "false") return;
+      if (event.target?.closest?.("button, input, select")) {
+        event.preventDefault?.();
+        return;
+      }
+      const field = row.dataset?.wbTtsFbItem || "";
+      const fromIndex = Number(row.dataset?.wbTtsFbIndex);
+      if (!field || !Number.isInteger(fromIndex) || fromIndex < 0) return;
+      ttsDrag.field = field;
+      ttsDrag.fromIndex = fromIndex;
+      ttsDrag.position = "before";
+      row.classList?.add?.("is-dragging");
+      try {
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = "move";
+          event.dataTransfer.setData("text/plain", `${field}:${fromIndex}`);
+        }
+      } catch {}
+    }
+
+    function onTtsDragOver(event) {
+      if (!ttsDrag.field || ttsDrag.fromIndex < 0) return;
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row || row.dataset?.wbTtsFbItem !== ttsDrag.field) return;
+      event.preventDefault();
+      if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+      const overIndex = Number(row.dataset?.wbTtsFbIndex);
+      if (!Number.isInteger(overIndex) || overIndex < 0) return;
+      const rect = typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect() : null;
+      const position = rect && rect.height > 0 && Number.isFinite(event.clientY)
+        ? ((event.clientY - rect.top) < rect.height / 2 ? "before" : "after")
+        : (overIndex > ttsDrag.fromIndex ? "after" : "before");
+      ttsDrag.position = position;
+      const list = row.closest?.("[data-wb-tts-fb-list]") || mountPoint();
+      list?.querySelectorAll?.(".wb-tts-fb-row.is-drop-before, .wb-tts-fb-row.is-drop-after")
+        ?.forEach?.(node => node.classList.remove("is-drop-before", "is-drop-after"));
+      if (overIndex !== ttsDrag.fromIndex) {
+        row.classList?.add?.(position === "after" ? "is-drop-after" : "is-drop-before");
+      }
+    }
+
+    function onTtsDragLeave(event) {
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      if (!row) return;
+      if (event.relatedTarget && row.contains?.(event.relatedTarget)) return;
+      row.classList?.remove?.("is-drop-before", "is-drop-after");
+    }
+
+    function onTtsDrop(event) {
+      const row = event.target?.closest?.("[data-wb-tts-fb-item]");
+      const {field, fromIndex} = ttsDrag;
+      if (!field || row?.dataset?.wbTtsFbItem !== field) return;
+      event.preventDefault();
+      const overIndex = Number(row.dataset.wbTtsFbIndex);
+      const rect = row.getBoundingClientRect?.();
+      const position = row && rect && rect.height > 0 && Number.isFinite(event.clientY)
+        ? ((event.clientY - rect.top) < rect.height / 2 ? "before" : "after")
+        : ttsDrag.position;
+      onTtsDragEnd();
+      if (!Number.isInteger(overIndex) || overIndex < 0 || overIndex === fromIndex) return;
+      let targetIndex = position === "after" ? overIndex + 1 : overIndex;
+      if (fromIndex < targetIndex) targetIndex -= 1;
+      if (targetIndex !== fromIndex) reorderTtsFallback(field, fromIndex, targetIndex);
+    }
+
+    function onTtsDragEnd() {
+      clearTtsDragIndicators();
+      ttsDrag.field = "";
+      ttsDrag.fromIndex = -1;
+      ttsDrag.position = "before";
+    }
+
+    function onTtsPaste(event) {
+      const input = event.target?.closest?.("[data-wb-tts-fb-manual-input]");
+      if (!input || locked()) return;
+      const text = event.clipboardData?.getData?.("text/plain") ?? event.clipboardData?.getData?.("text") ?? "";
+      if (!/[\r\n]/.test(text)) return;
+      event.preventDefault();
+      const normalized = text.replace(/\r\n|\r|\n/g, ", ");
+      const start = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
+      const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : input.value.length;
+      input.value = input.value.slice(0, start) + normalized + input.value.slice(end);
+      try {
+        const cursor = start + normalized.length;
+        input.setSelectionRange?.(cursor, cursor);
+      } catch {}
+    }
+
     function bind() {
       const root = mountPoint();
       if (!root || bound.has(root)) return;
@@ -2038,12 +2822,18 @@ window.CompanionWorkbench = (() => {
       root.addEventListener("change", onInput);
       root.addEventListener("click", onClick);
       root.addEventListener("keydown", onSectionKeydown);
+      root.addEventListener("paste", onTtsPaste);
       root.addEventListener("mouseover", onHover);
       root.addEventListener("mouseout", onUnhover);
       root.addEventListener("focusin", scopeHintReset);
       root.addEventListener("pointerover", scopeHintReset);
       root.addEventListener("pointerout", scopeHintReset);
       root.addEventListener("focusout", scopeHintReset);
+      root.addEventListener("dragstart", onTtsDragStart);
+      root.addEventListener("dragover", onTtsDragOver);
+      root.addEventListener("dragleave", onTtsDragLeave);
+      root.addEventListener("drop", onTtsDrop);
+      root.addEventListener("dragend", onTtsDragEnd);
     }
 
     function unbind() {
@@ -2055,12 +2845,18 @@ window.CompanionWorkbench = (() => {
       root.removeEventListener("change", onInput);
       root.removeEventListener("click", onClick);
       root.removeEventListener("keydown", onSectionKeydown);
+      root.removeEventListener("paste", onTtsPaste);
       root.removeEventListener("mouseover", onHover);
       root.removeEventListener("mouseout", onUnhover);
       root.removeEventListener("focusin", scopeHintReset);
       root.removeEventListener("pointerover", scopeHintReset);
       root.removeEventListener("pointerout", scopeHintReset);
       root.removeEventListener("focusout", scopeHintReset);
+      root.removeEventListener("dragstart", onTtsDragStart);
+      root.removeEventListener("dragover", onTtsDragOver);
+      root.removeEventListener("dragleave", onTtsDragLeave);
+      root.removeEventListener("drop", onTtsDrop);
+      root.removeEventListener("dragend", onTtsDragEnd);
     }
 
     /* 勾选后只更新这一个来源清单：整卡重绘会夺走刚点过的复选框焦点。
@@ -2154,6 +2950,24 @@ window.CompanionWorkbench = (() => {
         composeQuotes(el.dataset.wbQuoteLine);
         return;
       }
+      if (el.dataset?.wbGalleryLabel !== undefined) {
+        updateRepeatGalleryLabel(el.dataset.wbGalleryLabel, Number(el.dataset.wbGalleryIndex), el.value);
+        return;
+      }
+      if (el.dataset?.wbGalleryFile !== undefined) {
+        if (event.type === "change") {
+          const files = el.files ? Array.from(el.files) : [];
+          el.value = "";
+          if (files.length) void uploadRepeatGalleryFile(el.dataset.wbGalleryFile, files[0]);
+        }
+        return;
+      }
+      if (el.dataset?.wbTtsFbSelect) {
+        if (event.type === "change" && el.value) {
+          addTtsFallback(el.dataset.wbTtsFbSelect, el.value, {fromSelect: true});
+        }
+        return;
+      }
       const name = el.dataset?.wbField;
       if (!name || !state.draft || !state.container?.fields[name]) return;
       const item = state.container.fields[name];
@@ -2209,9 +3023,15 @@ window.CompanionWorkbench = (() => {
       state.savedState = "";
       state.ok = false;
       const affectsVisibility = Object.values(state.container.fields)
-        .some(field => field.visibleWhen && Object.hasOwn(field.visibleWhen, name));
+        .some(field => (field.visibleWhen && (
+            typeof field.visibleWhen === "function"
+            || Object.hasOwn(field.visibleWhen, name)
+            || (name === "group_repeat_interrupt_image_path"
+                && field.visibleWhen.group_repeat_interrupt_images === "__has_repeat_interrupt_image__")
+          ))
+          || (field.pausedWhen && Object.hasOwn(field.pausedWhen, name)));
       if (affectsVisibility) {
-        const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox";
+        const restoreChoiceFocus = el.type === "radio" || el.type === "checkbox" || el.tagName === "SELECT";
         paint();
         if (restoreChoiceFocus) {
           const next = [...(mountPoint()?.querySelectorAll?.("[data-wb-field]") || [])]
@@ -2223,7 +3043,13 @@ window.CompanionWorkbench = (() => {
       }
       /* 局部更新：不重绘整卡，避免输入框失去焦点。 */
       const row = el.closest(".wb-field");
-      if (row) row.classList.toggle("is-dirty", state.base && raw !== state.base[name]);
+      const isFieldDirty = Boolean(state.base && raw !== state.base[name]);
+      const prov = state.status?.provenance?.[name] || {};
+      const isInherited = prov.explicit === false && prov.layer !== null;
+      if (row) {
+        row.classList.toggle("is-dirty", isFieldDirty);
+        row.classList.toggle("is-inherited", isInherited && !isFieldDirty);
+      }
       if (item.input === "chips") refreshChipset(name);
       if (el.dataset?.wbAutogrow) growAutoField(el);
       if (row && item.input === "line-list") {
@@ -2233,22 +3059,47 @@ window.CompanionWorkbench = (() => {
         if (count) count.textContent = `${words.length} / ${policy.maxItems || 80} 项 · 每行一个，<newline> 表示换行`;
         el.setAttribute("aria-invalid", String(!valid(item, raw)));
       }
-      if (row && item.maximumChars != null) {
+      const counterLimit = item.maximumChars ?? item.softMaxChars;
+      if (row && counterLimit != null) {
         const count = Array.from(String(raw ?? "")).length;
         const counter = row.querySelector("[data-wb-counter]");
         if (counter) {
-          counter.textContent = `${count} / ${item.maximumChars} 字`;
-          counter.classList.toggle("is-over-limit", count > item.maximumChars);
+          counter.textContent = `${count} / ${counterLimit} 字`;
+          counter.classList.toggle("is-over-limit", count > counterLimit);
         }
-        el.setAttribute("aria-invalid", String(count > item.maximumChars));
+        if (item.maximumChars != null) el.setAttribute("aria-invalid", String(count > item.maximumChars));
       }
       const toggle = el.closest(".wb-switch")?.querySelector(".wb-switch-state");
       if (toggle) toggle.textContent = raw ? "已开启" : "已关闭";
+      if (group === "image_review" && name === "enable_group_nsfw_private_fallback") {
+        paint();
+        return;
+      }
+      if (item.kind === "int" && item.minimum === -1 && !item.choices && item.quotaChips !== false && row) {
+        const ctrl = row.querySelector("[data-wb-quota-control]");
+        if (ctrl) {
+          const n = Number(raw);
+          const isUnl = n === -1;
+          const isDis = item.quotaAllowZero !== false && n === 0;
+          const isCust = !isUnl && !isDis;
+          ctrl.querySelectorAll("[data-wb-quota-preset]").forEach(btn => {
+            const mode = btn.dataset.wbQuotaPreset;
+            const active = (mode === "-1" && isUnl) || (mode === "0" && isDis) || (mode === "custom" && isCust);
+            btn.classList.toggle("is-active", active);
+            btn.setAttribute("aria-pressed", String(active));
+          });
+          const numWrap = ctrl.querySelector(".wb-quota-input");
+          if (numWrap) {
+            numWrap.classList.toggle("is-custom", isCust);
+            numWrap.classList.toggle("is-preset", !isCust);
+          }
+        }
+      }
       if (row && typeof item.note === "function") {
         const noteSlot = row.querySelector?.("[data-wb-field-note]");
         if (noteSlot) {
           noteSlot.innerHTML = item.note(raw, state) || "";
-          window.lucide?.createIcons?.({nodes: noteSlot.querySelectorAll?.("[data-lucide]")});
+          hydrateLucide(noteSlot);
         }
       }
       /* 已经被标红的字段：改对了就立刻撤掉标记，改得还不合法就把提示换成
@@ -2274,6 +3125,17 @@ window.CompanionWorkbench = (() => {
       if (conflict) { resolveConflict(conflict.dataset.wbConflict, conflict.dataset.wbChoice); return; }
       const clearDate = event.target.closest("[data-wb-date-clear]");
       if (clearDate) { composeDateField(clearDate.dataset.wbDateClear, true); return; }
+      const collapsibleSummary = event.target.closest("[data-wb-collapsible-toggle]");
+      if (collapsibleSummary) {
+        const gId = collapsibleSummary.dataset.wbCollapsibleToggle;
+        const detailsEl = collapsibleSummary.closest("details");
+        if (gId && detailsEl) {
+          state.collapsibleOpen ||= {};
+          // Click fires before native <details> toggles its open attribute.
+          state.collapsibleOpen[gId] = !detailsEl.open;
+        }
+        return;
+      }
       const section = event.target.closest("[data-wb-section]");
       if (section) { selectSection(section.dataset.wbSection, true); return; }
       const removeWord = event.target.closest("[data-wb-word-remove]");
@@ -2306,8 +3168,43 @@ window.CompanionWorkbench = (() => {
           Number(removeReplacementButton.dataset.wbReplacementIndex));
         return;
       }
+      const glossaryBtn = event.target.closest("[data-wb-glossary-btn]");
+      if (glossaryBtn) {
+        const gName = glossaryBtn.dataset.wbGlossaryBtn;
+        state.openGlossaries ||= new Set();
+        if (state.openGlossaries.has(gName)) state.openGlossaries.delete(gName);
+        else state.openGlossaries.add(gName);
+        paint();
+        return;
+      }
       const chipOption = event.target.closest("[data-wb-chip]");
       if (chipOption) { applyChipOption(chipOption.dataset.wbChip, chipOption.dataset.wbChipValue); return; }
+      const quotaPreset = event.target.closest("[data-wb-quota-preset]");
+      if (quotaPreset && state.draft && !locked()) {
+        const fieldName = quotaPreset.dataset.wbQuotaField;
+        const preset = quotaPreset.dataset.wbQuotaPreset;
+        const item = state.container?.fields?.[fieldName];
+        if (item) {
+          let nextVal;
+          if (preset === "-1") nextVal = -1;
+          else if (preset === "0") nextVal = 0;
+          else {
+            const currentVal = Number(state.draft[fieldName]);
+            const fallbackDefault = fieldName === "max_calls_per_turn" ? 3 : 10;
+            nextVal = currentVal > 0 ? currentVal : Math.min(item.maximum ?? fallbackDefault, Math.max(1, fallbackDefault));
+          }
+          state.draft[fieldName] = nextVal;
+          resets_ = resets_.filter(f => f !== fieldName);
+          state.bad = false; state.ok = false; state.savedState = "";
+          paint();
+          if (preset === "custom") {
+            const inp = mountPoint()?.querySelector?.(`[data-wb-field="${fieldName}"]`);
+            inp?.focus?.();
+            inp?.select?.();
+          }
+        }
+        return;
+      }
       const tagAdd = event.target.closest("[data-wb-tag-add]");
       if (tagAdd) {
         const input = tagAdd.closest(".wb-tag-form")?.querySelector("[data-wb-tag-input]");
@@ -2324,6 +3221,34 @@ window.CompanionWorkbench = (() => {
       const quoteRemove = event.target.closest("[data-wb-quote-remove]");
       if (quoteRemove) {
         removeQuote(quoteRemove.dataset.wbQuoteRemove, Number(quoteRemove.dataset.wbQuoteIndex));
+        return;
+      }
+      const galleryUpload = event.target.closest("[data-wb-gallery-upload]");
+      if (galleryUpload) {
+        const fieldName = galleryUpload.dataset.wbGalleryUpload;
+        const fileInput = mountPoint()?.querySelector?.(`[data-wb-gallery-file="${fieldName}"]`);
+        fileInput?.click?.();
+        return;
+      }
+      const galleryStickerToggle = event.target.closest("[data-wb-gallery-sticker-toggle]");
+      if (galleryStickerToggle) {
+        void toggleRepeatStickerPicker(galleryStickerToggle.dataset.wbGalleryStickerToggle);
+        return;
+      }
+      const galleryStickerPick = event.target.closest("[data-wb-gallery-sticker-pick]");
+      if (galleryStickerPick) {
+        pickRepeatStickerCandidate(
+          galleryStickerPick.dataset.wbGalleryStickerPick,
+          Number(galleryStickerPick.dataset.wbStickerIndex),
+        );
+        return;
+      }
+      const galleryRemove = event.target.closest("[data-wb-gallery-remove]");
+      if (galleryRemove) {
+        void removeRepeatGalleryItem(
+          galleryRemove.dataset.wbGalleryRemove,
+          Number(galleryRemove.dataset.wbGalleryIndex),
+        );
         return;
       }
       const orderStart = event.target.closest("[data-wb-order-start]");
@@ -2352,6 +3277,38 @@ window.CompanionWorkbench = (() => {
         updateOrder(orderNatural.dataset.wbOrderNatural, [], "已恢复自然顺序。", null);
         return;
       }
+      const ttsMove = event.target.closest("[data-wb-tts-fb-move]");
+      if (ttsMove) {
+        moveTtsFallback(ttsMove.dataset.wbTtsFbField, Number(ttsMove.dataset.wbTtsFbIndex), ttsMove.dataset.wbTtsFbMove);
+        return;
+      }
+      const ttsRemove = event.target.closest("[data-wb-tts-fb-remove]");
+      if (ttsRemove) {
+        removeTtsFallback(ttsRemove.dataset.wbTtsFbRemove, Number(ttsRemove.dataset.wbTtsFbIndex));
+        return;
+      }
+      const ttsManualToggle = event.target.closest("[data-wb-tts-fb-manual-toggle]");
+      if (ttsManualToggle) {
+        const name = ttsManualToggle.dataset.wbTtsFbManualToggle;
+        if (state.ttsManualOpen.has(name)) {
+          state.ttsManualOpen.delete(name);
+          delete state.ttsFeedback[name];
+          paint();
+        } else {
+          state.ttsManualOpen.add(name);
+          delete state.ttsFeedback[name];
+          paint();
+          mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-input="${name}"]`)?.focus?.();
+        }
+        return;
+      }
+      const ttsManualAdd = event.target.closest("[data-wb-tts-fb-manual-add]");
+      if (ttsManualAdd) {
+        const name = ttsManualAdd.dataset.wbTtsFbManualAdd;
+        const input = ttsManualAdd.closest(".wb-tts-fb-manual")?.querySelector("[data-wb-tts-fb-manual-input]");
+        if (input) addTtsFallback(name, input.value, {focusManual: true});
+        return;
+      }
       const resetWindow = event.target.closest("[data-wb-reset-window]");
       if (resetWindow) { void resetWindowOverrides([resetWindow.dataset.wbResetWindow]); return; }
       const reset = event.target.closest("[data-wb-reset]");
@@ -2375,6 +3332,13 @@ window.CompanionWorkbench = (() => {
         }
         return;
       }
+      if (action === "restriction-secondary") {
+        const resolved = typeof restrictionAction === "function"
+          ? restrictionAction(state.restrictionCode, state)
+          : restrictionAction;
+        resolved?.onClick?.(mountPoint(), state);
+        return;
+      }
       if (action === "reload") { void refresh({force: true}); return; }
       if (action === "reconcile") { void refresh(); return; }
       if (action === "reset") {
@@ -2382,6 +3346,7 @@ window.CompanionWorkbench = (() => {
         state.base = {...state.status.settings};
         state.draft = draftFrom(state.status.settings, state.status);
         state.conflicts = {};
+        state.ttsFeedback = {};
         resets_ = [];
         state.notice = "已恢复为当前已保存配置。";
         state.bad = false; state.ok = false;
@@ -2528,6 +3493,137 @@ window.CompanionWorkbench = (() => {
     function updateOrder(name, order, notice, focusIndex) {
       updateStructuredList(name, order, notice,
         focusIndex == null ? null : `[data-wb-order-move="up"][data-wb-order-index="${focusIndex}"]`);
+    }
+
+    function updateTtsFallback(name, ids, {notice = "", feedback = "", focusSelector = null} = {}) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const policy = item.listPolicy || {};
+      const maxChars = item.maximumChars ?? policy.maxChars ?? 512;
+      const formatted = formatTtsFallbackList(ids);
+      if (Array.from(formatted).length > maxChars) {
+        state.ttsFeedback[name] = `备用模型 ID 总长度不能超过 ${maxChars} 个字符。`;
+        paint();
+        return;
+      }
+      state.draft[name] = formatted;
+      resets_ = resets_.filter(field => field !== name);
+      if (feedback) state.ttsFeedback[name] = feedback;
+      else delete state.ttsFeedback[name];
+      if (notice) state.notice = notice;
+      state.bad = false; state.ok = false; state.savedState = "";
+      paint();
+      if (focusSelector) mountPoint()?.querySelector?.(focusSelector)?.focus?.();
+    }
+
+    function addTtsFallback(name, rawInput, {fromSelect = false, focusManual = false} = {}) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const policy = item.listPolicy || {};
+      const maxItems = policy.maxItems || 5;
+      const current = parseTtsFallbackList(state.draft[name], maxItems);
+      const candidates = parseTtsFallbackList(rawInput);
+      if (!candidates.length) {
+        state.ttsFeedback[name] = "请输入要添加的 TTS 扩展 ID。";
+        paint();
+        if (focusManual) mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-input="${name}"]`)?.focus?.();
+        return;
+      }
+      if (current.length >= maxItems) {
+        state.ttsFeedback[name] = `最多配置 ${maxItems} 个备用 TTS 扩展。`;
+        paint();
+        return;
+      }
+      const next = [...current];
+      const added = [];
+      let duplicateCount = 0;
+      let overflowCount = 0;
+      for (const candidate of candidates) {
+        if (next.includes(candidate)) {
+          duplicateCount += 1;
+          continue;
+        }
+        if (next.length >= maxItems) {
+          overflowCount += 1;
+          continue;
+        }
+        next.push(candidate);
+        added.push(candidate);
+      }
+      if (!added.length) {
+        state.ttsFeedback[name] = duplicateCount > 0
+          ? "输入的 TTS 扩展已在备用顺序中。"
+          : `最多配置 ${maxItems} 个备用 TTS 扩展。`;
+        paint();
+        if (focusManual) mountPoint()?.querySelector?.(`[data-wb-tts-fb-manual-input="${name}"]`)?.focus?.();
+        return;
+      }
+      const catalog = ttsFallbackCatalog(item, state.status);
+      const addedName = catalog[added[0]] || added[0];
+      const notes = [];
+      if (duplicateCount > 0) notes.push(`已忽略 ${duplicateCount} 个重复项`);
+      if (overflowCount > 0) notes.push(`超出 ${maxItems} 个上限的 ${overflowCount} 项已略过`);
+      const feedback = notes.length
+        ? `已添加 ${added.length} 个备用扩展（${notes.join("，")}）。`
+        : "";
+      const notice = added.length === 1
+        ? `已添加备用 TTS「${addedName}」。`
+        : `已添加 ${added.length} 个备用 TTS 扩展。`;
+      const focusSelector = focusManual
+        ? (next.length >= maxItems ? `[data-wb-tts-fb-manual-toggle="${name}"]` : `[data-wb-tts-fb-manual-input="${name}"]`)
+        : (fromSelect ? `[data-wb-tts-fb-select="${name}"]` : null);
+      updateTtsFallback(name, next, {notice, feedback, focusSelector});
+    }
+
+    function moveTtsFallback(name, index, direction) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const maxItems = (item.listPolicy || {}).maxItems || 5;
+      const ids = parseTtsFallbackList(state.draft[name], maxItems);
+      const target = direction === "up" ? index - 1 : direction === "down" ? index + 1 : -1;
+      if (!Number.isInteger(index) || index < 0 || target < 0 || target >= ids.length) return;
+      [ids[index], ids[target]] = [ids[target], ids[index]];
+      const focusDir = (direction === "up" && target > 0) || target === ids.length - 1 ? "up" : "down";
+      updateTtsFallback(name, ids, {
+        notice: "已调整备用 TTS 优先级顺序。",
+        focusSelector: `[data-wb-tts-fb-move="${focusDir}"][data-wb-tts-fb-field="${name}"][data-wb-tts-fb-index="${target}"]`,
+      });
+    }
+
+    function reorderTtsFallback(name, fromIndex, targetIndex) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const maxItems = (item.listPolicy || {}).maxItems || 5;
+      const ids = parseTtsFallbackList(state.draft[name], maxItems);
+      if (!Number.isInteger(fromIndex) || !Number.isInteger(targetIndex)
+          || fromIndex < 0 || fromIndex >= ids.length || targetIndex < 0 || targetIndex >= ids.length
+          || fromIndex === targetIndex) return;
+      const [moved] = ids.splice(fromIndex, 1);
+      ids.splice(targetIndex, 0, moved);
+      updateTtsFallback(name, ids, {notice: "已调整备用 TTS 优先级顺序。"});
+    }
+
+    function removeTtsFallback(name, index) {
+      if (!state.draft || locked()) return;
+      const item = state.container?.fields[name];
+      if (!item || item.input !== "tts-fallback-list") return;
+      const maxItems = (item.listPolicy || {}).maxItems || 5;
+      const ids = parseTtsFallbackList(state.draft[name], maxItems);
+      if (!Number.isInteger(index) || index < 0 || index >= ids.length) return;
+      const [removed] = ids.splice(index, 1);
+      const catalog = ttsFallbackCatalog(item, state.status);
+      const nextIndex = Math.min(index, ids.length - 1);
+      const focusSelector = ids.length
+        ? `[data-wb-tts-fb-remove="${name}"][data-wb-tts-fb-index="${nextIndex}"]`
+        : `[data-wb-tts-fb-select="${name}"]`;
+      updateTtsFallback(name, ids, {
+        notice: `已移除备用 TTS「${catalog[removed] || removed}」。`,
+        focusSelector,
+      });
     }
 
     function updateStructuredList(name, value, notice, focusSelector) {
@@ -2774,6 +3870,21 @@ window.CompanionWorkbench = (() => {
       if (supportsFieldSizing()) return;
       scope?.querySelectorAll?.("[data-wb-autogrow]")?.forEach(growAutoField);
     }
+    function syncQuoteTools(set, name) {
+      const item = state.container?.fields[name];
+      const maxItems = item?.listPolicy?.maxItems ?? null;
+      if (maxItems == null) return;
+      const nonEmpty = [...set.querySelectorAll("[data-wb-quote-line]")]
+        .map(node => node.value.replace(/\s*\n+\s*/g, " ").trim()).filter(Boolean).length;
+      const total = set.querySelectorAll("[data-wb-quote-line]").length;
+      const badge = set.querySelector(`[data-wb-quote-count="${name}"]`);
+      if (badge) {
+        badge.textContent = `${nonEmpty} / ${maxItems} 句`;
+        badge.classList.toggle("is-over-limit", nonEmpty > maxItems);
+      }
+      const addBtn = set.querySelector(`[data-wb-quote-add="${name}"]`);
+      if (addBtn) addBtn.disabled = locked() || total >= maxItems;
+    }
     function composeQuotes(name) {
       if (!state.draft || locked()) return;
       const set = mountPoint()?.querySelector(`[data-wb-quotes="${name}"]`);
@@ -2783,6 +3894,7 @@ window.CompanionWorkbench = (() => {
       const lines = [...set.querySelectorAll("[data-wb-quote-line]")]
         .map(node => node.value.replace(/\s*\n+\s*/g, " ").trim()).filter(Boolean);
       field.value = lines.join("\n");
+      syncQuoteTools(set, name);
       fireInput(field);
     }
     function addQuote(name) {
@@ -2791,18 +3903,22 @@ window.CompanionWorkbench = (() => {
       if (!set) return;
       const item = state.container?.fields[name];
       if (!item || item.input !== "quotes") return;
-      set.querySelector(".wb-empty-list")?.remove();
+      const policy = item.listPolicy || {};
       const list = set.querySelector(".wb-quote-list");
+      const index = list.querySelectorAll("[data-wb-quote-line]").length;
+      if (policy.maxItems != null && index >= policy.maxItems) return;
+      set.querySelector(".wb-empty-list")?.remove();
       const node = document.createElement("div");
       node.className = "wb-quote";
       node.dataset.wbQuote = "";
-      const index = list.querySelectorAll("[data-wb-quote-line]").length;
+      const lineMaxAttr = policy.lineMaxChars != null ? ` maxlength="${e(policy.lineMaxChars)}"` : "";
       node.innerHTML = `<span class="wb-quote-no" aria-hidden="true">${index + 1}</span>`
-        + `<textarea data-wb-quote-line="${e(name)}" rows="1" aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"></textarea>`
+        + `<textarea data-wb-quote-line="${e(name)}" rows="1"${lineMaxAttr} aria-label="${e(item.label || item.name)} 第 ${index + 1} 句"></textarea>`
         + `<button type="button" class="wb-quote-remove" data-wb-quote-remove="${e(name)}"`
         + ` data-wb-quote-index="${index}" aria-label="删除第 ${index + 1} 句" title="删除这句">${icon("x")}</button>`;
       list.appendChild(node);
-      window.lucide?.createIcons({nodes: node.querySelectorAll("[data-lucide]")});
+      hydrateLucide(node);
+      syncQuoteTools(set, name);
       const line = node.querySelector("textarea");
       line.focus();
     }
@@ -2814,10 +3930,176 @@ window.CompanionWorkbench = (() => {
       if (!Number.isInteger(index) || index < 0 || index >= nodes.length) return;
       nodes[index].remove();
       if (!set.querySelector("[data-wb-quote-line]")) {
-        set.querySelector(".wb-quote-list").innerHTML = `<span class="wb-empty-list">还没有示例；新增一句试试。</span>`;
+        set.querySelector(".wb-quote-list").innerHTML = `<span class="wb-empty-list">还没有句子；新增一句试试。</span>`;
       }
       renumberQuotes(set, state.container?.fields[name]?.label || name);
       composeQuotes(name);
+    }
+
+    /* 图形化打断图库（Idea A）：上传本地图片、从角色表情包库一键挑选、备注编辑、删除与预览缓存。 */
+    function galleryRouteBase() {
+      const base = typeof endpoint === "string" ? endpoint.replace(/\/+$/, "") : "";
+      return base ? `${base}/group-repeat` : "/astrbot_plugin_private_companion/config/group-repeat";
+    }
+    function commitRepeatGallery(name, entries, {repaint = true} = {}) {
+      if (!state.draft || locked()) return;
+      const serialized = serializeRepeatImageGallery(entries);
+      state.draft[name] = serialized;
+      state.savedState = "";
+      state.ok = false;
+      const field = mountPoint()?.querySelector?.(`[data-wb-gallery="${name}"] [data-wb-field="${name}"]`);
+      if (field) field.value = serialized;
+      const row = field?.closest?.(".wb-field");
+      if (row) row.classList.toggle("is-dirty", Boolean(state.base && serialized !== state.base[name]));
+      if (repaint) paint();
+      else syncActionsBar();
+    }
+    function updateRepeatGalleryLabel(name, index, nextLabel) {
+      if (!state.draft || locked()) return;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (!Number.isInteger(index) || index < 0 || index >= entries.length) return;
+      entries[index] = {...entries[index], label: String(nextLabel ?? "").slice(0, 60)};
+      commitRepeatGallery(name, entries, {repaint: false});
+    }
+    async function uploadRepeatGalleryFile(name, file) {
+      if (!state.draft || locked() || state.repeatGalleryBusy || !file) return;
+      const item = state.container?.fields?.[name];
+      const maxItems = item?.listPolicy?.maxItems ?? 10;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (entries.length >= maxItems) {
+        state.repeatGalleryMessage[name] = `最多配置 ${maxItems} 张打断图，请先移除一张。`;
+        state.repeatGalleryError[name] = true;
+        paint();
+        return;
+      }
+      const allowedMimes = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp", "image/gif"]);
+      if (file.type && !allowedMimes.has(String(file.type).toLowerCase())) {
+        state.repeatGalleryMessage[name] = "仅支持 PNG、JPG、WebP 或 GIF 图片格式。";
+        state.repeatGalleryError[name] = true;
+        paint();
+        return;
+      }
+      if (Number(file.size || 0) > 12 * 1024 * 1024) {
+        state.repeatGalleryMessage[name] = "单张图片不能超过 12 MiB。";
+        state.repeatGalleryError[name] = true;
+        paint();
+        return;
+      }
+      state.repeatGalleryBusy = true;
+      state.repeatGalleryMessage[name] = "正在上传打断图…";
+      state.repeatGalleryError[name] = false;
+      paint();
+      try {
+        const dataUrl = await new Promise((resolve, reject) => {
+          if (typeof FileReader !== "function") {
+            reject(new Error("当前浏览器不支持读取本地图片文件。"));
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("读取图片文件失败，请重试。"));
+          reader.readAsDataURL(file);
+        });
+        const roleId = String(window.CompanionProduct?.role?.()?.role_id || "");
+        const targetId = String(window.CompanionProduct?.selection?.()?.target_id || "");
+        const payload = {data_url: dataUrl, label: ""};
+        if (roleId) payload.role_id = roleId;
+        if (targetId) payload.target_id = targetId;
+        const uploaded = await api("POST", `${galleryRouteBase()}/interrupt-images/upload`, payload);
+        if (uploaded?.preview_url && uploaded?.id) {
+          state.repeatGalleryPreviews[uploaded.id] = uploaded.preview_url;
+        }
+        const nextEntries = [...parseRepeatImageGallery(state.draft[name]), {
+          id: String(uploaded.id || `upload-${Date.now()}`),
+          path: String(uploaded.path || ""),
+          source: "upload",
+          label: String(uploaded.label || ""),
+        }].slice(0, maxItems);
+        state.repeatGalleryMessage[name] = "已上传并加入图库，点击下方「保存」后生效。";
+        state.repeatGalleryError[name] = false;
+        state.repeatGalleryBusy = false;
+        commitRepeatGallery(name, nextEntries, {repaint: true});
+      } catch (err) {
+        state.repeatGalleryBusy = false;
+        state.repeatGalleryMessage[name] = err?.reason || err?.message || "图片上传失败，请检查格式与大小后重试。";
+        state.repeatGalleryError[name] = true;
+        paint();
+      }
+    }
+    async function toggleRepeatStickerPicker(name) {
+      if (!state.draft || locked()) return;
+      const nextOpen = !Boolean(state.repeatStickerPickerOpen[name]);
+      state.repeatStickerPickerOpen[name] = nextOpen;
+      if (!nextOpen) {
+        paint();
+        return;
+      }
+      const existing = state.repeatStickerState[name];
+      if (!existing || (!existing.loaded && !existing.loading)) {
+        state.repeatStickerState[name] = {loading: true, loaded: false, items: [], error: ""};
+        paint();
+        try {
+          const roleId = String(window.CompanionProduct?.role?.()?.role_id || "");
+          const targetId = String(window.CompanionProduct?.selection?.()?.target_id || "");
+          const query = {};
+          if (roleId) query.role_id = roleId;
+          if (targetId) query.target_id = targetId;
+          const res = await api("GET", `${galleryRouteBase()}/sticker-candidates`, null, query);
+          const items = Array.isArray(res?.items) ? res.items : [];
+          for (const st of items) {
+            if (st?.id && st?.preview_url) state.repeatGalleryPreviews[st.id] = st.preview_url;
+          }
+          state.repeatStickerState[name] = {loading: false, loaded: true, items, error: ""};
+        } catch (err) {
+          state.repeatStickerState[name] = {
+            loading: false, loaded: false, items: [],
+            error: err?.reason || err?.message || "读取角色表情包库失败，请稍后重试。",
+          };
+        }
+      }
+      paint();
+    }
+    function pickRepeatStickerCandidate(name, stickerIndex) {
+      if (!state.draft || locked()) return;
+      const stState = state.repeatStickerState[name];
+      const chosen = stState?.items?.[stickerIndex];
+      if (!chosen || !chosen.id || !chosen.path) return;
+      const item = state.container?.fields?.[name];
+      const maxItems = item?.listPolicy?.maxItems ?? 10;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (entries.length >= maxItems || entries.some(entry => entry.id === chosen.id || entry.path === chosen.path)) {
+        return;
+      }
+      if (chosen.preview_url) state.repeatGalleryPreviews[chosen.id] = chosen.preview_url;
+      const nextEntries = [...entries, {
+        id: String(chosen.id),
+        path: String(chosen.path),
+        source: "sticker",
+        label: String(chosen.label || "").slice(0, 60),
+      }];
+      state.repeatGalleryMessage[name] = "已从表情包库加入（不重复上传），点击下方「保存」后生效。";
+      state.repeatGalleryError[name] = false;
+      commitRepeatGallery(name, nextEntries, {repaint: true});
+    }
+    async function removeRepeatGalleryItem(name, index) {
+      if (!state.draft || locked()) return;
+      const entries = parseRepeatImageGallery(state.draft[name]);
+      if (!Number.isInteger(index) || index < 0 || index >= entries.length) return;
+      const removed = entries[index];
+      const nextEntries = entries.filter((_, idx) => idx !== index);
+      state.repeatGalleryMessage[name] = removed.source === "sticker"
+        ? "已从打断图库移除该表情引用（原表情包不受影响）。"
+        : "已从打断图库移除该图片。";
+      state.repeatGalleryError[name] = false;
+      commitRepeatGallery(name, nextEntries, {repaint: true});
+      try {
+        const roleId = String(window.CompanionProduct?.role?.()?.role_id || "");
+        const targetId = String(window.CompanionProduct?.selection?.()?.target_id || "");
+        const payload = {id: removed.id, source: removed.source, path: removed.path};
+        if (roleId) payload.role_id = roleId;
+        if (targetId) payload.target_id = targetId;
+        await api("POST", `${galleryRouteBase()}/interrupt-images/delete`, payload);
+      } catch {}
     }
 
     /* 恢复继承：清掉本层的显式值，让低层重新生效。
@@ -2833,6 +4115,7 @@ window.CompanionWorkbench = (() => {
       }
       if (!resets_.includes(name)) resets_.push(name);
       state.draft[name] = state.base[name];
+      delete state.ttsFeedback[name];
       state.notice = `${labels[name] || name} 已改为恢复继承；保存后低层配置重新生效。`;
       state.bad = false; state.ok = false;
       paint();
@@ -2875,8 +4158,14 @@ window.CompanionWorkbench = (() => {
               ? (window.CompanionProduct?.selection?.() || {}) : {};
             const targetQuery = selection.target_id
               ? {target_id: selection.target_id, ...(selection.role_id ? {role_id: selection.role_id} : {})} : null;
+            const bypassGetCache = Boolean(options?.force || options?.discardDraft || state.stale || options?.allowCache === false);
+            /* READ_CACHE already handled local stale-while-revalidate when allowCache=true;
+               always pass dedupOnly=true on miss so product.dedupGet never returns a hidden
+               15s cached snapshot with usedCache=false and skips background revalidation. */
+            const dedupOnlyGet = true;
             payload = await api("GET", endpoint, null,
-              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined));
+              targetQuery ? {...(query || {}), ...targetQuery} : (query || undefined),
+              {bypassCache: bypassGetCache, dedupOnly: dedupOnlyGet});
             writeCache(cacheKey, payload);
             break;
           } catch (problem) {
@@ -2911,6 +4200,9 @@ window.CompanionWorkbench = (() => {
         normalizeWordLists(value.settings, nextContainer.fields);
         const changed = state.status && state.status.edit_token !== value.edit_token;
         state.status = value;
+        if (value?.repeat_interrupt_previews && typeof value.repeat_interrupt_previews === "object") {
+          Object.assign(state.repeatGalleryPreviews, value.repeat_interrupt_previews);
+        }
         state.container = nextContainer;
         state.base = {...value.settings};
         state.draft = draftFrom(value.settings, value);
@@ -3013,29 +4305,13 @@ window.CompanionWorkbench = (() => {
           invalidDate.querySelector("[data-wb-date-error]")?.focus?.();
           return;
         }
-        const bad = Object.entries(state.draft).find(([name, value]) =>
-          !valid(state.container.fields[name], value));
-        if (bad) {
-          const item = state.container.fields[bad[0]];
-          const message = explainInvalid(item, bad[1]);
-          state.bad = true;
-          /* 提示条画在卡片顶部，而按保存的人通常正停在底部：光写提示等于
-             「点了没反应」。所以重绘之后把第一条不合法的字段标出来、跳过去、
-             把光标放上去——用户下一步就在那一项上，不用自己找。 */
-          state.notice = `${message}改动还在，改好这一项就能保存。`;
-          paint();
-          markInvalid(bad[0], message, {jump: true});
-          return;
-        }
-        /* 组合约束（如「单批取样条数不能小于最低样本数」）不是单字段范围能表达的，
-           由各分区自己声明。返回错误码即拦下，不发请求。 */
-        const combined = audit ? audit({...state.draft}) : null;
-        if (combined) {
-          state.bad = true;
-          state.notice = errors[combined] || "这几项的组合不合法，请调整后再保存。";
-          paint();
-          return;
-        }
+        const badEntries = Object.entries(state.draft).filter(([name, value]) => {
+          const item = state.container.fields[name];
+          // 后端允许旧备用列表含重复 ID，编辑其他字段时保留它的原始文本。
+          if (item?.input === "tts-fallback-list" && value === state.base[name]) return false;
+          return !valid(item, value);
+        });
+        const badNames = new Set(badEntries.map(([name]) => name));
         const changes = {};
         for (const [name, value] of Object.entries(state.draft)) {
           if (value !== state.base[name]) changes[wireName(name)] = value;
@@ -3044,8 +4320,41 @@ window.CompanionWorkbench = (() => {
            而不是写一份和继承值相同的副本。 */
         const resets = Object.keys(state.draft).filter(name =>
           resets_.includes(name) && state.draft[name] === state.base[name]).map(wireName);
+        const hasValidChanged = allowPartial && (
+          resets.length > 0
+          || Object.keys(state.draft).some(name => state.draft[name] !== state.base[name] && !badNames.has(name))
+        );
+        if (badEntries.length && !hasValidChanged) {
+          const [firstName, firstValue] = badEntries[0];
+          const item = state.container.fields[firstName];
+          const message = explainInvalid(item, firstValue);
+          state.bad = true; state.partial = false;
+          const errorMap = {};
+          for (const [name, value] of badEntries) {
+            errorMap[name] = explainInvalid(state.container.fields[name], value);
+          }
+          state.fieldErrors = errorMap;
+          /* 提示条画在卡片顶部，而按保存的人通常正停在底部：光写提示等于
+             「点了没反应」。所以重绘之后把不合法的字段标出来、跳过去、
+             把光标放上去——用户下一步就在那一项上，不用自己找。 */
+          state.notice = badEntries.length > 1
+            ? `有 ${badEntries.length} 项未通过校验（首项：${message}）。改动已保留，改好标红项就能保存。`
+            : `${message}改动还在，改好这一项就能保存。`;
+          paint();
+          applyFieldErrorsMap(errorMap, {jumpFirst: true});
+          return;
+        }
+        /* 组合约束（如「单批取样条数不能小于最低样本数」）不是单字段范围能表达的，
+           由各分区自己声明。返回错误码即拦下，不发请求。 */
+        const combined = audit ? audit({...state.draft}) : null;
+        if (combined) {
+          state.bad = true; state.partial = false;
+          state.notice = errors[combined] || "这几项的组合不合法，请调整后再保存。";
+          paint();
+          return;
+        }
         if (!Object.keys(changes).length && !resets.length) {
-          state.notice = "设置没有变化。"; state.bad = false; paint(); return;
+          state.notice = "设置没有变化。"; state.bad = false; state.partial = false; paint(); return;
         }
         /* 存进 pending 的是**网线名**：重试要逐字节复用原请求，
            而草稿名与网线名可能不同（见 outbound）。 */
@@ -3055,11 +4364,12 @@ window.CompanionWorkbench = (() => {
           edit_token: state.status.edit_token,
           changes,
           reset_to_inherit: resets,
+          ...(allowPartial ? {allow_partial: true} : {}),
         };
         savePending();
       }
       if (!state.pending) return;
-       state.busy = true; state.bad = false; state.ok = false;
+       state.busy = true; state.bad = false; state.ok = false; state.partial = false;
        if (!retry) state.pendingReason = "";
        state.notice = retry ? "正在核对原保存结果…" : "正在保存…";
       paint();
@@ -3070,6 +4380,7 @@ window.CompanionWorkbench = (() => {
           [writeTokenKey]: request.edit_token,
           changes: request.changes,
           ...(resetKey ? {[resetKey]: request.reset_to_inherit || []} : {}),
+          ...(request.allow_partial ? {allow_partial: true} : {}),
           ...(saveLayer ? {layer: saveLayer} : {}),
         };
         /* /config/configure multiplexes groups and requires `section`; the
@@ -3120,33 +4431,125 @@ window.CompanionWorkbench = (() => {
          *
          * 只有 profile 这两个分区有对应的外部草稿监听者，所以只在这两处派发；
          * 事件名沿用 role-profile-draft 既有的约定，不另造一套词汇。 */
+        const partialSaved = receipt.partial === true
+          || (Array.isArray(receipt.skipped_fields) && receipt.skipped_fields.length > 0);
+        const savedFields = Array.isArray(receipt.saved_fields) ? receipt.saved_fields : [];
+        const skippedFields = Array.isArray(receipt.skipped_fields) ? receipt.skipped_fields : [];
+        const backendFieldErrors = Array.isArray(receipt.field_errors) ? receipt.field_errors : [];
         const updatedEvent = {role_profile: "companion:role-profile-updated",
           relationship_profile: "companion:relationship-profile-updated"}[group];
         if (updatedEvent) document.dispatchEvent(new Event(updatedEvent));
+        const touchedFields = [
+          ...Object.keys(request.changes || {}),
+          ...(Array.isArray(request[resetKey]) ? request[resetKey] : []),
+          ...savedFields,
+        ];
+        const voiceChanged = group === "conversation.presentation"
+          && touchedFields.some(name => String(name || "").startsWith("voice_"));
+        const nextSettingsSnapshot = state.status?.settings
+          ? {...state.status.settings, ...(request.changes || {})}
+          : {...(request.changes || {})};
+        const changeDetail = {
+          source: "workbench",
+          instanceId: state.instanceId,
+          group,
+          endpoint,
+          layer: saveLayer || state.container?.writeLayer || "",
+          changedFields: touchedFields,
+          settings: nextSettingsSnapshot,
+          editToken: receipt.edit_token || state.status?.edit_token || "",
+          voice: voiceChanged,
+        };
+        if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+          window.CompanionProduct.emitConfigChanged(changeDetail);
+        } else {
+          clearReadCache();
+          window.CompanionProduct?.invalidateGetCache?.();
+          try {
+            if (typeof window.dispatchEvent === "function") {
+              const mk = name => (typeof window.CustomEvent === "function"
+                ? new window.CustomEvent(name, {detail: changeDetail})
+                : Object.assign(new Event(name), {detail: changeDetail}));
+              window.dispatchEvent(mk("companion:config-changed"));
+              if (voiceChanged) window.dispatchEvent(mk("companion:voice-config-changed"));
+            }
+          } catch {}
+        }
         state.busy = false;
-        /* 服务端只回执、不回带新快照时（配置总线就是这样），本地基线还是
-           保存前的值：底部会继续写「有未保存的改动」，紧接着的补偿读取又会把
-           「已保存」覆盖成「改动已与当前配置一致，无需再次保存」——看起来像
-           根本没保存。回执已经确认写入的正是这些值，先把基线前移，让成功状态
-           立即可见；随后那次读取只负责校准服务端归一化后的值。 */
-        if (!freshValues) state.base = {...state.draft};
-        /* 幂等重放：勾画两遍，视觉上区分「新写入」与「复用旧请求确认」。 */
-        state.savedState = receipt.replayed ? " is-saved is-replayed" : " is-saved";
-        state.ok = true;
-        state.notice = receipt.replayed
-          ? "原保存已确认：这次沿用同一个操作标识，没有重复写入。"
-          : "已保存。按该分区的作用范围生效。";
-        paint();
-        /* 有的分区不回带新快照（记忆分区的保存确认只有操作结果），
-           但写入后 edit_token 已经轮换：不重新读一次，下一次保存会拿着旧令牌
-           去撞版本冲突。这里补一次读取，让令牌与基线跟上。
-           注意要放在 paint() 之后：refresh() 会自己重绘并给出「已读取」提示，
-           先读的话保存成功的动效就看不见了。
-           quiet：这次读取只校准基线，不该把刚给出的「已保存」换成别的提示。 */
-        if (!freshValues) void refresh({quiet: true});
-        setTimeout(() => {
-          if (state.savedState) { state.savedState = ""; paint(); }
-        }, receipt.replayed ? 1800 : 1300);
+        if (partialSaved) {
+          if (typeof receipt.edit_token === "string" && receipt.edit_token.length === 64 && state.status) {
+            state.status = {...state.status, edit_token: receipt.edit_token};
+          }
+          const nextBase = {...(state.base || {})};
+          const skippedSet = new Set(skippedFields);
+          const fieldsToAdvance = savedFields.length
+            ? savedFields
+            : Object.keys(request.changes || {}).filter(name => !skippedSet.has(name));
+          for (const fieldName of fieldsToAdvance) {
+            if (state.draft && Object.hasOwn(state.draft, fieldName)) {
+              nextBase[fieldName] = state.draft[fieldName];
+            }
+          }
+          state.base = nextBase;
+          const errorMap = {};
+          for (const item of backendFieldErrors) {
+            if (item && typeof item.field === "string" && item.field) {
+              errorMap[item.field] = formatBackendFieldError(item);
+            }
+          }
+          for (const skippedName of skippedFields) {
+            if (skippedName && !errorMap[skippedName]) {
+              const fieldMeta = state.container?.fields?.[skippedName];
+              errorMap[skippedName] = fieldMeta && state.draft
+                ? explainInvalid(fieldMeta, state.draft[skippedName])
+                : formatBackendFieldError({field: skippedName});
+            }
+          }
+          state.fieldErrors = errorMap;
+          state.partial = true;
+          state.ok = false;
+          state.bad = false;
+          state.savedState = "";
+          const savedCount = fieldsToAdvance.length;
+          const skippedCount = Object.keys(errorMap).length || skippedFields.length;
+          state.notice = receipt.replayed
+            ? `原局部保存已确认：已保存 ${savedCount} 项有效资料，另有 ${skippedCount} 项需调整（已标红并保留原输入）。`
+            : `已保存 ${savedCount} 项有效资料，另有 ${skippedCount} 项未通过校验（已标红并保留你填写的内容，改好后可再次保存）。`;
+          paint();
+          applyFieldErrorsMap(errorMap, {jumpFirst: true});
+          if (onStatus && state.status) {
+            onStatus({...state.status, settings: {...(state.status.settings || {}), ...nextBase}});
+          }
+        } else {
+          state.partial = false;
+          state.fieldErrors = {};
+          /* 服务端只回执、不回带新快照时（配置总线就是这样），本地基线还是
+             保存前的值：底部会继续写「有未保存的改动」，紧接着的补偿读取又会把
+             「已保存」覆盖成「改动已与当前配置一致，无需再次保存」——看起来像
+             根本没保存。回执已经确认写入的正是这些值，先把基线前移，让成功状态
+             立即可见；随后那次读取只负责校准服务端归一化后的值。 */
+          if (!freshValues) state.base = {...state.draft};
+          if (typeof receipt.edit_token === "string" && receipt.edit_token.length === 64 && state.status) {
+            state.status = {...state.status, edit_token: receipt.edit_token};
+          }
+          /* 幂等重放：勾画两遍，视觉上区分「新写入」与「复用旧请求确认」。 */
+          state.savedState = receipt.replayed ? " is-saved is-replayed" : " is-saved";
+          state.ok = true;
+          state.notice = receipt.replayed
+            ? "原保存已确认：这次沿用同一个操作标识，没有重复写入。"
+            : "已保存。按该分区的作用范围生效。";
+          paint();
+          /* 有的分区不回带新快照（记忆分区的保存确认只有操作结果），
+             但写入后 edit_token 已经轮换：不重新读一次，下一次保存会拿着旧令牌
+             去撞版本冲突。这里补一次读取，让令牌与基线跟上。
+             注意要放在 paint() 之后：refresh() 会自己重绘并给出「已读取」提示，
+             先读的话保存成功的动效就看不见了。
+             quiet：这次读取只校准基线，不该把刚给出的「已保存」换成别的提示。 */
+          if (!freshValues) void refresh({quiet: true});
+          setTimeout(() => {
+            if (state.savedState) { state.savedState = ""; paint(); }
+          }, receipt.replayed ? 1800 : 1300);
+        }
       } catch (problem) {
         state.busy = false;
         state.bad = true;
@@ -3156,15 +4559,30 @@ window.CompanionWorkbench = (() => {
         /* 明确回绝：服务端已答复「没有写入」，待核对请求到此为止；草稿保留，
            用户改完可以重新保存。只有连接层/宿主内部错误才继续等待核对——
            那两种情况写入可能已经落库，重发会变成第二次写。 */
-        const refused = problem.confirmed || conflict
+        const httpStatus = Number(problem?.status || problem?.statusCode || problem?.response?.status || 0);
+        const isClient4xx = httpStatus >= 400 && httpStatus < 500;
+        const refused = problem.confirmed || conflict || isClient4xx
           || (!!problemCode && !isUncertainCode(problemCode));
         if (refused) {
            state.pending = null; state.pendingReason = ""; savePending();
            clearAutoRecovery(request.operation_key);
            state.stale = conflict || fenced;
+           state.partial = false;
+           const backendErrors = Array.isArray(problem?.field_errors)
+             ? problem.field_errors
+             : (Array.isArray(problem?.details?.field_errors) ? problem.details.field_errors : []);
+           const errorMap = {};
+           for (const item of backendErrors) {
+             if (item && typeof item.field === "string" && item.field) {
+               errorMap[item.field] = formatBackendFieldError(item);
+             }
+           }
+           state.fieldErrors = errorMap;
            state.notice = conflict
              ? localized(problem, "配置已经更新。草稿已保留，读取新版本后再核对。")
-             : refusalNotice(problem, problemCode);
+             : Object.keys(errorMap).length
+               ? `有 ${Object.keys(errorMap).length} 项未通过校验（首项：${Object.values(errorMap)[0]}）。改动已保留，修正标红项后可重新保存。`
+               : refusalNotice(problem, problemCode);
         } else {
            state.pendingReason = localized(problem, "连接没有返回保存确认。");
            state.pending.pending_reason = state.pendingReason.slice(0, 512);
@@ -3176,6 +4594,9 @@ window.CompanionWorkbench = (() => {
            state.bad = false;
          }
         paint();
+        if (refused && Object.keys(state.fieldErrors || {}).length) {
+          applyFieldErrorsMap(state.fieldErrors, {jumpFirst: true});
+        }
         if (fenced && refused && dirty()) await refresh({force: true});
       }
     }
@@ -3194,6 +4615,25 @@ window.CompanionWorkbench = (() => {
       state.bad = false; state.ok = false;
       paint();
       await refresh({force: true, allowCache: false});
+    }
+
+    function stageFields(changes) {
+      const entries = Object.entries(changes);
+      if (!entries.length || locked() || !state.draft || state.stale
+          || Object.keys(state.conflicts).length) return false;
+      if (!entries.every(([name, value]) => {
+        const item = state.container?.fields[name];
+        return item && (!item.editable.length || item.editable.includes(item.writeLayer || state.container.writeLayer))
+          && valid(item, value);
+      })) return false;
+      const names = Object.keys(changes);
+      Object.assign(state.draft, changes);
+      resets_ = resets_.filter(name => !names.includes(name));
+      state.savedState = "";
+      state.notice = "";
+      state.bad = false; state.ok = false;
+      paint();
+      return true;
     }
 
     async function saveField(name, value) {
@@ -3229,12 +4669,43 @@ window.CompanionWorkbench = (() => {
     }
     function stop() { clearTimeout(state.timer); state.timer = null; }
 
+    const onConfigTierChanged = () => {
+      if (state.status && mountPoint()?.isConnected !== false) paint();
+    };
+    const onExternalConfigChanged = event => {
+      const detail = event?.detail && typeof event.detail === "object" ? event.detail : {};
+      if (detail.source === "workbench" && detail.instanceId === state.instanceId) return;
+      const matchesGroup = !detail.group
+        || detail.group === group
+        || (detail.voice === true && group === "conversation.presentation");
+      if (!matchesGroup) return;
+      clearReadCache(group);
+      if (mountPoint()?.isConnected === false) return;
+      if (state.busy || state.loading || state.pending || dirty()) return;
+      if (detail.settings && typeof detail.settings === "object" && state.status?.settings && detail.group === group) {
+        const merged = {...state.status.settings, ...detail.settings};
+        state.status = {
+          ...state.status,
+          settings: merged,
+          ...(typeof detail.editToken === "string" && detail.editToken ? {edit_token: detail.editToken} : {}),
+        };
+        if (state.base) state.base = {...state.base, ...detail.settings};
+        if (state.draft) state.draft = draftFrom(merged, state.status);
+        if (onStatus) onStatus(state.status);
+        paint();
+      }
+      void refresh({force: true, allowCache: false, quiet: true});
+    };
+
     function mount() {
       /* 登记在上面的两个提前返回之前：宿主判断「有没有未保存改动」时，
          一个正在显示「未连接」提示的实例不该被漏掉（它的草稿可能还在）。 */
       registerInstance(handle);
       bind();
       window.addEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.addEventListener("companion:config-tier-changed", onConfigTierChanged);
+      window.addEventListener("companion:config-changed", onExternalConfigChanged);
+      window.addEventListener("companion:voice-config-changed", onExternalConfigChanged);
       if (!window.CompanionProduct?.hosted?.()) {
         const root = mountPoint();
         if (root) root.innerHTML = `<p class="wb-notice">${icon("info")}`
@@ -3263,6 +4734,7 @@ window.CompanionWorkbench = (() => {
        不重复读取，避免切换区域产生多余往返。
        endpoint 变了（换了对象或角色）才需要真正重挂。 */
     function attach() {
+      registerInstance(handle);
       bind();
       paint();
     }
@@ -3276,6 +4748,9 @@ window.CompanionWorkbench = (() => {
       autoRecoveryKey = "";
       unbind();
       window.removeEventListener("companion:catalogs-updated", refreshCatalogs);
+      window.removeEventListener("companion:config-tier-changed", onConfigTierChanged);
+      window.removeEventListener("companion:config-changed", onExternalConfigChanged);
+      window.removeEventListener("companion:voice-config-changed", onExternalConfigChanged);
        state.status = null; state.container = null; state.draft = null; state.base = null;
        state.pendingReason = "";
       state.busy = false; state.loading = false; state.notice = ""; state.bad = false;
@@ -3283,6 +4758,7 @@ window.CompanionWorkbench = (() => {
       state.stale = false; state.conflicts = {};
       state.visibleGroupIds = null;
       state.navigationLimit = navigationLimit;
+      state.collapsibleOpen = {};
       resets_ = [];
       emitState();
     }
@@ -3339,6 +4815,7 @@ window.CompanionWorkbench = (() => {
       try {
         const body = {
           operation_key: crypto.randomUUID(),
+          ...(requestSection ? {section: requestSection} : {}),
           ...(targetFields ? {fields: targetFields.map(wireName)} : {}),
           ...(saveLayer ? {layer: saveLayer} : {}),
         };
@@ -3358,9 +4835,38 @@ window.CompanionWorkbench = (() => {
           state.base = {...fresh.settings};
           state.draft = draftFrom(fresh.settings, fresh);
           state.conflicts = {};
+          state.ttsFeedback = {};
           state.stale = false;
           resets_ = targetFields ? resets_.filter(name => !targetFields.includes(name)) : [];
           if (onStatus) onStatus(fresh);
+        }
+        const resetFields = Array.isArray(result.reset_fields) ? result.reset_fields : (targetFields || []);
+        const voiceReset = group === "conversation.presentation"
+          && (!targetFields || resetFields.some(name => String(name || "").startsWith("voice_")));
+        const resetDetail = {
+          source: "workbench",
+          instanceId: state.instanceId,
+          group,
+          endpoint,
+          layer: state.container?.writeLayer || "window",
+          changedFields: resetFields,
+          editToken: state.status?.edit_token || "",
+          voice: voiceReset,
+        };
+        if (typeof window.CompanionProduct?.emitConfigChanged === "function") {
+          window.CompanionProduct.emitConfigChanged(resetDetail);
+        } else {
+          clearReadCache();
+          window.CompanionProduct?.invalidateGetCache?.();
+          try {
+            if (typeof window.dispatchEvent === "function") {
+              const mk = name => (typeof window.CustomEvent === "function"
+                ? new window.CustomEvent(name, {detail: resetDetail})
+                : Object.assign(new Event(name), {detail: resetDetail}));
+              window.dispatchEvent(mk("companion:config-changed"));
+              if (voiceReset) window.dispatchEvent(mk("companion:voice-config-changed"));
+            }
+          } catch {}
         }
         state.busy = false;
         state.ok = true;
@@ -3384,14 +4890,72 @@ window.CompanionWorkbench = (() => {
       }
     }
 
+    function refreshFieldNotes() {
+      const root = mountPoint();
+      if (!root || !state.container || !state.draft) return;
+      for (const [name, item] of Object.entries(state.container.fields || {})) {
+        if (typeof item.note !== "function") continue;
+        const slot = root.querySelector?.(`[data-wb-field-note="${name}"]`);
+        if (slot) {
+          slot.innerHTML = item.note(state.draft[name], state) || "";
+          hydrateLucide(slot);
+        }
+      }
+    }
+
+    function openCollapsibleGroup(groupId) {
+      const id = String(groupId || "").trim();
+      if (!id) return false;
+      state.collapsibleOpen ||= {};
+      const ownsGroup = Boolean(
+        state.container?.groups?.some(group => String(group.id || "") === id)
+        || (Array.isArray(sections) && sections.some(group => String(group.id || "") === id))
+      );
+      const root = mountPoint();
+      const safeId = globalThis.CSS?.escape?.(id) || id.replace(/["\\]/g, "\\$&");
+      const details = root?.querySelector?.(`details[data-wb-group="${safeId}"]`) || null;
+      if (!ownsGroup && !details) return false;
+      state.collapsibleOpen[id] = true;
+      if (details) details.open = true;
+      return true;
+    }
+
     /* 句柄不能叫 api：同一作用域里已有一个 async function api（桥调用）。 */
-    const handle = {group, title, mount, attach, unmount, refresh, state, save, saveField, resetWindowOverrides, stop,
-      start: schedule, selectSection, setVisibleGroups, dirty, changedFields, saveBeforeLeave, discard,
+    const handle = {group, title, mount, attach, unmount, refresh, refreshFieldNotes, state, save, saveField, stageFields, resetWindowOverrides, stop,
+      start: schedule, selectSection, setVisibleGroups, openCollapsibleGroup, dirty, changedFields, saveBeforeLeave, discard,
+      mountPoint,
       connected: () => { const root = mountPoint(); return !!root && root.isConnected !== false; }};
     return handle;
   }
 
-  return {create, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
+  function openCollapsibleGroup(groupId, scopeNode = null) {
+    const id = String(groupId || "").trim();
+    if (!id) return false;
+    let opened = false;
+    for (const entry of LIVE) {
+      try {
+        if (scopeNode) {
+          const host = entry.mountPoint?.();
+          const matchesScope = !host
+            || host === scopeNode
+            || (typeof host.contains === "function" && host.contains(scopeNode))
+            || (typeof scopeNode.contains === "function" && scopeNode.contains(host));
+          if (!matchesScope) continue;
+        }
+        if (entry.openCollapsibleGroup?.(id)) opened = true;
+      } catch {}
+    }
+    if (!opened && scopeNode) {
+      for (const entry of LIVE) {
+        try {
+          if (entry.openCollapsibleGroup?.(id)) opened = true;
+        } catch {}
+      }
+    }
+    return opened;
+  }
+
+  return {create, openCollapsibleGroup, invalidateCache: clearReadCache, dismissScopeHints, scopeHintMarkup, scopeHintClick, scopeHintKeydown, scopeHintReset, scopeObjectForEndpoint, saveScopeLabel, errors, LAYER_LABELS, contract, valid, toDisplay, fromDisplay, choiceText,
     /* 来源清单的点击裁决是纯函数，事件处理器与测试共用它，避免界面与写回值各算一套。 */
     resolveSourceToggle,
     /* 词条解析也对外：配置覆盖自检要拿它验证注册默认值读得懂，避免审计脚本

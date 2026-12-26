@@ -14,7 +14,6 @@ const {cookiePreferences} = require("./fixtures/browser_preferences_server.cjs")
 
 test("完整小屋按当前 Bot 与角色切换工作区", {skip:chromium ? false : "未安装 playwright"}, async t => {
   const data = fixture();
-  const css = JSON.parse(read("css-sources.json")).map(read).join("\n");
   const server = http.createServer(async (request, response) => {
     const pathname = decodeURIComponent(new URL(request.url, "http://test").pathname);
     if (pathname === "/rpc") {
@@ -27,7 +26,6 @@ test("完整小屋按当前 Bot 与角色切换工作区", {skip:chromium ? fals
       return;
     }
     const file = pathname === "/" ? "index.html" : pathname.slice(1);
-    if (file === "bundle.css") { response.setHeader("Content-Type", "text/css"); response.end(css); return; }
     const types = {".js":"application/javascript",".css":"text/css",".html":"text/html",".webp":"image/webp",".json":"application/json",".svg":"image/svg+xml"};
     try {
       const content = fs.readFileSync(path.join(pageRoot,file));
@@ -165,17 +163,15 @@ test("完整小屋按当前 Bot 与角色切换工作区", {skip:chromium ? fals
     await openModelConfig();
     await page.waitForFunction(()=>document.querySelector("select[data-model-field='provider'] option:checked")?.textContent.includes("model-a"));
     await closeModelConfig();
-    assert.equal(await page.locator("[data-model-layer='window']").isDisabled(),true);
+    assert.equal(await page.locator("[data-model-active-layer='role']").count(),1);
     await page.locator("[data-role-window]").selectOption("group-a");
     await page.waitForFunction(()=>CompanionProduct.selection().target_id === "group-a");
-    await page.locator("[data-model-layer='window']").click();
-    await page.waitForFunction(()=>document.querySelector("[data-model-layer='window']")?.getAttribute("aria-pressed")==="true");
+    await page.waitForFunction(()=>document.querySelector("[data-model-active-layer='window']") !== null);
     assert.ok(data.calls.some(call=>call.endpoint.endsWith("/group-a/roles/shared-role/model") && call.params.layer === "window"));
   });
 
   await t.test("有真实模型草稿时取消切换保留角色与输入", async () => {
     await closeModelConfig();
-    await page.locator("[data-model-layer='role']").click();
     await openModelConfig("memory.reflect");
     const adv = page.locator("[data-fncard='memory.reflect'] .model-adv");
     if ((await adv.getAttribute("open")) === null) {

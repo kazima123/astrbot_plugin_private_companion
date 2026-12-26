@@ -47,7 +47,7 @@ from .quota_adapters import (
 )
 from .quota_adapters.base import same_origin, validate_proxy_url
 from .quota_adapters.newapi import _known_alias_roots
-from .quota_adapters.official import _official_logo_hints
+from .quota_adapters.official import _official_logo_hints, is_siliconflow_cn
 from .service_balance_provider import _catalog as _balance_provider_catalog
 
 logger = logging.getLogger(__name__)
@@ -243,7 +243,9 @@ class QuotaWatchService:
         """Return ``(public_provider_choices, server_only_connections_by_id)``."""
         base = self._base_controller()
         context = getattr(base, "context", None)
-        providers_by_id, suppliers_by_id, connections = collect_provider_inventory(base, session)
+        providers_by_id, suppliers_by_id, connections = collect_provider_inventory(
+            base, session, include_siliconflow_semantic=True,
+        )
 
         # Group by deduplicated cluster_id (provider_source_id or standalone provider id).
         grouped_public: dict[str, dict[str, Any]] = {}
@@ -363,6 +365,29 @@ class QuotaWatchService:
         public_list = sorted(grouped_public.values(), key=lambda x: (not x["enabled"], x["label"].lower(), x["id"]))
         return public_list, grouped_conn
 
+    def _key_check_only_ids(
+        self,
+        stations: list[QuotaStationSpec],
+        connections: dict[str, dict[str, Any]] | None = None,
+    ) -> set[str]:
+        """Identify CN key checks even for stations saved before the API migration."""
+        result = set()
+        for station in stations:
+            if station.adapter_id != "siliconflow":
+                continue
+            url = station.base_url
+            if station.source_mode == "astrbot_provider":
+                if connections is None:
+                    _, connections = self._discover_astrbot_suppliers()
+                url = connections.get(station.astrbot_provider_id, {}).get("api_base", "")
+            if is_siliconflow_cn(url):
+                result.add(station.id)
+        return result
+
+    def enabled_balance_stations(self, stations: list[QuotaStationSpec]) -> list[QuotaStationSpec]:
+        check_only = self._key_check_only_ids(stations)
+        return [st for st in stations if st.enabled and st.id not in check_only]
+
     def legacy_seed_stations(self) -> tuple[QuotaStationSpec, ...]:
         """Return projected legacy station as an atomic seed when stations.json has not yet been written."""
         if self.store.exists():
@@ -376,6 +401,12 @@ class QuotaWatchService:
         edit_token: object,
         payload: object,
     ) -> tuple[QuotaStationSpec, list[QuotaStationSpec], QuotaAwarenessPolicy, str]:
+        if (
+            isinstance(payload, dict)
+            and payload.get("adapter_id") == "siliconflow"
+            and payload.get("source_mode") == "astrbot_provider"
+        ):
+            payload = {**payload, "auth_token": "", "clear_auth_token": True}
         return self.store.upsert_station(
             edit_token,
             payload,
@@ -757,6 +788,69 @@ class QuotaWatchService:
                 cached[snap.station_id] = snap
         return cached
 
+    def read_cached_for_awareness(
+        self,
+        specs: list[QuotaStationSpec] | None = None,
+        *,
+        schedule_refresh: bool = True,
+        session: Any = None,
+    ) -> tuple[dict[str, QuotaSnapshot], bool]:
+        """Return cached quota snapshots immediately (<5ms) without blocking on upstream HTTP.
+
+        When ``schedule_refresh`` is True and any participating/enabled station is stale or
+        missing, schedules a single-flight background refresh task on the running event loop.
+        """
+        cached, _ = self.snapshot_cache.all()
+        scheduled = False
+        if schedule_refresh:
+            scheduled = self.maybe_schedule_background_refresh(session=session)
+            if not scheduled and specs:
+                now = self._current_time()
+                needs_probe = False
+                for spec in specs:
+                    if not spec.enabled:
+                        continue
+                    snap = cached.get(spec.id)
+                    if snap is None or not snap.checked_at:
+                        needs_probe = True
+                        break
+                    try:
+                        checked = datetime.fromisoformat(snap.checked_at)
+                        if checked.tzinfo is None:
+                            checked = checked.replace(tzinfo=timezone.utc)
+                        ttl = min(float(spec.interval_sec), AWARENESS_SNAPSHOT_FRESHNESS_CAP_SECONDS)
+                        if not (0 <= (now - checked).total_seconds() <= ttl):
+                            needs_probe = True
+                            break
+                    except ValueError:
+                        needs_probe = True
+                        break
+                if needs_probe:
+                    scheduled = self._schedule_background_refresh_now(session=session)
+        return cached, bool(scheduled or self.is_background_refresh_running())
+
+    def _schedule_background_refresh_now(self, *, session: Any = None) -> bool:
+        if self._bg_task is not None and not self._bg_task.done():
+            return False
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+
+        async def _bg() -> None:
+            try:
+                await asyncio.sleep(DEFAULT_BACKGROUND_DEBOUNCE_SECONDS)
+                await self.refresh_all(force=False, session=session)
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.warning("[CompanionV2] 后台额度刷新失败 error_type=%s", type(exc).__name__)
+
+        task = loop.create_task(_bg(), name="companion-quota-bg-refresh")
+        self._bg_task = task
+        task.add_done_callback(lambda t: setattr(self, "_bg_task", None) if self._bg_task is t else None)
+        return True
+
     def maybe_schedule_background_refresh(self, *, session: Any = None) -> bool:
         """Schedule a non-blocking refresh if any enabled station snapshot is due."""
         stations, _awareness, _token, _legacy = self._effective_stations()
@@ -783,26 +877,7 @@ class QuotaWatchService:
                 break
         if not any_due:
             return False
-        if self._bg_task is not None and not self._bg_task.done():
-            return False
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return False
-
-        async def _bg() -> None:
-            try:
-                await asyncio.sleep(DEFAULT_BACKGROUND_DEBOUNCE_SECONDS)
-                await self.refresh_all(force=False, session=session)
-            except asyncio.CancelledError:
-                return
-            except Exception as exc:
-                logger.warning("[CompanionV2] 后台额度刷新失败 error_type=%s", type(exc).__name__)
-
-        task = loop.create_task(_bg(), name="companion-quota-bg-refresh")
-        self._bg_task = task
-        task.add_done_callback(lambda t: setattr(self, "_bg_task", None) if self._bg_task is t else None)
-        return True
+        return self._schedule_background_refresh_now(session=session)
 
     async def detect(
         self,
@@ -980,6 +1055,10 @@ class QuotaWatchService:
         """Assemble the complete secret-free dashboard response."""
         stations, awareness, edit_token, legacy_projected = self._effective_stations()
         snaps, updated_at = self.snapshot_cache.all()
+        astrbot_providers, connections = self._discover_astrbot_suppliers(session=session)
+        check_only = self._key_check_only_ids(stations, connections)
+        # Ignore balances cached before the domestic endpoint was retired.
+        snaps = {sid: snap for sid, snap in snaps.items() if sid not in check_only or snap.remaining is None}
         display_currency, usd_cny_rate = self._pricing_fx()
         summary = summarize_quota_portfolio(
             stations,
@@ -987,7 +1066,6 @@ class QuotaWatchService:
             display_currency=display_currency,
             usd_cny_rate=usd_cny_rate,
         )
-        astrbot_providers, _connections = self._discover_astrbot_suppliers(session=session)
         provider_usage = self._collect_provider_usage(runtime, session) if runtime is not None else {}
 
         snaps_out: dict[str, dict[str, Any]] = {}
@@ -1001,7 +1079,7 @@ class QuotaWatchService:
             snaps_out[sid] = snap_dict
 
         return {
-            "stations": [st.to_public_dict() for st in stations],
+            "stations": [{**st.to_public_dict(), "key_check_only": st.id in check_only} for st in stations],
             "snapshots": snaps_out,
             "summary": summary,
             "awareness": awareness.to_dict(),

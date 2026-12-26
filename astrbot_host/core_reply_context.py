@@ -5,19 +5,29 @@ This bridge only reads the domain owners' authorized background. It never
 admits a V2 reply batch, invokes a model or starts a worker.
 """
 
+import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 import json
 import logging
+import re
+import threading
 import time
+from typing import Any
+from zoneinfo import ZoneInfo
 
 from companion_v2.conversation.foreground import ContextContribution, ContributionState
 from companion_v2.conversation.awareness_context import INSTRUCTION as CROSS_WINDOW_INSTRUCTION
+from companion_v2.conversation.desktop_presence import DESKTOP_PRESENCE_INSTRUCTION
 from companion_v2.conversation.device_context import DEVICE_CONTEXT_INSTRUCTION
 from companion_v2.conversation.growth_context import ROLE_GROWTH_INSTRUCTION
 from companion_v2.conversation.health_context import HEALTH_INSTRUCTION
-from companion_v2.conversation.life_context import LIFE_INSTRUCTION, PUBLIC_READING_INSTRUCTION
+from companion_v2.conversation.life_context import (
+    PUBLIC_READING_INSTRUCTION,
+    dream_fragment_projection,
+    life_reference_instruction,
+)
 from companion_v2.conversation.location_context import LOCATION_CONTEXT_INSTRUCTION
 from companion_v2.conversation.open_items_context import INSTRUCTION as OPEN_ITEMS_INSTRUCTION
 from companion_v2.conversation.phone_context import PHONE_CONTEXT_INSTRUCTION
@@ -36,9 +46,13 @@ from companion_v2.conversation.relationship_context import RELATIONSHIP_INSTRUCT
 from companion_v2.conversation.screen_context import SCREEN_CONTEXT_INSTRUCTION
 from companion_v2.conversation.self_review_context import SELF_REVIEW_INSTRUCTION
 from companion_v2.conversation.style_context import EXPRESSION_STYLE_INSTRUCTION
-from companion_v2.execution.models import TaskError, digest, encode, require
+from companion_v2.execution.models import TaskError, digest, encode, require, stamp
 from companion_v2.delivery.history import CONTEXT_INSTRUCTION as SENT_MESSAGE_INSTRUCTION
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.agenda.planning_config import (
+    SCHEDULE_MODE_CONTINUOUS,
+    SCHEDULE_MODE_ORCHESTRATED,
+)
 from companion_v2.knowledge.members import MEMBER_CLUE_INSTRUCTION
 from companion_v2.role_work.state.service import INSTRUCTION as STATE_INSTRUCTION
 from companion_v2.sources.dependencies import validation_batch
@@ -48,6 +62,9 @@ from companion_v2.system_prompts.catalog import (
 from companion_v2.system_prompts.context import SystemPromptContext
 from .core_reply_health import health_perception_snapshot, reality_mobile_window_capable
 from .core_reply_mobile import (
+    desktop_live_capture_window_capable,
+    desktop_presence_snapshot,
+    desktop_presence_window_capable,
     device_scene_snapshot,
     location_scene_snapshot,
     phone_scene_snapshot,
@@ -56,49 +73,86 @@ from .core_reply_mobile import (
 
 
 logger = logging.getLogger(__name__)
+_DAILY_PIN_CACHE_LOCK = threading.Lock()
+
+
+def _ensure_daily_pin_cache(application):
+    """Lazily initialize a per-application DailyPinnedHoistCache for production hoisting."""
+    if application is None:
+        return None
+    existing = getattr(application, "_daily_pin_cache", None)
+    if existing is not None:
+        return existing
+    with _DAILY_PIN_CACHE_LOCK:
+        existing = getattr(application, "_daily_pin_cache", None)
+        if existing is not None:
+            return existing
+        from .core_reply_extra_slimmer import DailyPinnedHoistCache
+        cache = DailyPinnedHoistCache(runtime=getattr(application, "runtime", None))
+        try:
+            setattr(application, "_daily_pin_cache", cache)
+        except (AttributeError, TypeError):
+            return None
+        return cache
+
+
+def invalidate_daily_pin_cache(
+    application,
+    *,
+    context_key: str | None = None,
+    section: str | None = None,
+) -> int:
+    """Explicitly evict daily-pinned Layer-2 blocks after permission or manual edits."""
+    if application is None:
+        return 0
+    cache = getattr(application, "_daily_pin_cache", None)
+    if cache is None and getattr(application, "runtime", None) is not None:
+        cache = _ensure_daily_pin_cache(application)
+    invalidate = getattr(cache, "invalidate", None)
+    if not callable(invalidate):
+        return 0
+    try:
+        return int(invalidate(role_key=context_key, section=section) or 0)
+    except TypeError:
+        return int(invalidate(role_key=context_key) or 0)
 GROUP_INSTRUCTION = (
-    "当前是群聊，回复面向本群。当前发言者只代表本人，群公共记忆中的旧话保留各自账号和时间，"
-    "不当作当前成员的新发言或全群共识。熟人卡、已归属的成员资料和近期互动可帮助延续本群的相处方式，"
-    "互动边不证明现实关系、私聊关系或权限；私人关系资料不用于替代当前发言者的明确表达。"
-    "current_person_card 只属于 current_group_speaker 的 native_account_id，不是群里其他人的资料；"
-    "current_group_speaker 只代表本轮发言者，不是群历史里所有消息的说话人；不同 speaker_id 就是不同的人，"
-    "不能把上一位的称呼、昵称、话头或情绪安到当前发言者身上。"
-    "称呼只在资料明确给出 address_name 且适合当前群公开场合时使用；没有 address_name 的成员一律省略称呼或使用中性表达，"
-    "资料标注为私聊专属或与当前群公开称呼不符时改用 display_name，"
-    "不得对没有称呼记录的人使用宝贝、亲爱的、老公、老婆、宝宝等亲昵词，私聊称呼不得外溢到群聊。"
-    "同名、旧名复用或 name_collision=true 只说明名称撞车，必须以账号区分，不能据此认亲、合并身份或套用称呼。"
-    "群内 @ 归因以群聊本轮提及事实为准；只有未提供该事实时才使用本轮文本里的 <提及自己>、[提及机器人] 和 [提及账号 X] 标记。"
-    "<提及自己> 固定指接收本消息的本 Bot，不是发言者；其他 @ 保留原文。提及位置属于原句语义，被提及不等于被要求回答；按完整句意区分回答者、听众与被谈论对象，需要旁听时可选择 skip。人格名、角色名、群名片别名、"
-    "known_names 和旧记忆里的昵称都不是“在叫我”的证据：即使与别人提到或 @ 的名字相同，也不要接成"
-    "“在叫我/你刚才叫我/是在叫我吗”；第三人称谈论同名角色不等于直接呼唤。"
+    "当前是群聊，像在群里和熟人随口搭话一样自然开口，保持角色原本的脾气与分寸，不端客服腔、不说教。"
+    "按 speaker_id 与本轮提及事实区分每位说话人和对话对象：同名账号按 ID 区分，旁人第三人称聊到同名角色不算在叫你；"
+    "没把握的具体细节就像朋友一样随口问一句，别硬猜。"
+    "称呼只用适合本群公开场合的已知称呼（拿不准时省略称呼），不把私聊专属称呼与私密往事外溢到群里。"
 )
 CURRENT_TIME_MEANING = (
-    "current_local_time 是系统时钟按当前窗口配置时区投影出的本轮时间，用于理解现在、今天和问候时段。"
-    "历史消息与摘要保留各自日期，不能充当当前时间。"
+    "current_local_time 为当前窗口时区的本轮时间；若标注 timezone_mode=\"follow_user\"（同频陪伴），"
+    "你的生活时钟与昼夜作息已和该时区同步，直接按该时间感受昼夜，无需自行换算境外 UTC 时差。"
+)
+SENT_INVITATION_RULE = (
+    "演练情境不证明现实经历或约定。实际行动先确认对方意愿，按实际能力、授权和工具结果回应。"
 )
 SENT_CONTINUATION_INSTRUCTION = (
-    SENT_MESSAGE_INSTRUCTION +
-    "这些是你自己在当前窗口已经发出的消息，可能尚未出现在 AstrBot 的普通会话历史中。"
-    "把它们按 delivered_at 放回对话顺序；理解本轮简短回应时，优先承接最近仍未结束的话头或具体邀请，"
-    "不要无由回到更早的吃饭、休息或其他提醒。若后续对话已明确换题、拒绝或结束，则尊重该变化。"
-    "主动消息不是对某条更早用户消息的回复：如果一条主动消息发出后用户又发了新消息，本轮只回答最新这条，"
-    "不要把上一条尚未被逐字回应的用户消息补答进来或拼成一次回复；只有最新消息明确追问上一条时，才回看它。"
-    "承接旧话头时只能引用真实出现过的原话：历史或本条材料里没有的句子，不能说成“你之前那句”，"
-    "也不能替对方补出一句被打断、说了一半的话；拿不准就不提这层承接。"
-    "本轮确实在回应一项邀请时，顺着对方的选择。答应就接住原活动，只确认下一步真正需要的细节；"
-    "婉拒或在忙就一笔带过，跟着对方的话题走。说改天或还没想好就把时间留着，有明确约定再记到日程；"
-    "对方提了别的安排就先回应那个。没有回应时让邀约停在原处，保留对方下一次开口的空间。"
-    "聊天中的共同想象可以自然接着聊；开局、建房、拨号或安排提醒要有明确意愿，按实际能力、授权和工具结果回应。"
-    "管理员知情的合成演练所产生的正文仍确实已发送，但其中情境不证明现实经历或约定；"
-    "可承接用户此刻明确表达的意愿，不能据此补造事实、已有授权或安排。"
+    SENT_MESSAGE_INSTRUCTION
+    + "按 delivered_at 接续主动消息，优先顺着最近还没聊完的话头或具体邀约往下聊："
+    "当 interaction_gap 标注 thread_state=\"awaiting_reply_to_proactive\" 且 intervening_messages=0 时，"
+    "说明对方正在直接回你那条主动消息，隔了数小时或跨天也自然接回话头；"
+    "若用户已另起新话题，只回最新这句，不必补答更早旧话。顺着对方的答应、婉拒或改期自然应答，只引述真实出现过的原话；"
+    "回复正文直接自然开口，绝不要模仿或自行输出任何【已送达主动消息 · …】等带时间戳的方括号标签外壳。"
+    + SENT_INVITATION_RULE
 )
 LEGACY_MEMORY_INSTRUCTION = (
-    "这些是经过身份映射的旧版历史资料，保留各自时间与来源。旧偏好、旧情绪、未完话头和承诺只说明当时，"
-    "不恢复旧任务或授权，也不当作当前状态；结合本轮表达自然回忆，需要更多细节时继续查询历史记忆。"
+    "旧版迁入资料保留各自时间与来源，仅代表当时的偏好、情绪或未完话头，顺着本轮语境自然回忆，需细节时再查历史记忆。"
 )
+EDITABLE_STATIC_MATERIAL_RULES = frozenset({
+    "memory",
+    "knowledge",
+    "relationship",
+    "first_person_thinking_monologue",
+    "voice_rules",
+    "voice_drama",
+    "voice_s3_pro",
+    "voice_indextts",
+    "voice_breeze",
+})
 PRIVATE_GROUP_CONTEXT_INSTRUCTION = (
-    "这段摘要只用于理解当前发言者，不要向群内其他人复述私聊原文、称呼、关系细节或时间；"
-    "不要声称这些内容是在群里说的，也不要据此推断其他人的私聊。"
+    "私聊摘要仅帮你心里有数地理解当前发言者，群内公开接话时不复述私聊原文、私密称呼或私人细节。"
 )
 
 
@@ -120,9 +174,133 @@ class CoreReplyPrompt:
     perception_policy: str | None = None
     native_contact_parts: tuple[tuple[str, int], ...] = ()
     static_contract_features: dict[str, bool] | None = None
+    section_snapshots: tuple[dict, ...] = ()
+    daily_pin_date: str = ""
+    static_material_rules: dict[str, str] | None = None
+    message_alias_map: dict[str, str] | None = None
+    message_alias_meta: dict[str, dict] | None = None
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
+
+
+DAILY_CALENDAR_PIN_HEADER = "【今日静态日历与重要日期】"
+_DYNAMIC_CLOCK_KEYS = frozenset({"timezone", "local_date", "local_time", "period", "timezone_mode"})
+
+
+def _extract_daily_static_calendar(perception_data: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract day-invariant calendar and personal-date entries for Layer-2 daily pinning."""
+    pinned: dict[str, Any] = {}
+    local_cal = perception_data.get("local_calendar_context")
+    if isinstance(local_cal, Mapping):
+        static_cal = {k: v for k, v in local_cal.items() if k not in ("local_time", "period")}
+        if any(k not in _DYNAMIC_CLOCK_KEYS for k in static_cal):
+            pinned["local_calendar_static"] = static_cal
+    personal_dates = perception_data.get("personal_date_context")
+    if isinstance(personal_dates, Mapping) and (
+        personal_dates.get("entries") or personal_dates.get("auto_anniversaries")
+    ):
+        pinned["personal_date_context"] = dict(personal_dates)
+    return pinned
+
+
+def _prior_user_input_at(runtime, context, native_input, cutoff) -> str | None:
+    """Return the latest prior user input timestamp before this turn in this private window."""
+    if runtime is None or not callable(getattr(runtime, "read_one", None)):
+        return None
+    context_key = getattr(context, "key", None)
+    if not isinstance(context_key, str) or not context_key:
+        return None
+    current_event_id = str(getattr(native_input, "event_id", "") or "")
+    cutoff_iso = stamp(cutoff) if isinstance(cutoff, datetime) else str(cutoff or "")
+    try:
+        row = runtime.read_one(
+            """SELECT observed_at FROM conversation_native_observations
+               WHERE context_key = ? AND kind = 'input' AND delivery_state = 'input_observed'
+                 AND observed_at < ? AND event_id != ?
+               ORDER BY observed_at DESC, observation_id DESC LIMIT 1""",
+            (context_key, cutoff_iso, current_event_id),
+        )
+    except Exception:
+        return None
+    if row is None:
+        return None
+    value = row["observed_at"] if isinstance(row, Mapping) or hasattr(row, "keys") else row[0]
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _laya_requests_memory_recall(laya_decision) -> bool:
+    """Return True when an upstream structured Laya decision asks for memory/source recall."""
+    if not isinstance(laya_decision, Mapping):
+        return False
+    need = str(laya_decision.get("memory_recall_need") or "").strip().lower()
+    if need in ("light", "deep", "high", "required"):
+        return True
+    if laya_decision.get("recall_need") is True:
+        return True
+    bundle = laya_decision.get("turn_intent_bundle")
+    if isinstance(bundle, Mapping):
+        bundle_need = str(bundle.get("memory_recall_need") or "").strip().lower()
+        if bundle_need in ("light", "deep", "high", "required"):
+            return True
+    return False
+
+
+def _filter_relevant_inspirations(
+    material: ContextContribution | None,
+    *,
+    prior_user_at: str | None,
+    input_text: str,
+    laya_decision=None,
+) -> ContextContribution | None:
+    """Inject proactive inspirations on passive turns only when structurally relevant."""
+    if material is None or material.state is not ContributionState.READY or not material.payload:
+        return material
+    try:
+        payload = json.loads(material.payload)
+    except (TypeError, ValueError):
+        return material
+    if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+        return material
+    items = payload["items"]
+    if not items:
+        return None
+    recall_requested = _laya_requests_memory_recall(laya_decision)
+    text_lower = str(input_text or "").strip().lower()
+    kept = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            kept.append(item)
+            continue
+        # 1) Linked to a post-last-user proactive message still in this turn's sent_rounds.
+        if item.get("sent_ref"):
+            kept.append(item)
+            continue
+        # 2) Shared after the prior user turn (or no prior user / no timestamp recorded).
+        shared_at = str(item.get("shared_at") or "").strip()
+        if not shared_at or not prior_user_at or shared_at >= prior_user_at:
+            kept.append(item)
+            continue
+        # 3) Upstream Laya structured recall intent with provenance present.
+        prov = item.get("provenance")
+        if recall_requested and isinstance(prov, Mapping) and prov:
+            kept.append(item)
+            continue
+        # 4) Data-driven match against the item's own provenance media/title (zero static wordlists).
+        if text_lower and isinstance(prov, Mapping):
+            matched = False
+            for field in ("media", "title"):
+                candidate = str(prov.get(field) or "").strip().lower()
+                if len(candidate) >= 2 and candidate in text_lower:
+                    matched = True
+                    break
+            if matched:
+                kept.append(item)
+    if not kept:
+        return None
+    if len(kept) == len(items):
+        return material
+    return replace(material, payload=encode({**payload, "items": kept}))
 
 
 def _compact_calendar_payload(payload):
@@ -144,20 +322,6 @@ def _compact_calendar_payload(payload):
     return cleaned
 
 
-def _person_card_is_turn_invariant(material) -> bool:
-    """Return True only when a private person_card carries zero per-turn volatile counters."""
-    payload_text = getattr(material, "payload", None)
-    if not isinstance(payload_text, str) or not payload_text.strip():
-        return False
-    try:
-        decoded = json.loads(payload_text)
-    except (TypeError, ValueError):
-        return False
-    if not isinstance(decoded, dict):
-        return False
-    return not any(key in decoded for key in _VOLATILE_PERSON_CARD_KEYS)
-
-
 def _window_static_contract_features(application, context, settings, at) -> dict[str, bool]:
     """Compute window/role-level static feature switches for system-prompt rule gating.
 
@@ -176,6 +340,7 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         "almanac": bool(calendar_on and settings.get("almanac_enabled", False)),
         "personal_date": True,
         "emoji": True,
+        "trailing_meta": True,
         "cross_window": getattr(messages, "cross_window_context", None) is not None,
         "knowledge": getattr(messages, "knowledge", None) is not None,
         "knowledge_member": getattr(messages, "knowledge", None) is not None,
@@ -183,21 +348,50 @@ def _window_static_contract_features(application, context, settings, at) -> dict
     }
     role_state_owner = getattr(messages, "role_state_context", None)
     if role_state_owner is None:
-        features.update(role_state=False, mood=False, cycle=False, schedule=False)
+        features.update(role_state=False, role_state_feeling_only=False, state_band=False,
+                        mood=False, cycle=False, schedule=False)
     else:
         state_service = getattr(role_state_owner, "service", None)
         if state_service is not None and callable(getattr(state_service, "settings", None)):
             try:
                 state_values, _ = state_service.settings(context)
                 state_on = bool(state_values.get("enabled", False))
-                features["role_state"] = state_on
-                features["mood"] = bool(state_on and state_values.get("mood_enabled", False))
-                features["cycle"] = bool(state_on and state_values.get("cycle_enabled", False))
-                features["schedule"] = bool(state_on and state_values.get("calendar_enabled", True))
+                zero_intensity = state_values.get("humanized_state_intensity") == 0
+                feeling_only = (
+                    state_values.get("reply_state_injection_mode", "full") == "feeling_only"
+                    or zero_intensity
+                )
+                features["role_state"] = bool(state_on and not feeling_only)
+                features["role_state_feeling_only"] = bool(state_on and feeling_only)
+                features["state_band"] = bool(state_on and not zero_intensity)
+                features["mood"] = bool(state_on and not feeling_only and state_values.get("mood_enabled", False))
+                cycle_hint_mode = state_values.get("reply_cycle_hint_mode", "default")
+                features["cycle"] = bool(
+                    state_on
+                    and not feeling_only
+                    and state_values.get("cycle_enabled", False)
+                    and cycle_hint_mode != "off"
+                )
+                calendar_schedule_on = bool(state_on and state_values.get("calendar_enabled", True))
+                schedule_mode = state_values.get("schedule_simulation_mode", SCHEDULE_MODE_ORCHESTRATED)
+                features["schedule"] = calendar_schedule_on
+                features["schedule_orchestrated"] = bool(
+                    calendar_schedule_on and schedule_mode == SCHEDULE_MODE_ORCHESTRATED
+                )
+                features["schedule_continuous"] = bool(
+                    calendar_schedule_on and schedule_mode == SCHEDULE_MODE_CONTINUOUS
+                )
+                features["state_projection_embodied_prose"] = bool(
+                    state_on and state_values.get("state_projection_style", "structured") == "embodied_prose"
+                )
             except Exception:
-                features.update(role_state=True, mood=True, cycle=True, schedule=True)
+                features.update(role_state=True, role_state_feeling_only=False, state_band=True,
+                                mood=True, cycle=True, schedule=True,
+                                schedule_orchestrated=True, schedule_continuous=False,
+                                state_projection_embodied_prose=False)
         else:
-            features.update(role_state=True, mood=True, cycle=True, schedule=True)
+            features.update(role_state=True, role_state_feeling_only=False, state_band=True,
+                            mood=True, cycle=True, schedule=True)
 
     expr_owner = getattr(messages, "expression_style_context", None)
     if expr_owner is None:
@@ -249,10 +443,19 @@ def _window_static_contract_features(application, context, settings, at) -> dict
         features["phone"] = mobile_capable
         features["location"] = mobile_capable
         features["device"] = mobile_capable
+        features["desktop_presence"] = desktop_presence_window_capable(application, context, at)
+        features["desktop_live_capture"] = desktop_live_capture_window_capable(application, context, at)
 
         memory_owner = getattr(application, "memory", None)
         legacy_owner = getattr(getattr(memory_owner, "query", None), "legacy", None)
-        if legacy_owner is None:
+        mem_ctx_for_feat = getattr(messages, "memory_context", None)
+        mem_delegated_feat = False
+        if mem_ctx_for_feat is not None and callable(getattr(mem_ctx_for_feat, "delegated", None)):
+            try:
+                mem_delegated_feat = bool(mem_ctx_for_feat.delegated(context))
+            except TypeError:
+                mem_delegated_feat = bool(mem_ctx_for_feat.delegated())
+        if legacy_owner is None or mem_delegated_feat:
             features["legacy_memory"] = False
         else:
             try:
@@ -263,9 +466,262 @@ def _window_static_contract_features(application, context, settings, at) -> dict
     else:
         features["group_core"] = True
         features["private_group_context"] = True
+        behavior = getattr(
+            getattr(getattr(application, "tools", None), "group_participation", None),
+            "behavior",
+            None,
+        )
+        features["group_behavior_tools"] = False
+        features["group_behavior_learning"] = False
+        if behavior is not None:
+            try:
+                behavior_settings = behavior.settings(context)
+                features["group_behavior_learning"] = behavior_settings.get("enable_group_behavior_learning") is True
+                features["group_behavior_tools"] = any(
+                    behavior_settings.get(name) is True
+                    for name in (
+                        "enable_group_behavior_learning",
+                        "enable_group_behavior_imitation",
+                        "enable_group_behavior_feedback",
+                    )
+                )
+            except Exception:
+                features["group_behavior_tools"] = False
+        from .core_reply_decision import group_admission_pre_gate_active
+        features["group_admission_pre_settled"] = group_admission_pre_gate_active(application, context)
 
-    del at
+    minimal_override = (
+        bool(settings.get("prompt_minimal_persona_mode"))
+        if isinstance(settings, Mapping) and "prompt_minimal_persona_mode" in settings
+        else (
+            bool(settings.get("minimal_persona_mode"))
+            if isinstance(settings, Mapping) and "minimal_persona_mode" in settings
+            else None
+        )
+    )
+    monologue_override = (
+        bool(settings.get("first_person_thinking_monologue_enabled"))
+        if isinstance(settings, Mapping) and "first_person_thinking_monologue_enabled" in settings
+        else (
+            bool(settings.get("first_person_thinking_monologue"))
+            if isinstance(settings, Mapping) and "first_person_thinking_monologue" in settings
+            else None
+        )
+    )
+    if minimal_override is not None and monologue_override is not None:
+        features["minimal_persona_mode"] = minimal_override
+        features["first_person_thinking_monologue"] = monologue_override
+    elif getattr(application, "reply_settings", None) is not None and callable(
+        getattr(application.reply_settings, "snapshot", None)
+    ):
+        try:
+            from companion_v2.conversation.reply_settings import (
+                GROUP as REPLY_GROUP,
+                PROMPT_DIET_DEFAULTS,
+                THINKING_MONOLOGUE_DEFAULTS,
+            )
+            reply_snap = application.reply_settings.snapshot(getattr(context, "actor", None), context, at)
+            features["minimal_persona_mode"] = (
+                minimal_override
+                if minimal_override is not None
+                else bool(
+                    reply_snap.values.get(
+                        REPLY_GROUP + ".prompt_minimal_persona_mode",
+                        PROMPT_DIET_DEFAULTS["prompt_minimal_persona_mode"],
+                    )
+                )
+            )
+            features["first_person_thinking_monologue"] = (
+                monologue_override
+                if monologue_override is not None
+                else bool(
+                    reply_snap.values.get(
+                        REPLY_GROUP + ".first_person_thinking_monologue_enabled",
+                        THINKING_MONOLOGUE_DEFAULTS["first_person_thinking_monologue_enabled"],
+                    )
+                )
+            )
+        except Exception:
+            features["minimal_persona_mode"] = bool(minimal_override) if minimal_override is not None else False
+            features["first_person_thinking_monologue"] = (
+                monologue_override if monologue_override is not None else True
+            )
+    elif runtime is not None:
+        try:
+            from companion_v2.configuration.models import ConfigLayer
+            from companion_v2.configuration.registry import FieldDefinition, ValueKind
+            from companion_v2.conversation.reply_settings import (
+                GROUP as REPLY_GROUP,
+                OWNER as REPLY_OWNER,
+                PROMPT_DIET_DEFAULTS,
+                THINKING_MONOLOGUE_DEFAULTS,
+                ReplyConfigurationOwner,
+                target_for as reply_target_for,
+            )
+            diet_field = FieldDefinition(
+                REPLY_GROUP + ".prompt_minimal_persona_mode",
+                REPLY_GROUP,
+                REPLY_GROUP,
+                ValueKind.BOOLEAN,
+                PROMPT_DIET_DEFAULTS["prompt_minimal_persona_mode"],
+                layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW),
+                owner_id=REPLY_OWNER,
+            )
+            monologue_field = FieldDefinition(
+                REPLY_GROUP + ".first_person_thinking_monologue_enabled",
+                REPLY_GROUP,
+                REPLY_GROUP,
+                ValueKind.BOOLEAN,
+                THINKING_MONOLOGUE_DEFAULTS["first_person_thinking_monologue_enabled"],
+                layers=(ConfigLayer.ROLE, ConfigLayer.WINDOW),
+                owner_id=REPLY_OWNER,
+            )
+            diet_snap = ReplyConfigurationOwner(runtime).read(
+                reply_target_for(context), (diet_field, monologue_field),
+            )
+            features["minimal_persona_mode"] = (
+                minimal_override
+                if minimal_override is not None
+                else bool(diet_snap.fields[diet_field.field_id].value)
+            )
+            features["first_person_thinking_monologue"] = (
+                monologue_override
+                if monologue_override is not None
+                else bool(diet_snap.fields[monologue_field.field_id].value)
+            )
+        except Exception:
+            features["minimal_persona_mode"] = bool(minimal_override) if minimal_override is not None else False
+            features["first_person_thinking_monologue"] = (
+                monologue_override if monologue_override is not None else True
+            )
+    else:
+        features["minimal_persona_mode"] = bool(minimal_override) if minimal_override is not None else False
+        features["first_person_thinking_monologue"] = (
+            monologue_override if monologue_override is not None else True
+        )
+
     return features
+
+
+def has_narrow_expression_style_candidates(application, context, at) -> bool:
+    """Return True when this turn has adopted style rules gated on a non-``any`` intent."""
+    if application is None or context is None:
+        return False
+    messages = getattr(application, "messages", None)
+    owner = getattr(messages, "expression_style_context", None)
+    runtime = getattr(application, "runtime", None)
+    if owner is None or runtime is None:
+        return False
+    try:
+        from companion_v2.expression.configuration import read_settings
+        from companion_v2.expression import learning as style_learning
+
+        policy = read_settings(runtime, context)
+        if not policy.applies_to(context):
+            return False
+        snapshot = owner.capture(context, at, policy=policy)
+        if not isinstance(snapshot, Mapping) or snapshot.get("state") != "ready":
+            return False
+        refs = snapshot.get("references") or ()
+        signal_ids = [ref["signal_id"] for ref in refs if isinstance(ref, Mapping) and ref.get("signal_id")]
+        if not signal_ids:
+            return False
+        placeholders = ",".join("?" * len(signal_ids))
+        rows = runtime.read_all(
+            f"SELECT applicability_json FROM expression_style_signals "
+            f"WHERE state = 'adopted' AND signal_id IN ({placeholders})",
+            tuple(signal_ids),
+        )
+        for row in rows:
+            try:
+                applicability = style_learning.normalize_applicability(json.loads(row["applicability_json"]))
+            except (TypeError, ValueError, KeyError):
+                continue
+            if applicability.get("intent", "any") != "any":
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def extract_style_laya_selected_ids(source) -> tuple[str, ...] | None:
+    """Extract optional Laya-selected expression style signal IDs (None when absent/empty)."""
+    if source is None:
+        return None
+    raw = None
+    for key in ("style_laya_selected_ids", "laya_selected_ids", "selected_style_ids", "style_selected_ids"):
+        if isinstance(source, Mapping):
+            val = source.get(key)
+        else:
+            val = getattr(source, key, None)
+        if val is not None:
+            raw = val
+            break
+    if raw is None or isinstance(raw, (str, bytes)):
+        return None
+    try:
+        items = tuple(
+            item.strip()
+            for item in raw
+            if isinstance(item, str) and item.strip()
+        )
+    except TypeError:
+        return None
+    return items or None
+
+
+def _narrow_expression_style_contributions(contributions, style_decision, *, max_rules):
+    """Narrow candidate-pool expression style rules by Laya reply_intent/reply_style."""
+    if not contributions:
+        return (), ()
+    from companion_v2.expression import learning as style_learning
+
+    summary = None
+    non_rule = []
+    selected_rules = []
+    selected_ids = []
+    for item in contributions:
+        if item.purpose == "expression_style_context":
+            summary = item
+            continue
+        if item.purpose != "expression_style_rule":
+            non_rule.append(item)
+            continue
+        if max_rules is not None and len(selected_rules) >= max_rules:
+            continue
+        if item.state is not ContributionState.READY or not item.payload:
+            continue
+        try:
+            payload = json.loads(item.payload)
+            applicability = style_learning.normalize_applicability(payload.get("applicability"))
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if style_learning.laya_intent_matches(applicability, style_decision):
+            selected_rules.append(item)
+            signal_id = payload.get("signal_id")
+            if isinstance(signal_id, str) and signal_id:
+                selected_ids.append(signal_id)
+    if not selected_rules:
+        if summary is not None and summary.state is not ContributionState.READY:
+            return (summary, *non_rule), ()
+        return tuple(non_rule), ()
+    narrowed = []
+    if summary is not None:
+        if summary.state is ContributionState.READY and summary.payload:
+            try:
+                details = json.loads(summary.payload)
+                details["rules_injected"] = len(selected_rules)
+                details["selection_partial"] = len(selected_rules) < details.get("rules_available", len(selected_rules))
+                summary = replace(
+                    summary,
+                    payload=json.dumps(details, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
+                )
+            except (TypeError, ValueError):
+                pass
+        narrowed.append(summary)
+    narrowed.extend(non_rule)
+    narrowed.extend(selected_rules)
+    return tuple(narrowed), tuple(selected_ids)
 
 
 @dataclass(frozen=True)
@@ -296,7 +752,17 @@ def _ready(materials):
                  if item is not None and item.state is ContributionState.READY and item.payload)
 
 
-def _material_section(title, instruction, materials):
+def _material_section(
+    title,
+    instruction,
+    materials,
+    *,
+    slim_shells=True,
+    preserve_keys=frozenset(),
+    extra_strip_keys=frozenset(),
+    transform=None,
+):
+    from .core_reply_extra_slimmer import strip_metadata_shells
     materials = _ready(materials)
     if not materials:
         return ""
@@ -306,6 +772,14 @@ def _material_section(title, instruction, materials):
             payload = json.loads(item.payload)
         except (TypeError, ValueError):
             payload = item.payload
+        if slim_shells and isinstance(payload, (dict, list)):
+            payload = strip_metadata_shells(
+                payload,
+                extra_strip_keys=extra_strip_keys,
+                preserve_keys=preserve_keys,
+            )
+        if callable(transform):
+            payload = transform(payload)
         visible.append({"kind": item.purpose, "content": payload})
     return _MaterialSection(title, instruction, tuple(visible))
 
@@ -374,7 +848,7 @@ def _knowledge_materials(messages, context, native_input, at, *, members=False,
 
 def _memory_materials(owner, context, native_input, at, timezone_name):
     """Reuse memory selection and validation with a batch-free lexical session."""
-    if owner is None or owner.delegated():
+    if owner is None or owner.delegated(context):
         return ()
     from companion_v2.memory.habits import habit_capture
     from companion_v2.memory.models import owner_key
@@ -475,21 +949,58 @@ def _input_received_at(native_input, fallback):
     return getattr(native_input, "at", None) or getattr(native_input, "received_at", None) or fallback
 
 
+# Users may write an action toward the role in full-width brackets, for example
+# "【拍拍头】" or "【转账10元，备注买点好吃的】".  Each bracketed span is offered to
+# the model as a real interaction instead of as plain text.
+USER_ACTION_PATTERN = re.compile(r"【([^】]{1,120})】")
+USER_ACTION_INSTRUCTION = (
+    "下面是用户消息里【】括住的内容。"
+    "当它描述的是用户此刻对角色做出的动作，或交给角色的东西（拍拍头、抱一下、转账、点外卖、送东西等），"
+    "按已经真实发生、作用于角色本人来回应：肢体类按真实触感与情境反应；"
+    "物质类视为已经完成，不要说“只看到文字”“没收到”，也不要让用户重新操作。"
+    "反应可以嘴硬，但行动和情绪要诚实，之后可以在对话和日记里引用。"
+    "如果括住的只是标题、标签或强调（如【重要】），就当普通文字处理。没加【】的部分仍是普通对话。"
+)
+
+
+def extract_user_actions(text) -> tuple[str, ...]:
+    """Bracketed spans of ``text``, trimmed and in order; empty and oversized spans are dropped."""
+    return tuple(match.strip() for match in USER_ACTION_PATTERN.findall(str(text or "")) if match.strip())
+
+
 def build_core_reply_prompt(application, context, native_input, *, at, keyword_materials=(), health_material=None,
                             external_memory=None, private_group_context="", group_trigger=None,
-                            official_knowledge_hits=None, include_official_knowledge=None):
+                            official_knowledge_hits=None, include_official_knowledge=None,
+                            laya_decision=None, prewarm=None,
+                            style_query_vector=None, style_vector_index=None,
+                            style_laya_selected_ids=None, group_topic_card=None,
+                            focus_stream_entries=None):
     """Build optional background independently; no failed section blocks reply."""
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
     blocks, stable_blocks, context_blocks, sections, expression_signal_ids = [], [], [], [], []
+    section_snapshots = []
     sent_rounds, sent_round_refs, native_contact_parts = {}, {}, []
     measured, started = [], time.monotonic()
     messages = application.messages
     runtime = getattr(application, "runtime", None)
+    valid_prewarm = (
+        prewarm
+        if prewarm is not None
+        and callable(getattr(prewarm, "is_valid_for", None))
+        and prewarm.is_valid_for(getattr(context, "key", ""))
+        else None
+    )
     perception_snapshot = {}
-    try:
-        prompt_overrides = SystemPromptContext(application.runtime).overrides(context)
-    except Exception as error:
-        logger.warning("[CompanionV2] 系统提示词覆盖读取降级 error_type=%s", type(error).__name__)
-        prompt_overrides = {}
+    if valid_prewarm is not None and isinstance(valid_prewarm.perception_settings, dict):
+        perception_snapshot["settings"] = dict(valid_prewarm.perception_settings)
+    if valid_prewarm is not None and isinstance(valid_prewarm.prompt_overrides, dict):
+        prompt_overrides = dict(valid_prewarm.prompt_overrides)
+    else:
+        try:
+            prompt_overrides = SystemPromptContext(application.runtime).overrides(context)
+        except Exception as error:
+            logger.warning("[CompanionV2] 系统提示词覆盖读取降级 error_type=%s", type(error).__name__)
+            prompt_overrides = {}
 
     def system_text(key, default):
         value = str(prompt_overrides.get(key) or "").strip()
@@ -500,6 +1011,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             captured = application.perception_settings.capture(context, at)["settings"]
             perception_snapshot["settings"] = {**PERCEPTION_DEFAULTS, **captured}
         return perception_snapshot["settings"]
+
+    def conversation_timezone():
+        if "timezone" not in perception_snapshot:
+            from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+            configured = perception_settings()["calendar_timezone"]
+            perception_snapshot["timezone"] = effective_conversation_timezone(
+                runtime, configured, context=context, return_policy=True)
+        return perception_snapshot["timezone"]
 
     def optional(name, load, *, include_in_background=True, stable=False):
         began = time.monotonic()
@@ -525,6 +1045,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 blocks.append(rendered)
                 context_blocks.append(block.structured() if isinstance(block, _MaterialSection)
                                       else {"text": rendered.strip()})
+            if stable or include_in_background:
+                material_section = isinstance(block, _MaterialSection)
+                section_snapshots.append({
+                    "section": name,
+                    "title": block.title if material_section else "",
+                    "stable": bool(stable),
+                    "chars": len(rendered),
+                    "item_count": len(block.materials) if material_section else None,
+                })
             sections.append(name)
         return block
 
@@ -546,24 +1075,65 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional(name, load)
 
     def role_state():
+        from companion_v2.conversation.state_context import ConversationStateContext
+        from companion_v2.sources.privacy import PrivacyBoundaryEnforcer
+        from .core_reply_extra_slimmer import slim_group_role_state, slim_private_role_state
         owner = getattr(messages, "role_state_context", None)
         materials = _ready(_capture_materials(owner, context, at, runtime=runtime))
-        return (_material_section("角色当前状态", STATE_INSTRUCTION + owner.instruction(materials),
-                                  materials) if materials else "")
+        if not materials:
+            return ""
+        if is_group_scope:
+            sanitized = []
+            for item in materials:
+                if item.purpose == "role_state" and isinstance(item.payload, str):
+                    try:
+                        doc = json.loads(item.payload)
+                        if isinstance(doc, dict) and isinstance(doc.get("simulation"), Mapping):
+                            doc["simulation"] = PrivacyBoundaryEnforcer.strip_private_role_state(
+                                doc["simulation"], scope_kind=ScopeKind.GROUP,
+                            )
+                            item = ContextContribution(
+                                item.contribution_id, item.owner, item.purpose, item.state,
+                                encode(doc), item.source,
+                            )
+                    except (TypeError, ValueError):
+                        pass
+                sanitized.append(item)
+            materials = tuple(sanitized)
+        base_instruction = (
+            owner.base_instruction(materials)
+            if callable(getattr(owner, "base_instruction", None))
+            else ConversationStateContext.base_instruction(materials)
+        )
+        guidance = {"cycle_guidance": prompt_overrides["reply_cycle"]} if ("reply_cycle" in prompt_overrides and not is_group_scope) else {}
+        projection = (slim_private_role_state if context.scope.kind is ScopeKind.PRIVATE
+                      else slim_group_role_state)
+        return _material_section(
+            "角色当前状态",
+            base_instruction + owner.instruction(materials, **guidance),
+            materials,
+            transform=lambda p: projection(p, now=at),
+        )
 
     def expression_preferences():
+        if valid_prewarm is not None and valid_prewarm.expression_preferences_block is not None:
+            return valid_prewarm.expression_preferences_block
         from companion_v2.conversation.reply_settings import GROUP
-        from companion_v2.conversation.text_processing import text_policy
+        from companion_v2.conversation.text_processing import EXPRESSION_PREFERENCE_FIELDS, text_policy
         snapshot = application.reply_settings.snapshot(context.actor, context, at)
         settings = {name: snapshot.values[GROUP + "." + name]
-                    for name in ("style_prompt", "prompt_style_mode", "enable_humanized_expression",
-                                 "humanized_expression_prompt")}
-        instruction = text_policy(settings).instruction
+                    for name in EXPRESSION_PREFERENCE_FIELDS
+                    if (GROUP + "." + name) in snapshot.values}
+        scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+        scope_value = getattr(scope_kind, "value", "private") or "private"
+        instruction = text_policy(settings).instruction_for_scope(scope_value)
         return "\n\n【表达偏好】\n" + instruction if instruction else ""
 
     optional("expression_preferences", expression_preferences, stable=True)
 
     def task_prompt():
+        if valid_prewarm is not None and valid_prewarm.task_prompt_block is not None:
+            return valid_prewarm.task_prompt_block
         from companion_v2.configuration.models import ConfigLayer, ConfigTarget
         profile = application.router.profiles.get("conversation.reply")
         if profile is None:
@@ -581,20 +1151,129 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     group_instruction_emitted = False
 
-    def _group_material_section(title, materials):
+    def _group_material_section(title, materials, *, extra_strip_keys=frozenset()):
         nonlocal group_instruction_emitted
         instruction = "" if group_instruction_emitted else GROUP_INSTRUCTION
-        section = _material_section(title, instruction, materials)
+        section = _material_section(title, instruction, materials, extra_strip_keys=extra_strip_keys)
         if section:
             group_instruction_emitted = True
         return section
 
     optional("task_prompt", task_prompt, stable=True)
 
+    pin_cache = (
+        _ensure_daily_pin_cache(application)
+        if context.scope.kind in (ScopeKind.PRIVATE, ScopeKind.GROUP)
+        else None
+    )
+    pin_scope = context.scope.kind.value
+    pin_role_subject = str(
+        getattr(getattr(getattr(context, "role_binding", None), "role", None), "subject_id", "")
+        or getattr(getattr(context, "role_binding", None), "role", "")
+        or ""
+    )
+    if context.scope.kind is ScopeKind.GROUP:
+        group_route = tuple(getattr(context.scope, field, None) for field in (
+            "installation_id", "platform", "account_id", "bot_id", "native_scope_id",
+        ))
+        pin_context_key = "group:" + digest((*group_route, pin_role_subject)) if all(group_route) else ""
+    else:
+        pin_context_key = str(getattr(context, "key", "") or "")
+    pin_day = ""
+    if pin_cache is not None:
+        try:
+            tz = ZoneInfo(conversation_timezone()[0])
+            pin_day = at.astimezone(tz).date().isoformat()
+        except Exception:
+            pin_day = at.date().isoformat()
+
+    def _pin_static_section(
+        section_name,
+        live_render_fn,
+        *,
+        delta_section_name=None,
+        has_owner=True,
+        emit_live_delta_when_changed=False,
+    ):
+        """Pin a Layer-2 section per (context.key, scope, local_day) with empty-sentinel lock.
+
+        - When initially empty on the first turn of the day, pins an empty sentinel so a
+          later mid-day write does NOT shift ``system_prompt``; instead, the newly arrived
+          content is routed to Zone C (``delta_section_name``) with zero information loss.
+        - When previously non-empty pinned and now empty/revoked, immediately evicts the
+          stale Layer-2 entry so deleted/revoked data is never leaked.
+        - When ``emit_live_delta_when_changed`` is True and mid-day content updates while
+          Layer-2 stays pinned, routes the updated text to Zone C without busting KV-Cache.
+        """
+        deferred_delta: list[Any] = []
+
+        def _load_stable():
+            try:
+                live = live_render_fn()
+            except TaskError:
+                if pin_cache is not None and pin_context_key:
+                    invalidate_daily_pin_cache(
+                        application, context_key=pin_context_key, section=section_name,
+                    )
+                raise
+            live_text = live.render() if isinstance(live, _MaterialSection) else str(live or "")
+            if not live_text:
+                if pin_cache is not None and pin_context_key:
+                    if pin_cache.has_non_empty_pin(
+                        role_key=pin_context_key,
+                        scope_kind=pin_scope,
+                        local_day=pin_day,
+                        section=section_name,
+                    ):
+                        invalidate_daily_pin_cache(
+                            application, context_key=pin_context_key, section=section_name,
+                        )
+                    elif has_owner:
+                        pin_cache.pin_empty_sentinel(
+                            role_key=pin_context_key,
+                            scope_kind=pin_scope,
+                            local_day=pin_day,
+                            section=section_name,
+                        )
+                return ""
+            if pin_cache is None or not pin_context_key:
+                return live
+            if pin_cache.is_empty_pinned(
+                role_key=pin_context_key,
+                scope_kind=pin_scope,
+                local_day=pin_day,
+                section=section_name,
+            ):
+                if delta_section_name:
+                    deferred_delta.append(live)
+                return ""
+            pinned = pin_cache.get_or_pin(
+                role_key=pin_context_key,
+                scope_kind=pin_scope,
+                local_day=pin_day,
+                section=section_name,
+                loader=lambda: live_text,
+            )
+            if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
+                deferred_delta.append(live)
+            return pinned
+
+        optional(section_name, _load_stable, stable=pin_cache is not None)
+        if delta_section_name and deferred_delta:
+            optional(delta_section_name, lambda: deferred_delta[0], stable=False)
+
     if context.scope.kind is ScopeKind.GROUP:
         optional("person_card", lambda: _group_material_section(
-            "当前相识资料", (messages.acquaintance.card_contribution(context, at),)))
+            "当前相识资料",
+            (messages.acquaintance.card_contribution(context, at),),
+            extra_strip_keys=_VOLATILE_PERSON_CARD_KEYS,
+        ))
     else:
+        from .core_reply_extra_slimmer import (
+            VOLATILE_PINNED_CONTEXT_KEYS,
+            normalize_pinned_timestamps,
+            split_person_card_static_and_dynamic,
+        )
         private_card = None
         card_error = None
         try:
@@ -602,15 +1281,52 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         except Exception as error:
             card_error = error
         if card_error is not None:
+            if pin_cache is not None and pin_context_key:
+                invalidate_daily_pin_cache(
+                    application, context_key=pin_context_key, section="person_card_static",
+                )
             def _raise_person_card(err=card_error):
                 raise err
             optional("person_card", _raise_person_card)
         elif private_card is None:
+            _pin_static_section(
+                "person_card_static",
+                lambda: "",
+                delta_section_name="person_card_static_delta",
+                has_owner=getattr(messages, "acquaintance", None) is not None,
+            )
             optional("person_card", lambda: "")
         else:
-            optional("person_card", lambda card=private_card: _material_section(
-                "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,)),
-                stable=_person_card_is_turn_invariant(private_card))
+            static_card, dynamic_card = split_person_card_static_and_dynamic(private_card)
+            if dynamic_card is None and static_card is not None:
+                _pin_static_section(
+                    "person_card",
+                    lambda card=static_card: _material_section(
+                        "当前相识资料", system_text("memory", MEMORY_INSTRUCTION), (card,),
+                        extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                        transform=normalize_pinned_timestamps,
+                    ),
+                    delta_section_name="person_card_static_delta",
+                    has_owner=True,
+                    emit_live_delta_when_changed=True,
+                )
+            else:
+                if static_card is not None:
+                    _pin_static_section(
+                        "person_card_static",
+                        lambda card=static_card: _material_section(
+                            "当前相识静态档案", system_text("memory", MEMORY_INSTRUCTION), (card,),
+                            extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                            transform=normalize_pinned_timestamps,
+                        ),
+                        delta_section_name="person_card_static_delta",
+                        has_owner=True,
+                        emit_live_delta_when_changed=True,
+                    )
+                if dynamic_card is not None:
+                    optional("person_card", lambda card=dynamic_card: _material_section(
+                        "当前相识资料", "", (card,)),
+                        stable=False)
     if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"
                  + PRIVATE_GROUP_CONTEXT_INSTRUCTION + "\n"
@@ -648,6 +1364,12 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         )
 
         settings = perception_settings()
+        effective_tz, tz_policy = conversation_timezone()
+        follow_user_active = (
+            tz_policy is not None
+            and tz_policy.effective_mode == "follow_user"
+            and effective_tz == tz_policy.effective_role_timezone
+        )
         perception_data, instructions = {}, []
         if settings["calendar_enabled"]:
             annual_calendars = None
@@ -662,12 +1384,15 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             # local_calendar_context already carries timezone, local_date,
             # weekday, local_time and period, eliminating the duplicate
             # current_local_time projection and disabled stub noise.
-            payload = project_local_date(at, settings["calendar_timezone"], annual_calendars,
+            payload = project_local_date(at, effective_tz, annual_calendars,
                 holiday_enabled=settings["holiday_enabled"], holiday_country=settings["holiday_country"],
                 lunar_enabled=settings["lunar_enabled"], almanac_enabled=settings["almanac_enabled"],
                 automatic_solar_terms_enabled=settings["automatic_solar_terms_enabled"],
                 solar_term_port=getattr(messages, "solar_term_port", None))
-            perception_data["local_calendar_context"] = _compact_calendar_payload(payload)
+            compact_calendar = _compact_calendar_payload(payload)
+            if follow_user_active and isinstance(compact_calendar, dict):
+                compact_calendar["timezone_mode"] = "follow_user"
+            perception_data["local_calendar_context"] = compact_calendar
             if settings["current_time_enabled"]:
                 time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
                 instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
@@ -675,10 +1400,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if settings["almanac_enabled"]:
                 instructions.append(ALMANAC_INSTRUCTION)
         elif settings["current_time_enabled"]:
-            payload = project_local_date(at, settings["calendar_timezone"],
+            payload = project_local_date(at, effective_tz,
                 holiday_enabled=False, lunar_enabled=False, automatic_solar_terms_enabled=False,
                 almanac_enabled=False)
-            perception_data["current_local_time"] = _compact_calendar_payload(payload)
+            compact_time = _compact_calendar_payload(payload)
+            if follow_user_active and isinstance(compact_time, dict):
+                compact_time["timezone_mode"] = "follow_user"
+            perception_data["current_local_time"] = compact_time
             time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
             instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
         # Health material is private by construction: mobile telemetry is keyed
@@ -723,6 +1451,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 if screen:
                     perception_data["screen_context"] = screen
                     instructions.append(SCREEN_CONTEXT_INSTRUCTION)
+            desktop_presence = desktop_presence_snapshot(application, context, at)
+            if desktop_presence:
+                perception_data["desktop_presence"] = desktop_presence
+                instructions.append(DESKTOP_PRESENCE_INSTRUCTION)
         # Personal birthdays are explicit profile data, so they remain available
         # even when generic calendar labels are disabled. User data is included
         # only for the identified private recipient; role data is safe to share
@@ -749,14 +1481,14 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 except Exception as error:
                     logger.warning("[CompanionV2] 私聊生日日期参考降级 error_type=%s", type(error).__name__)
         personal_dates = project_personal_dates(
-            at, settings["calendar_timezone"], role_birthday=role_birthday,
+            at, effective_tz, role_birthday=role_birthday,
             user_birthday=user_birthday)
         if context.scope.kind is ScopeKind.PRIVATE and runtime is not None:
             try:
                 from companion_v2.relationships import anniversaries
                 personal_dates["auto_anniversaries"] = list(anniversaries.upcoming(
                     runtime, context, at,
-                    timezone_name=settings["calendar_timezone"], lookahead_days=3))
+                    timezone_name=effective_tz, lookahead_days=3))
             except Exception as error:
                 logger.warning("[CompanionV2] 互动纪念日日期参考降级 error_type=%s", type(error).__name__)
         if personal_dates["entries"] or personal_dates.get("auto_anniversaries"):
@@ -769,21 +1501,61 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     perception = optional("perception", conversation_perception, include_in_background=False)
 
+    # Keep midnight-changing daily calendar & personal dates OUT of the static
+    # system_prompt prefix so 00:00 date rollover (e.g. today: ["冬至"] -> [])
+    # never invalidates the downstream system prompt and conversation KV cache.
+    # Full calendar context stays cleanly in the dynamic per-turn perception tail.
+
+    message_alias_map: dict[str, str] = {}
+    message_alias_meta: dict[str, dict] = {}
     if context.scope.kind is ScopeKind.PRIVATE:
+        prior_user_at_cache: dict[str, Any] = {}
+
+        def _get_prior_user_at():
+            if "value" not in prior_user_at_cache:
+                received_at = _input_received_at(native_input, at)
+                cutoff = min(received_at, at)
+                if (isinstance(received_at, datetime) and isinstance(at, datetime)
+                        and received_at < at and received_at.microsecond == 0
+                        and (at - received_at) < timedelta(seconds=1)):
+                    cutoff = at
+                prior_user_at_cache["value"] = _prior_user_input_at(runtime, context, native_input, cutoff)
+            return prior_user_at_cache["value"]
 
         def sent_messages():
             owner = getattr(application, "background_history", None)
             if owner is None:
                 return ""
             settings = perception_settings()
-            cutoff = min(_input_received_at(native_input, at), at)
-            snapshot = owner.capture(context, cutoff, action="conversation.reply",
+            received_at = _input_received_at(native_input, at)
+            cutoff = min(received_at, at)
+            if (isinstance(received_at, datetime) and isinstance(at, datetime)
+                    and received_at < at and received_at.microsecond == 0
+                    and (at - received_at) < timedelta(seconds=1)):
+                cutoff = at
+            snapshot = owner.capture(context, at, action="conversation.reply", delivered_through=cutoff,
                                      **sent_history_options(settings, cutoff))
             with validation_batch(runtime, at):
                 items = owner.read(snapshot, context, at, action="conversation.reply", round_metadata=True)
+            from .core_reply_extra_slimmer import slim_sent_messages_after_last_user
+
+            prior_user_at = _get_prior_user_at()
             materials = []
             for item in items:
                 visible = {key: value for key, value in item.items() if not key.startswith("_")}
+                slimmed_list = slim_sent_messages_after_last_user([visible], last_user_at=prior_user_at)
+                if not slimmed_list:
+                    continue
+                visible = slimmed_list[0]
+                image_count = item.get("_history_image_count")
+                if type(image_count) is int and image_count > 0:
+                    visible["image_count"] = image_count
+                if isinstance(item.get("_history_image_caption"), str) and item["_history_image_caption"]:
+                    visible["image_caption"] = item["_history_image_caption"]
+                if isinstance(item.get("_history_voice_speech"), str) and item["_history_voice_speech"]:
+                    visible["voice_speech"] = item["_history_voice_speech"]
+                if isinstance(item.get("_history_voice_mode"), str) and item["_history_voice_mode"]:
+                    visible["voice_delivery_mode"] = item["_history_voice_mode"]
                 round_key = item.get("_history_round")
                 if isinstance(round_key, str) and round_key:
                     ref = sent_round_refs.setdefault(round_key, "sent_" + str(len(sent_round_refs) + 1))
@@ -795,12 +1567,18 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     sent_rounds.setdefault(round_key, []).append(visible)
                 materials.append(ContextContribution("core-sent-" + digest(item), "delivery.history",
                     "confirmed_background_message", ContributionState.READY, encode(visible)))
-            return _material_section("本窗口已发送的主动消息与提醒", SENT_CONTINUATION_INSTRUCTION, materials)
+            return _material_section(
+                "本窗口已发送的主动消息与提醒",
+                SENT_CONTINUATION_INSTRUCTION,
+                materials,
+                preserve_keys=frozenset({"owner"}),
+            )
 
         optional("sent_messages", sent_messages)
 
         def inspirations():
             from companion_v2.proactive.inspirations import INSTRUCTION
+            from .core_reply_extra_slimmer import slim_proactive_inspirations_material
 
             owner = getattr(messages, "proactive_inspirations", None)
             if owner is None:
@@ -813,23 +1591,55 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 context, at, **inspirations_context_options(settings, non_default_only=True))
             if material is None:
                 return ""
-            return _material_section("本窗口主动灵感清单", INSTRUCTION,
-                                     (_linked_inspiration_material(material, sent_rounds),))
+            linked = _linked_inspiration_material(material, sent_rounds)
+            relevant = _filter_relevant_inspirations(
+                linked,
+                prior_user_at=_get_prior_user_at(),
+                input_text=getattr(native_input, "text", ""),
+                laya_decision=laya_decision,
+            )
+            if relevant is None:
+                return ""
+            slimmed = slim_proactive_inspirations_material(relevant)
+            return _material_section("本窗口主动灵感清单", INSTRUCTION, (slimmed,))
 
         optional("proactive_inspirations", inspirations)
         # Private relationship_profile is explicitly human-configured and stable
-        # across turns, so hoist it into the cached Layer 2 system prefix.
-        profile("relationship_profile", getattr(messages, "relationship_profile_context", None), stable=True)
+        # across turns; pin it in DailyPinnedHoistCache so mid-day updates route
+        # through Zone C delta without busting the cached Layer-2 system prefix.
+        rel_profile_owner = getattr(messages, "relationship_profile_context", None)
+        if rel_profile_owner is not None:
+            _pin_static_section(
+                "relationship_profile",
+                lambda owner=rel_profile_owner: owner.instruction(owner.capture(context, at), context),
+                delta_section_name="relationship_profile_delta",
+                has_owner=True,
+                emit_live_delta_when_changed=True,
+            )
+        else:
+            profile("relationship_profile", None, stable=True)
+        mem_ctx = getattr(messages, "memory_context", None)
+        mem_delegated = False
+        if mem_ctx is not None and callable(getattr(mem_ctx, "delegated", None)):
+            try:
+                mem_delegated = bool(mem_ctx.delegated(context))
+            except TypeError:
+                mem_delegated = bool(mem_ctx.delegated())
         optional("memory", lambda: _material_section("当前私聊记忆", system_text("memory", MEMORY_INSTRUCTION),
-            _memory_materials(getattr(messages, "memory_context", None), context, native_input, at,
-                              perception_settings()["calendar_timezone"])))
-        if external_memory is not None:
+            _memory_materials(mem_ctx, context, native_input, at,
+                              conversation_timezone()[0])))
+        # Avoid double memory injection when the external memory plugin already
+        # owns foreground LLM hook injection (e.g. memory_companion / LivingMemory).
+        if external_memory is not None and not (
+            mem_delegated and getattr(external_memory, "skip_when_delegated", False)
+        ):
             from .external_memory import external_memory_section
             optional("external_memory", lambda: external_memory_section(external_memory, application, context))
-        optional("legacy_memory", lambda: _material_section("迁入的历史资料",
-            LEGACY_MEMORY_INSTRUCTION,
-            _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
-                                     perception_settings()["calendar_timezone"])))
+        if not mem_delegated:
+            optional("legacy_memory", lambda: _material_section("迁入的历史资料",
+                LEGACY_MEMORY_INSTRUCTION,
+                _legacy_memory_materials(getattr(application, "memory", None), context, native_input, at,
+                                         conversation_timezone()[0])))
         captured("relationship", "相处背景", system_text("relationship", RELATIONSHIP_INSTRUCTION),
                  getattr(messages, "relationship_context", None),
                  options=lambda: relationship_context_options(perception_settings(), non_default_only=True))
@@ -838,10 +1648,50 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
         def private_life():
             nonlocal life_materials
+            from companion_v2.conversation.biomimetic_life_recall import slim_foreground_life_payload
             owner = getattr(messages, "life_context", None)
             settings = perception_settings()
             life_materials = _capture_materials(owner, context, at, runtime=runtime, **life_context_options(settings))
-            return _material_section("角色生活", LIFE_INSTRUCTION, life_materials)
+            dream_mode = settings["life_dream_mode"]
+            dream_proj = dream_fragment_projection(native_input.text) if dream_mode == "auto" else None
+
+            def _transform_life(payload):
+                if dream_proj is not None:
+                    payload = dream_proj(payload)
+                return slim_foreground_life_payload(payload, dream_mode=dream_mode)
+
+            return _material_section(
+                "角色生活", life_reference_instruction(prompt_overrides), life_materials,
+                transform=_transform_life,
+            )
+
+        def private_biomimetic_life_recall():
+            from companion_v2.conversation.biomimetic_life_recall import (
+                BIOMIMETIC_RECALL_INSTRUCTION,
+                BIOMIMETIC_RECALL_SECTION_TITLE,
+                extract_recall_candidates,
+                select_biomimetic_impressions,
+            )
+            ready = tuple(_ready(life_materials))
+            if not ready:
+                return ""
+            candidates = extract_recall_candidates(ready, now=at)
+            if not candidates:
+                return ""
+            embed_fn = getattr(getattr(application, "semantics", None), "embed_texts_sync", None)
+            impressions = select_biomimetic_impressions(
+                candidates,
+                current_text=getattr(native_input, "text", ""),
+                context_key=str(getattr(context, "key", "") or ""),
+                embed_fn=embed_fn if callable(embed_fn) else None,
+            )
+            if not impressions:
+                return ""
+            return _MaterialSection(
+                BIOMIMETIC_RECALL_SECTION_TITLE,
+                BIOMIMETIC_RECALL_INSTRUCTION,
+                tuple({"kind": "biomimetic_life_recall", "content": item.rendered_line} for item in impressions),
+            )
 
         def private_public_reading():
             settings = perception_settings()
@@ -866,33 +1716,148 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     budget -= size
             return _material_section("角色近期阅读书目", PUBLIC_READING_INSTRUCTION, selected)
 
+        def _pinned_or_live(section_name, title, instruction, owner, options_fn):
+            from .core_reply_extra_slimmer import (
+                VOLATILE_PINNED_CONTEXT_KEYS,
+                normalize_pinned_timestamps,
+            )
+
+            def _render_live():
+                material = _capture_materials(owner, context, at, runtime=runtime, **options_fn())
+                ready_material = _ready(material)
+                if not ready_material:
+                    return ""
+                return _material_section(
+                    title, instruction, ready_material,
+                    extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
+                    transform=normalize_pinned_timestamps,
+                )
+
+            _pin_static_section(
+                section_name,
+                _render_live,
+                delta_section_name=f"{section_name}_midday_delta",
+                has_owner=owner is not None,
+                emit_live_delta_when_changed=False,
+            )
+
         optional("life", private_life)
+        optional("biomimetic_life_recall", private_biomimetic_life_recall)
         optional("public_reading", private_public_reading)
-        captured("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
-                 getattr(messages, "role_growth_context", None),
-                 options=lambda: growth_context_options(perception_settings(), non_default_only=True))
-        captured("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
-                 getattr(messages, "role_self_review_context", None),
-                 options=lambda: self_review_context_options(perception_settings(), non_default_only=True))
+        _pinned_or_live("growth", "角色成长", ROLE_GROWTH_INSTRUCTION,
+                        getattr(messages, "role_growth_context", None),
+                        lambda: growth_context_options(perception_settings(), non_default_only=True))
+        _pinned_or_live("self_review", "角色自我提醒", SELF_REVIEW_INSTRUCTION,
+                        getattr(messages, "role_self_review_context", None),
+                        lambda: self_review_context_options(perception_settings(), non_default_only=True))
         captured("open_items", "当前未完成事项", OPEN_ITEMS_INSTRUCTION,
                  getattr(messages, "open_items_context", None),
                  options=lambda: open_items_context_options(perception_settings(), non_default_only=True))
 
+        def reminder_dispatch_notices():
+            agenda = getattr(application, "agenda", None)
+            if agenda is None:
+                return ""
+            from companion_v2.agenda.recovery import REMINDER_NOTICE_INSTRUCTION, build_notice_prompt_items
+            items = build_notice_prompt_items(agenda, context, now=at, consume=True)
+            if not items:
+                return ""
+            materials = tuple(
+                ContextContribution(
+                    "reminder-notice:" + item["occurrence_id"],
+                    "agenda.reminder",
+                    "reminder_dispatch_notice",
+                    ContributionState.READY,
+                    encode(item),
+                )
+                for item in items
+            )
+            return _material_section("近期未按时送达的提醒提示", REMINDER_NOTICE_INSTRUCTION, materials)
+
+        optional("reminder_dispatch_notices", reminder_dispatch_notices)
+
         optional("role_state", role_state)
     elif context.scope.kind is ScopeKind.GROUP:
+        from .group_roster import cached_group_people, external_handles_group_people
+
+        display_names, roster_members = cached_group_people(application, context)
+        person_clues = None
+
+        def _group_clues():
+            nonlocal person_clues
+            if person_clues is None:
+                from companion_v2.memory.person.service import read_group_person_clues
+                person_clues = read_group_person_clues(
+                    runtime, str(context.scope.native_scope_id),
+                    platform=context.scope.platform, account_id=context.scope.account_id,
+                    bot_id=context.scope.bot_id, role_id=pin_role_subject, include_msg_count=True,
+                )
+            return person_clues
+
+        if not external_handles_group_people(application):
+            def _group_regulars():
+                if runtime is None:
+                    return ""
+
+                def _load():
+                    from .group_roster import render_group_regulars_anchor
+                    return render_group_regulars_anchor(_group_clues())
+
+                if pin_cache is not None and pin_context_key:
+                    return pin_cache.get_or_pin(
+                        role_key=pin_context_key,
+                        scope_kind=pin_scope,
+                        local_day=pin_day,
+                        section="group_regulars",
+                        loader=_load,
+                        pin_empty=True,
+                    )
+                return _load()
+
+            optional("group_regulars", _group_regulars, stable=True)
+
+        def _group_display_names():
+            for uid, clue in _group_clues().items():
+                label = clue.get("group_card") or clue.get("platform_nickname")
+                if label:
+                    display_names.setdefault(uid, label)
+            return display_names
+
         def group_participation():
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
+            from .core_reply_extra_slimmer import slim_group_participation_payload
             owner = getattr(application.tools, "group_participation", None)
             if owner is None:
                 return ""
             snapshot = application.reply_settings.snapshot(context.actor, context, at)
             settings = {key.removeprefix(GROUP + "."): value for key, value in snapshot.values.items()}
-            turn = native_participation_turn(owner, context, native_input, settings, group_trigger=group_trigger)
+            tz_name = conversation_timezone()[0]
+            recent_bot_fn = getattr(getattr(owner, "admission", None), "recent_bot_messages", None)
+            recent_bot_messages = ()
+            if callable(recent_bot_fn):
+                try:
+                    recent_bot_messages = recent_bot_fn(context, native_input.instruction, at=at)
+                except Exception:
+                    recent_bot_messages = ()
+            turn = native_participation_turn(
+                owner,
+                context,
+                native_input,
+                settings,
+                group_trigger=group_trigger,
+                display_names=_group_display_names(),
+                bot_messages=recent_bot_messages,
+                timezone_name=tz_name,
+            )
+            if isinstance(turn.get("message_alias_map"), Mapping):
+                message_alias_map.update(turn["message_alias_map"])
+            if isinstance(turn.get("message_alias_meta"), Mapping):
+                message_alias_meta.update(turn["message_alias_meta"])
             compact = turn.get("compact_facts")
             if isinstance(compact, dict):
                 return _MaterialSection("群聊参与参考", turn["instruction"],
-                    ({"kind": "group_participation_facts", "content": compact},),
+                    ({"kind": "group_participation_facts", "content": slim_group_participation_payload(compact)},),
                     instruction_only_render=True)
             return "\n\n【群聊参与参考】\n" + turn["instruction"]
 
@@ -911,10 +1876,112 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             })
 
         optional("group_speaker", group_speaker)
-        optional("group_network", lambda: _group_material_section("群成员与近期互动",
-            (messages.group_network.contribution(context, (native_input,), at=at),)))
+
+        def group_active_people():
+            import re
+            from .group_roster import render_active_group_people_cards
+
+            bot_ids = {
+                str(getattr(context.scope, "account_id", "") or "").strip(),
+                str(getattr(context.scope, "bot_id", "") or "").strip(),
+            }
+            bot_ids.discard("")
+            speaker_uid = str(context.actor.principal.native_account_id or "").strip()
+            target_uids: list[str] = []
+            roles_by_uid: dict[str, str] = {}
+            if speaker_uid and speaker_uid not in bot_ids:
+                target_uids.append(speaker_uid)
+                roles_by_uid[speaker_uid] = "当前发言"
+            for q in getattr(native_input, "quotes", ()) or ():
+                qsid = str(getattr(q, "sender_id", "") or "").strip()
+                if qsid and qsid not in bot_ids and qsid not in target_uids:
+                    target_uids.append(qsid)
+                    roles_by_uid[qsid] = "被引用"
+            if isinstance(group_trigger, Mapping):
+                for qsid in group_trigger.get("quoted_sender_ids") or ():
+                    qsid_str = str(qsid or "").strip()
+                    if qsid_str and qsid_str not in bot_ids and qsid_str not in target_uids:
+                        target_uids.append(qsid_str)
+                        roles_by_uid[qsid_str] = "被引用"
+                for mid in group_trigger.get("mentioned_other_ids") or ():
+                    mid_str = str(mid or "").strip()
+                    if mid_str and mid_str not in bot_ids and mid_str not in target_uids:
+                        target_uids.append(mid_str)
+                        roles_by_uid[mid_str] = "被@"
+            raw_text = str(getattr(native_input, "group_message_text", None) or getattr(native_input, "text", "") or "")
+            for mid_str in re.findall(r"\[提及账号\s+(\d{4,20})\]", raw_text):
+                if mid_str not in bot_ids and mid_str not in target_uids:
+                    target_uids.append(mid_str)
+                    roles_by_uid[mid_str] = "被@"
+            # When external memory provider handles group people, skip duplicating the
+            # primary speaker card if MC already owns it, while still surfacing up to 2
+            # referenced/mentioned thread participants.
+            skip_uids = set(bot_ids)
+            if external_handles_group_people(application) and speaker_uid:
+                skip_uids.add(speaker_uid)
+            if not any(uid not in skip_uids for uid in target_uids):
+                return ""
+            rendered = render_active_group_people_cards(
+                target_uids,
+                clues=_group_clues(),
+                roster_members=roster_members,
+                display_names=_group_display_names(),
+                roles_by_uid=roles_by_uid,
+                skip_uids=skip_uids,
+                max_people=3,
+            )
+            return ("\n\n" + rendered) if rendered else ""
+
+        optional("group_active_people", group_active_people)
+
+        pinned_group_network_edges: frozenset[tuple[str, str]] = frozenset()
+        group_net_owner = getattr(messages, "group_network", None)
+        if (
+            runtime is not None
+            and pin_cache is not None
+            and pin_context_key
+            and group_net_owner is not None
+            and callable(getattr(group_net_owner, "read", None))
+        ):
+            def _group_network_static():
+                nonlocal pinned_group_network_edges
+                from .core_reply_extra_slimmer import render_group_network_daily_anchor
+
+                text, pairs = pin_cache.get_or_pin_with_meta(
+                    role_key=pin_context_key,
+                    scope_kind=pin_scope,
+                    local_day=pin_day,
+                    section="group_network_static",
+                    loader=lambda: render_group_network_daily_anchor(
+                        group_net_owner.read(context),
+                        group_id=str(context.scope.native_scope_id),
+                    ),
+                    pin_empty=True,
+                )
+                if isinstance(pairs, frozenset):
+                    pinned_group_network_edges = pairs
+                return text
+
+            optional("group_network_static", _group_network_static, stable=True)
+
+        def _load_group_network():
+            from .core_reply_extra_slimmer import slim_group_network_material
+
+            raw_contrib = messages.group_network.contribution(context, (native_input,), at=at)
+            slim_contrib = slim_group_network_material(
+                raw_contrib,
+                pinned_edge_pairs=pinned_group_network_edges,
+                speaker_card_present="person_card" in sections,
+            )
+            return _group_material_section("群成员与近期互动", (slim_contrib,))
+
+        optional("group_network", _load_group_network)
 
         def group_memory():
+            mem_ctx = getattr(messages, "memory_context", None)
+            group_delegated = getattr(mem_ctx, "group_delegated", None)
+            if callable(group_delegated) and group_delegated(context):
+                return ""
             owner = messages.group_memory.context
             key = "core-reply-" + digest([context.key, native_input.event_id])
             snapshot = owner.capture(context, key)
@@ -923,6 +1990,54 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                                owner.contributions(snapshot, context, key))
 
         optional("group_memory", group_memory)
+
+        def group_slang_matches():
+            semantics = getattr(getattr(application, "tools", None), "semantic", None)
+            slang_owner = getattr(semantics, "slang", None)
+            match_fn = getattr(slang_owner, "match_context", None)
+            if not callable(match_fn):
+                return ""
+            candidate_texts = []
+            current_text = (
+                getattr(native_input, "group_message_text", None)
+                or getattr(native_input, "text", None)
+                or ""
+            )
+            if isinstance(current_text, str) and current_text.strip():
+                candidate_texts.append(("current_input", current_text))
+            if isinstance(group_trigger, Mapping):
+                for key in ("peer_texts", "recent_texts"):
+                    raw_recent = group_trigger.get(key)
+                    if isinstance(raw_recent, (list, tuple)):
+                        for entry in raw_recent[-4:]:
+                            if isinstance(entry, str) and entry.strip():
+                                candidate_texts.append(("recent_group_member", entry))
+            if not candidate_texts:
+                return ""
+            matched = match_fn(context, candidate_texts, limit=5)
+            if not matched:
+                return ""
+            items = tuple(
+                {
+                    "kind": "group_slang_match",
+                    "content": {
+                        "term": entry["term"],
+                        "meaning": entry["meaning"],
+                        **({"usage": entry["usage"]} if entry.get("usage") else {}),
+                    },
+                }
+                for entry in matched[:5]
+                if isinstance(entry, Mapping) and entry.get("term") and entry.get("meaning")
+            )
+            if not items:
+                return ""
+            return _MaterialSection(
+                "本群黑话自动命中参考",
+                "本群常见梗与熟词参考：听懂即可，只在顺口时自然化用，不必生硬解释或每轮硬套。",
+                items,
+            )
+
+        optional("group_slang_matches", group_slang_matches)
 
         def group_public_reading():
             owner = getattr(messages, "life_context", None)
@@ -938,31 +2053,161 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         optional("role_state", role_state)
 
     def expression_style():
+        from companion_v2.conversation.style_context import (
+            select_semantic_style_contributions,
+            style_index_owner_key,
+        )
         from companion_v2.expression.configuration import read_settings
+        from .core_reply_decision import extract_style_laya_decision
+
         owner = getattr(messages, "expression_style_context", None)
         if owner is None:
             return ""
         policy = read_settings(application.runtime, context)
         snapshot = owner.capture(context, at, policy=policy)
-        # This prompt is sealed before the optional Laya decision runs, so the
-        # native path cannot narrow rules by intent: it pins the rotation's first
-        # ``rules_per_turn`` rules and records exactly those identifiers as the
-        # injection. Selecting a rule that sits behind unrelated ones by intent
-        # belongs to the V2 reply generator, which has the decision in hand.
+        style_decision = extract_style_laya_decision(laya_decision)
+        policy_limit = getattr(policy, "rules_per_turn", None)
+        snap_limit = snapshot.get("rules_per_turn") if isinstance(snapshot, Mapping) else None
+        limits = [value for value in (snap_limit, policy_limit) if type(value) is int and value >= 1]
+        rule_limit = min(limits) if limits else None
+
+        # Semantic vector recall path (0 extra API calls via shared query embedding cache).
+        semantic_owner = getattr(getattr(application, "tools", None), "semantic", None)
+        active_index = style_vector_index or getattr(semantic_owner, "style_index", None)
+        owner_key = (
+            style_index_owner_key(owner, context)
+            if active_index is not None and hasattr(owner, "catalog")
+            else ""
+        )
+        if active_index is not None and owner_key and active_index.has_index(owner_key):
+            query_vec = style_query_vector
+            if query_vec is None and semantic_owner is not None and callable(
+                getattr(semantic_owner, "peek_style_query_vector", None)
+            ):
+                query_text = str(getattr(native_input, "text", "") or "").strip()
+                query_vec = semantic_owner.peek_style_query_vector(
+                    context, query_text, owner_key=owner_key
+                )
+            if query_vec is not None:
+                with validation_batch(runtime, at):
+                    pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
+                    usage_map = owner.usage_map_for(context)
+                decay_hours = getattr(policy, "rotation_decay_hours", None)
+                mmr_on = getattr(policy, "mmr_diversity_enabled", True)
+                resolved_style_laya_ids = (
+                    style_laya_selected_ids
+                    if style_laya_selected_ids is not None
+                    else extract_style_laya_selected_ids(laya_decision)
+                )
+                narrowed, selected_ids = select_semantic_style_contributions(
+                    pool,
+                    owner_key=owner_key,
+                    vector_index=active_index,
+                    query_vector=query_vec,
+                    usage_map=usage_map,
+                    at=at,
+                    decay_hours=decay_hours,
+                    max_rules=rule_limit or 2,
+                    style_decision=style_decision,
+                    laya_selected_ids=resolved_style_laya_ids,
+                    mmr_enabled=bool(mmr_on),
+                )
+                if selected_ids:
+                    expression_signal_ids.extend(selected_ids)
+                return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+
+        if style_decision is not None:
+            with validation_batch(runtime, at):
+                pool = owner.contributions(snapshot, context, at, policy=policy, candidate_pool=True)
+            narrowed, selected_ids = _narrow_expression_style_contributions(
+                pool, style_decision, max_rules=rule_limit,
+            )
+            if selected_ids:
+                expression_signal_ids.extend(selected_ids)
+            return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+        # Fallback when semantic vector index and Laya reply_intent/reply_style are unavailable:
+        # pin the rotation's first ``rules_per_turn`` rules and record exactly those IDs.
         with validation_batch(runtime, at):
             return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION,
                 owner.contributions(snapshot, context, at, policy=policy,
                                     on_injection=expression_signal_ids.extend))
 
     optional("expression_style", expression_style)
+
+    def group_topic_card_section():
+        if not is_group_scope or group_topic_card is None:
+            return ""
+        from companion_v2.conversation.history_compaction import (
+            MAX_GROUP_TOPIC_CARD_CHARS,
+            RollingContextSummary,
+            RollingGroupTopicCard,
+            render_compact_topic_card,
+        )
+        if isinstance(group_topic_card, (RollingGroupTopicCard, RollingContextSummary)):
+            rendered = render_compact_topic_card(group_topic_card, max_chars=MAX_GROUP_TOPIC_CARD_CHARS)
+        elif isinstance(group_topic_card, str):
+            rendered = group_topic_card.strip()[:MAX_GROUP_TOPIC_CARD_CHARS]
+        else:
+            return ""
+        if not rendered:
+            return ""
+        return (
+            '\n\n<group_topic_card note="本群近期刚滑出窗口的话题脉络（仅作接话背景，不复述清单，已翻篇的旧话不强行翻回）">\n'
+            + rendered
+            + "\n</group_topic_card>"
+        )
+
+    optional("group_topic_card", group_topic_card_section)
+
+    def focus_stream_section():
+        from companion_v2.conversation.awareness_context import FOCUS_STREAM_INSTRUCTION
+        owner = getattr(messages, "cross_window_context", None)
+        if owner is None or not callable(getattr(owner, "focus_stream_contribution", None)):
+            return ""
+        material = owner.focus_stream_contribution(context, at, entries=focus_stream_entries)
+        return _material_section("近期意识流", FOCUS_STREAM_INSTRUCTION, (material,)) if material else ""
+
+    optional("focus_stream", focus_stream_section)
+
+    # 用户在【】里写下的动作按真实发生的互动交给模型；本轮消息里没有时这一小节为空。
+    def user_action_section():
+        actions = extract_user_actions(getattr(native_input, "text", None))
+        if not actions:
+            return ""
+        return _MaterialSection("用户的互动动作", USER_ACTION_INSTRUCTION,
+                                tuple({"kind": "user_action", "content": action} for action in actions))
+    optional("action_interactions", user_action_section)
     # 关键词材料：用户这轮问到余额这类需要现查的信息时，由调用方在异步阶段取好再传进来。
     # 这里只负责渲染，不发起请求——上下文构建是同步的，取数放在外面才不会阻塞事件循环。
+    options = perception.get("options") if isinstance(perception, dict) else None
+    if (type(options) is not tuple or len(options) != 3
+            or any(type(value) is not bool for value in options)):
+        options = None
     if keyword_materials:
         from companion_v2.conversation.keyword_materials import render as render_keyword_materials
-        keyword_block = render_keyword_materials(keyword_materials)
+        rendered_entries = []
+        for entry in keyword_materials:
+            if not isinstance(entry, Mapping):
+                continue
+            is_model_summary = entry.get("owner") == "model.route"
+            if is_model_summary and (not options or not options[1]):
+                continue
+            text = render_keyword_materials((entry,))
+            rendered_entries.append(text)
+            if is_model_summary:
+                context_blocks.append({"title": "当前模型", "text": text})
+            else:
+                context_blocks.append({"text": text})
+        keyword_block = "\n\n".join(rendered_entries)
         if keyword_block:
             blocks.append(keyword_block)
-            context_blocks.append({"text": keyword_block.strip()})
+            section_snapshots.append({
+                "section": "keyword_materials",
+                "title": "关键词实时材料",
+                "stable": False,
+                "chars": len(keyword_block),
+                "item_count": len(rendered_entries),
+            })
             sections.append("keyword_materials")
             measured.append({"owner": "private_companion.v2", "purpose": "keyword_materials",
                              "state": "ready", "elapsed_ms": 0, "chars": len(keyword_block)})
@@ -970,16 +2215,20 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
     instruction = system_text("background", BACKGROUND_INSTRUCTION) + "\n" + "\n".join(complete_blocks) if complete_blocks else ""
     stable_instruction = "\n\n".join(stable_blocks)
     context_instruction = "\n".join(blocks)
-    options = perception.get("options") if isinstance(perception, dict) else None
-    if (type(options) is not tuple or len(options) != 3
-            or any(type(value) is not bool for value in options)):
-        options = None
     static_contract_features = None
-    try:
-        static_contract_features = _window_static_contract_features(
-            application, context, perception_settings(), at)
-    except Exception:
-        static_contract_features = None
+    if valid_prewarm is not None and isinstance(valid_prewarm.static_contract_features, dict):
+        static_contract_features = dict(valid_prewarm.static_contract_features)
+    else:
+        try:
+            static_contract_features = _window_static_contract_features(
+                application, context, perception_settings(), at)
+        except Exception:
+            static_contract_features = None
+    is_group_scope = getattr(getattr(context, "scope", None), "kind", None) is ScopeKind.GROUP
+    if "reply_life" in prompt_overrides and not is_group_scope:
+        static_contract_features = {**(static_contract_features or {}), "custom_life_reference_style": True}
+    if "reply_time_style" in prompt_overrides:
+        static_contract_features = {**(static_contract_features or {}), "custom_time_style": True}
     return CoreReplyPrompt(
         instruction=instruction,
         sections=tuple(sections),
@@ -997,4 +2246,108 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
         perception_policy=prompt_overrides.get("reply_policy"),
         native_contact_parts=tuple(native_contact_parts),
         static_contract_features=static_contract_features,
+        section_snapshots=tuple(section_snapshots),
+        daily_pin_date=pin_day,
+        static_material_rules={key: prompt_overrides[key] for key in EDITABLE_STATIC_MATERIAL_RULES
+                               if key in prompt_overrides},
+        message_alias_map=dict(message_alias_map) if is_group_scope and message_alias_map else None,
+        message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
+    )
+
+
+async def prepare_live_style_recall(application, context, native_input, *, timeout_seconds: float = 3.0):
+    """Lazily build the role's style vector index and resolve the turn query vector (fail-open).
+
+    Reuses ``shared_query_embedding_cache`` so turns whose query text was already
+    embedded by memory/reaction retrieval make zero extra embedding API calls.
+    """
+    semantic = getattr(getattr(application, "tools", None), "semantic", None)
+    style_ctx = getattr(getattr(application, "messages", None), "expression_style_context", None)
+    if semantic is None or style_ctx is None:
+        return None
+    prepare_fn = getattr(semantic, "prepare_style_recall", None)
+    store = getattr(semantic, "store", None)
+    if not callable(prepare_fn) or store is None:
+        return None
+    try:
+        cfg = store.settings()
+        if not isinstance(cfg, Mapping) or not cfg.get("enabled"):
+            return None
+        adopted_rules = await asyncio.to_thread(style_ctx.adopted_rule_descriptors, context)
+        if not adopted_rules:
+            return None
+        from companion_v2.conversation.style_context import style_index_owner_key
+
+        owner_key = style_index_owner_key(style_ctx, context)
+        query_text = str(getattr(native_input, "text", "") or "").strip()
+        raw_timeout = cfg.get("timeout_seconds", timeout_seconds)
+        budget = min(
+            float(timeout_seconds),
+            float(raw_timeout) if isinstance(raw_timeout, (int, float)) and raw_timeout > 0 else float(timeout_seconds),
+        )
+        return await asyncio.wait_for(
+            prepare_fn(context, adopted_rules, owner_key=owner_key, query_text=query_text),
+            timeout=max(0.2, budget),
+        )
+    except asyncio.CancelledError:
+        raise
+    except Exception as error:
+        logger.debug("[CompanionV2] 表达习惯向量索引准备降级 error_type=%s", type(error).__name__)
+        return None
+
+
+async def build_core_reply_prompt_async(
+    application,
+    context,
+    native_input,
+    *,
+    at,
+    keyword_materials=(),
+    health_material=None,
+    external_memory=None,
+    private_group_context="",
+    group_trigger=None,
+    official_knowledge_hits=None,
+    include_official_knowledge=None,
+    laya_decision=None,
+    prefetch_readers: Mapping[str, Any] | None = None,
+    prewarm=None,
+    style_query_vector=None,
+    style_vector_index=None,
+    style_laya_selected_ids=None,
+    group_topic_card=None,
+    focus_stream_entries=None,
+):
+    """Async entry point offloading read-only SQLite prefetch and prompt build off the event loop.
+
+    When optional ``prefetch_readers`` callables are supplied (or when warming
+    independent WAL read queries), they execute concurrently via
+    ``asyncio.gather`` + ``asyncio.to_thread`` before composing the prompt so
+    event-loop latency stays minimal.
+    """
+    if isinstance(prefetch_readers, Mapping) and prefetch_readers:
+        await asyncio.gather(
+            *(asyncio.to_thread(fn) for fn in prefetch_readers.values() if callable(fn)),
+            return_exceptions=True,
+        )
+    return await asyncio.to_thread(
+        build_core_reply_prompt,
+        application,
+        context,
+        native_input,
+        at=at,
+        keyword_materials=keyword_materials,
+        health_material=health_material,
+        external_memory=external_memory,
+        private_group_context=private_group_context,
+        group_trigger=group_trigger,
+        official_knowledge_hits=official_knowledge_hits,
+        include_official_knowledge=include_official_knowledge,
+        laya_decision=laya_decision,
+        prewarm=prewarm,
+        style_query_vector=style_query_vector,
+        style_vector_index=style_vector_index,
+        style_laya_selected_ids=style_laya_selected_ids,
+        group_topic_card=group_topic_card,
+        focus_stream_entries=focus_stream_entries,
     )

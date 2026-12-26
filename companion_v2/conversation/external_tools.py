@@ -22,7 +22,13 @@ from companion_v2.capabilities.models import (
     CapabilityDesiredState,
     CapabilityPackageDescriptor,
 )
-from companion_v2.capabilities.privacy import CORE_GROUP_ACTIONS, PRIVACY_ACTIONS, is_core
+from companion_v2.capabilities.privacy import (
+    CORE_GROUP_ACTIONS,
+    GROUP_SENSITIVE_ACTIONS,
+    PRIVACY_ACTIONS,
+    group_sensitive_tools_allowed,
+    is_core,
+)
 from companion_v2.capabilities.repositories import CapabilityRepository
 from companion_v2.execution.models import (
     Lane, ProviderBinding, SideEffect, TaskClaim, TaskContext, TaskDefinition, TaskError,
@@ -186,6 +192,7 @@ class ExternalToolResponse:
     dependencies: tuple[SourceRef, ...] = field(default=(), repr=False)
     error_code: str | None = None
     retry_disposition: str | None = None
+    error_detail: str | None = None
 
     def __post_init__(self):
         for name in ("invocation_id", "origin_key", "arguments_hash"):
@@ -258,7 +265,6 @@ class ExternalToolExecutor:
         self.actions = frozenset(values)
         self.capabilities = CapabilityRepository(runtime)
         self.messages = self.tasks = self.runner = None
-        self.screen_source_allows = None
         self.registrations = tuple(TaskRegistration(p.descriptor.definition(), self.validate_child) for p in providers)
         self.core_tool_registrations = tuple(
             TaskRegistration(
@@ -346,21 +352,36 @@ class ExternalToolExecutor:
                 action, current.provider, current.capability,
                 previous.version, current.version, previous.generation, current.generation)
 
-    def _admit(self, descriptor, context, at, *, for_catalog=False):
+    def _admit(self, descriptor, context, at, *, for_catalog=False, _batch=None):
         action = descriptor.tool.action
-        if (action == "screen.capture" and self.screen_source_allows is not None
-                and not self.screen_source_allows(context.scope.key)):
-            raise TaskError("screen_scope_denied", "this desktop is shared only with its owner's private conversation")
         privacy = action in PRIVACY_ACTIONS
         actor = getattr(context, "actor", None)
-        core_admin = actor is not None and is_core(self.runtime, actor.subject)
+        if _batch is not None:
+            core_admin = _batch["core_admin"]
+        else:
+            core_admin = actor is not None and is_core(self.runtime, actor.subject)
         core_group = action in CORE_GROUP_ACTIONS
+        if context.scope.kind is ScopeKind.GROUP and action in GROUP_SENSITIVE_ACTIONS:
+            if _batch is not None:
+                allowed = _batch.get("group_sensitive_allowed")
+                if allowed is None:
+                    allowed = group_sensitive_tools_allowed(self.runtime, context)
+                    _batch["group_sensitive_allowed"] = allowed
+            else:
+                allowed = group_sensitive_tools_allowed(self.runtime, context)
+            if not allowed:
+                if not for_catalog:
+                    self._require_group_admin(action, context)
+                raise TaskError(
+                    "group_sensitive_tool_disabled",
+                    "公开群聊默认禁用高敏外设与隐私读取工具，需按群显式开启后方可使用",
+                )
         if not for_catalog:
             self._require_group_admin(action, context)
         core = core_admin if privacy else False
-        # 隐私能力与现实设备工具在群聊目录中按窗口/角色配置常驻挂载，不随当前
-        # 发言人身份切换增删工具（避免 Provider 工具前缀缓存 tools_hash 反复失效）；
-        # 真正执行时由 for_catalog=False 与 _require_group_admin 严格只放行核心管理员。
+        # 已按群显式开启高敏外设工具后，按窗口/角色配置常驻挂载，不随当前发言人切换增删
+        # 工具（避免 Provider 工具前缀缓存 tools_hash 反复失效）；真正执行时由
+        # for_catalog=False 与 _require_group_admin 严格只放行核心管理员。
         if context.scope.kind is ScopeKind.GROUP and (core_group or (for_catalog and privacy)):
             core = True
         # The core administrator's own group turn keeps the same image tools as
@@ -375,8 +396,19 @@ class ExternalToolExecutor:
                 and not privacy and not core_group):
             raise TaskError("tool_not_available", "this external action is not exposed to a group conversation")
         provider, current = self._provider(descriptor)
+
+        def _authorize_context(ctx_action: str):
+            if _batch is not None:
+                auth_cache = _batch["context_auth"]
+                cached = auth_cache.get(ctx_action)
+                if cached is None:
+                    cached = self.tasks.authorize_context(context, action=ctx_action, observed_at=at)
+                    auth_cache[ctx_action] = cached
+                return require(cached)
+            return require(self.tasks.authorize_context(context, action=ctx_action, observed_at=at))
+
         if provider.admit is not None and not (context.scope.kind is ScopeKind.GROUP and core_group):
-            require(self.tasks.authorize_context(context, action="conversation.reply", observed_at=at))
+            _authorize_context("conversation.reply")
             return require(provider.admit(context, at))
         # 核心管理员默认可用：不再要求该会话的 extension.tool.invoke 授权。
         package = descriptor.package
@@ -385,7 +417,58 @@ class ExternalToolExecutor:
         room_switch = core_admin and package.extension_id == "together"
         game_core = core_admin and package.extension_id == "game"
         if not core and not room_switch and not game_core:
-            require(self.tasks.authorize_context(context, action="extension.tool.invoke", observed_at=at))
+            _authorize_context("extension.tool.invoke")
+
+        cap_state = _batch.get("capabilities") if _batch is not None else None
+        if cap_state is not None:
+            installed = cap_state["installations"].get(package.extension_id)
+            if installed is None:
+                raise TaskError("capability_not_installed", "the extension has not been acquired")
+            if (installed.package_id, installed.package_version, installed.artifact_hash) != (
+                    package.package_id, package.package_version, package.artifact_hash):
+                raise TaskError("external_package_changed", "original tool requires its pinned installed package")
+            catalog = cap_state["descriptors"].get(package.extension_id)
+            if catalog is None:
+                raise TaskError("capability_package_not_found", "the fixed package is not in the trusted catalog")
+            if catalog != package:
+                raise TaskError("external_package_changed", "tool differs from the trusted package catalog")
+            if not room_switch and not game_core:
+                if installed.desired_state is not CapabilityDesiredState.ACTIVE:
+                    raise TaskError("capability_not_admissible", "the capability is not active for new configuration")
+                selection = cap_state["role_selections"].get(package.extension_id)
+                if selection is None or not selection.enabled:
+                    raise TaskError("capability_role_not_enabled", "the capability is not enabled for this role")
+            if core or room_switch:
+                return package
+            cap_key = (package.extension_id, current.binding.capability)
+            if game_core:
+                if installed.desired_state is not CapabilityDesiredState.ACTIVE:
+                    raise TaskError("capability_not_admissible", "the capability is not active for new configuration")
+                selection = cap_state["role_selections"].get(package.extension_id)
+                if selection is not None and not selection.enabled:
+                    raise TaskError("capability_role_not_enabled", "game is disabled for this role")
+                exact = cap_state["exact_authorizations"].get(cap_key)
+                if exact is not None:
+                    if exact.state is CapabilityAuthorizationState.REVOKED:
+                        raise TaskError("capability_consent_revoked", "extension consent was revoked")
+                    return package
+                previous = cap_state["latest_route_authorizations"].get(cap_key)
+                if previous is not None:
+                    if previous.state is CapabilityAuthorizationState.ACTIVE:
+                        return package
+                    raise TaskError("capability_consent_revoked", "game permission was revoked on this route")
+                return package
+            if installed.desired_state is not CapabilityDesiredState.ACTIVE:
+                raise TaskError("capability_not_admissible", "the capability is not active for new configuration")
+            if current.binding.capability not in catalog.capabilities:
+                raise TaskError("capability_not_provided", "the active package does not provide this capability")
+            exact = cap_state["exact_authorizations"].get(cap_key)
+            if exact is None:
+                raise TaskError("capability_consent_missing", "the extension has no consent in this exact scope")
+            if exact.state is CapabilityAuthorizationState.REVOKED:
+                raise TaskError("capability_consent_revoked", "extension consent was revoked")
+            return exact
+
         installed = require(self.capabilities.installation(extension_id=package.extension_id))
         if (installed.package_id, installed.package_version, installed.artifact_hash) != (
                 package.package_id, package.package_version, package.artifact_hash):
@@ -430,8 +513,7 @@ class ExternalToolExecutor:
                 if previous.state is CapabilityAuthorizationState.ACTIVE:
                     return package
                 raise TaskError("capability_consent_revoked", "game permission was revoked on this route")
-            # 游戏工具需要已有的私聊授权，核心管理员也要逐项开启。
-            raise TaskError(consent.failure.code, consent.failure.reason)
+            return package
         return require(self.capabilities.authorize(extension_id=package.extension_id,
                        capability_id=current.binding.capability, subject=context.actor.subject, scope=context.scope))
 
@@ -442,6 +524,11 @@ class ExternalToolExecutor:
             return
         actor = getattr(context, "actor", None)
         if actor is not None and is_core(self.runtime, actor.subject):
+            if action in GROUP_SENSITIVE_ACTIONS and not group_sensitive_tools_allowed(self.runtime, context):
+                raise TaskError(
+                    "group_sensitive_tool_disabled",
+                    "公开群聊默认禁用高敏外设与隐私读取工具，需按群显式开启后方可使用",
+                )
             return
         if action == "screen.capture":
             raise TaskError("screen_scope_denied", "桌面截屏在群聊中只允许核心管理员使用")
@@ -459,10 +546,29 @@ class ExternalToolExecutor:
         with self.runtime.read_snapshot():
             available = []
             filtered = []
+            now = self.tasks.now()
+            actor = getattr(context, "actor", None)
+            role = getattr(getattr(context, "role_binding", None), "role", None)
+            subject = getattr(actor, "subject", None)
+            cap_state = None
+            if (isinstance(self.capabilities, CapabilityRepository)
+                    and hasattr(self.runtime, "read_all")):
+                try:
+                    cap_state = self.capabilities.batch_catalog_state(
+                        role=role, subject=subject, scope=context.scope,
+                    )
+                except Exception:
+                    cap_state = None
+            batch = {
+                "core_admin": actor is not None and is_core(self.runtime, actor.subject),
+                "group_sensitive_allowed": None,
+                "context_auth": {},
+                "capabilities": cap_state,
+            }
             for provider in self.providers.values():
                 action = provider.descriptor.tool.action
                 try:
-                    self._admit(provider.descriptor, context, self.tasks.now(), for_catalog=True)
+                    self._admit(provider.descriptor, context, now, for_catalog=True, _batch=batch)
                 except TaskError as error:
                     reason = ("not_supported_for_group" if context.scope.kind is ScopeKind.GROUP
                               and action not in GROUP_IMAGE_ACTIONS else error.code)

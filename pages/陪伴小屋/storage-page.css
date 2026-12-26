@@ -17,6 +17,9 @@
 .storage-usage-item>span:nth-child(2){color:var(--t-text-soft);font-size:var(--fs-tiny)}
 .storage-usage-item strong{color:var(--t-text-strong);font-size:var(--fs-tiny);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .storage-usage-item small{grid-column:2/4}
+.storage-image-usage{margin-top:var(--sp-3)}
+.storage-image-usage summary{cursor:pointer;color:var(--t-text-strong);font-size:var(--fs-tiny)}
+.storage-image-usage>div,.storage-image-usage>p{margin-top:var(--sp-2)}
 .storage-settings{display:grid;gap:var(--sp-3);min-width:0}
 .storage-panel{display:grid;gap:var(--sp-3)}
 .storage-panel h4{margin:0;color:var(--t-text-strong);font-size:var(--fs-body);font-weight:650}
@@ -74,7 +77,7 @@
 .storage-health-kpi strong{color:var(--t-text-strong);font-size:var(--fs-lead);font-family:var(--numeric-font);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .storage-health-kpi small{color:var(--t-text-faint);font-size:var(--fs-micro);line-height:1.4}
 .storage-health-dbs{display:flex;flex-wrap:wrap;gap:var(--sp-2)}
-.storage-health-db-chip{display:inline-flex;align-items:baseline;gap:var(--sp-2);padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-pill);background:var(--t-surface-soft);font-size:var(--fs-micro);color:var(--t-text-soft)}
+.storage-health-db-chip{display:inline-flex;align-items:baseline;gap:var(--sp-2);padding:var(--sp-1) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-xs);background:var(--t-surface-soft);font-size:var(--fs-micro);color:var(--t-text-soft)}
 .storage-health-db-chip strong{color:var(--t-text-strong);font-family:var(--numeric-font);font-variant-numeric:tabular-nums}
 .storage-health-opps{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--sp-2)}
 .storage-health-opp{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-2);flex-wrap:wrap;min-width:0;padding:var(--sp-2) var(--sp-3);border:1px solid var(--t-line);border-radius:var(--r-sm);background:var(--t-surface-soft);font-size:var(--fs-micro);color:var(--t-text-soft)}

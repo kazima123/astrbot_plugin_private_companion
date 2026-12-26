@@ -56,13 +56,12 @@ window.CompanionScreenAccess = (() => {
     const source = status?.capture_source, settings = source?.settings;
     if (!canManage || !settings) return "";
     const disabled = busy ? "disabled" : "";
-    const scopeLabel = {current:"已限当前私聊", other:"已限另一个私聊", unrestricted:"沿用角色与会话授权"};
     return `<style>
       .screen-source-form summary{cursor:pointer}
       .screen-source-fields{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:var(--sp-3);margin:var(--sp-4) 0}
       .screen-source-fields label{display:grid;gap:var(--sp-1);min-width:0;font-size:var(--fs-tiny)}
       .screen-source-fields input,.screen-source-fields select{box-sizing:border-box;width:100%;min-width:0;padding:var(--sp-2) var(--sp-3);font:inherit;color:var(--t-text-strong);background:var(--t-surface);border:1px solid var(--t-line-firm);border-radius:var(--r-xs)}
-      </style><details class="reality-consent-panel screen-source-form"><summary>截图来源 · ${settings.mode === "remote" ? escapeHTML(settings.device_id || "远端电脑") : "本机桌面"}</summary>
+      </style><details class="reality-consent-panel screen-source-form" data-collapsible-id="perception.screen-source-form"${window.CompanionCollapsibleState?.openAttr ? window.CompanionCollapsibleState.openAttr("perception.screen-source-form", false) : ""}><summary>截图来源 · ${settings.mode === "remote" ? escapeHTML(settings.device_id || "远端电脑") : "本机桌面"}</summary>
       <p>此安装共用一个采集来源。私聊授权、主动观察和日记设置继续分别生效；更换来源不会开启这些功能。</p>
       <div class="screen-source-fields">
       <label class="config-field"><span>采集方式</span><select name="screen-source-mode" ${disabled}><option value="local" ${settings.mode === "local" ? "selected" : ""}>AstrBot 所在电脑</option><option value="remote" ${settings.mode === "remote" ? "selected" : ""}>远端电脑</option></select></label>
@@ -70,7 +69,6 @@ window.CompanionScreenAccess = (() => {
       <label class="config-field"><span>设备名称</span><input name="screen-source-device" value="${escapeHTML(settings.device_id)}" placeholder="与采集端的设备名称一致" ${disabled}></label>
       <label class="config-field"><span>连接密钥</span><input name="screen-source-token" type="password" autocomplete="new-password" value="" placeholder="${source.token_configured ? "已设置，留空保留" : "填写采集端密钥"}" ${disabled}></label>
       <label class="config-field"><span>等待截图（秒）</span><input name="screen-source-timeout" type="number" min="1" max="20" value="${settings.timeout_seconds}" ${disabled}></label>
-      <label class="config-field"><span>远端共享范围</span><select name="screen-source-scope" ${disabled}><option value="">${scopeLabel[source.scope_binding] || scopeLabel.unrestricted}</option><option value="current">仅限当前私聊</option><option value="unrestricted">使用角色与会话授权</option></select></label>
       </div><div class="dialog-actions"><button type="button" class="button small primary" data-screen-access-action="save-source" ${disabled}>保存截图来源</button></div>
       </details>`;
   }
@@ -117,7 +115,7 @@ window.CompanionScreenAccess = (() => {
           : action ? `<button class="button small ${status?.consented ? "secondary" : "primary"}" type="button" data-screen-access-action="${action}" ${busy ? "disabled" : ""}>${busy ? "正在保存…" : label}</button>` : ""}
           ${!issue && canManage && status?.upgrade_available ? `<button class="button small primary" type="button" data-screen-access-action="upgrade" ${busy ? "disabled" : ""}>升级屏幕陪伴</button>` : ""}</div>
       </article>${sourceForm(canManage)}`;
-    window.lucide?.createIcons({attrs:{"aria-hidden":"true"}});
+    { const _n = [...(node?.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   function nonce() { return crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`; }
   async function load(ticket = generation) {
@@ -188,8 +186,6 @@ window.CompanionScreenAccess = (() => {
     const command = {revision:status.capture_source.revision, updates:{mode:value("mode"),
       remote_url:value("url").trim(), device_id:value("device").trim(), remote_token:value("token"),
       timeout_seconds:Number(value("timeout"))}};
-    const scopeBinding = value("scope");
-    if (command.updates.mode === "remote" && scopeBinding) command.scope = scopeBinding;
     const ticket = generation;
     busy = true; notice = ""; render();
     try {

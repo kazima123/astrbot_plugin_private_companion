@@ -371,10 +371,13 @@ test("All-features page keeps enabled + disabled === total === domainSum and eli
   assert.match(html, /data-all-feature-status="enabled"[^>]*><span>已开启<\/span><small>2<\/small>/);
   assert.match(html, /data-all-feature-status="disabled"[^>]*><span>已关闭<\/span><small>2<\/small>/);
 
-  /* 4. Native extensions strip renders 4 clean cards without inflating switch total */
-  for (const extDetail of ["cap-game", "cap-live", "cap-reality", "cap-together"]) {
+  /* 4. Native extensions strip renders 3 clean shipped cards (game removed) without inflating switch total */
+  for (const extDetail of ["cap-live", "cap-reality", "cap-together"]) {
     assert.match(html, new RegExp(`data-detail="${extDetail}"`));
   }
+  assert.doesNotMatch(html, /data-detail="cap-game"/);
+  assert.match(html, /3 项原生扩展/);
+  assert.match(html, /3 项扩展/);
 
   /* 5. HTML5 semantics: filter toolbar uses <div class="all-functions-search"><label for="allFeatureFilterInput"> (never wraps button inside <label>) */
   assert.match(html, /<div class="all-functions-search"><label for="allFeatureFilterInput">筛选功能<\/label>/);
@@ -437,7 +440,7 @@ test("extractDedicatedAllFeatureRows matches real backend shapes for reply, stat
     selfReviewPayload: { enabled: true },
     catalogPayload: {
       plugin_config: [
-        { path: "performance.enabled", section: "performance", section_title: "性能模式", label: "启用性能模式", type: "bool", current_value: false },
+        { path: "storage.auto_backup_enabled", section: "storage", section_title: "存储与备份", label: "启用自动备份", type: "bool", current_value: false },
       ],
     },
   });
@@ -454,7 +457,7 @@ test("extractDedicatedAllFeatureRows matches real backend shapes for reply, stat
   assert.equal(byKey.get("host_options.poke.enabled")?.value, false);
   assert.equal(byKey.get("host_options.forward_intake.enabled")?.value, true);
   assert.equal(byKey.get("self_review.enabled")?.value, true);
-  assert.equal(byKey.get("plugin_global.performance.enabled")?.value, false);
+  assert.equal(byKey.get("plugin_global.storage.auto_backup_enabled")?.value, false);
   assert.equal(rows.length, 12);
 });
 
@@ -464,13 +467,14 @@ test("CSS polish contracts: hides native search cancel buttons, enlarges 3-tier 
   assert.match(stylesCss, /#globalSearch::-webkit-search-cancel-button/);
   assert.match(stylesCss, /\[data-all-feature-filter\]::-webkit-search-cancel-button/);
   assert.match(stylesCss, /\.search-dialog\{[^}]*width:min\(860px,90vw\)/);
-  assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]\{display:flex;flex-direction:column;[^}]*animation:search-dialog-in \.22s cubic-bezier\(\.22,1,\.36,1\)/);
+  assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]\{display:flex;flex-direction:column;[^}]*animation:search-dialog-in 150ms cubic-bezier\(\.2,\.8,\.2,1\)/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\.is-closing\{pointer-events:none;animation:search-dialog-out \.16s/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\[open\]::backdrop\{[^}]*animation:search-backdrop-in/);
   assert.match(stylesCss, /#searchDialog\.search-dialog\.is-closing::backdrop\{pointer-events:none;animation:search-backdrop-out/);
   assert.match(stylesCss, /@media\(prefers-reduced-motion:reduce\)\{[^}]*#searchDialog\.search-dialog\[open\]/);
-  assert.match(stylesCss, /\.search-results\{[^}]*flex:1 1 auto;min-height:360px/);
-  assert.match(stylesCss, /\.search-result-help\{[^}]*-webkit-line-clamp:2/);
+  assert.match(stylesCss, /\.search-results\{[^}]*flex:1 1 auto;min-height:0;[^}]*display:flex;flex-direction:column/);
+  assert.match(stylesCss, /\.search-results>\*\{flex:0 0 auto\}/);
+  assert.match(stylesCss, /\.search-result small\.search-result-help\{[^}]*display:-webkit-box;-webkit-line-clamp:2/);
   assert.match(stylesCss, /\.search-result-icon\{/);
   assert.match(stylesCss, /\.search-result-arrow\{/);
   assert.match(workspaceCss, /\[data-motion="off"\].*\.is-search-target/);

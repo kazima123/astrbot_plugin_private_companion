@@ -5,20 +5,20 @@ window.CompanionDecisionPage = (() => {
      只在私聊窗口出现——暴露在群聊窗口里只会是一张永远读不到数据的空页。 */
   const views = [
     ["overview", "layout-dashboard", "总览"],
+    ["laya", "cpu", "Laya 控制中心"],
     ["response", "bell", "回应判断"],
     ["tempo", "clock-3", "参与节奏"],
     ["safety", "shield", "沉默与安全"],
     ["guard", "shield-alert", "防骚扰", "private"],
     ["group", "users-round", "群聊参与"],
   ];
-  const replyViewSections = {
-    response: ["wakeup_direct", "wakeup_interest", "wakeup_members"],
-    tempo: ["group_continuation", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"],
-    safety: ["silence_policy", "group_air_guard", "private_closing", "group_content_safety"],
-  };
+  const VALID_VIEWS = Object.freeze(views.map(([id]) => id));
   let root = null;
   let activeView = "overview";
   let replyStatus = null;
+  let unsubExperience = null;
+  let tabsScrollList = null;
+  let resizeBound = false;
   /* 当前窗口的作用域（private / group）。由挂载方给出；空串表示还没读到，
      按「不知道」处理，只显示不分作用域的页签。 */
   let scopeKind = "";
@@ -27,6 +27,10 @@ window.CompanionDecisionPage = (() => {
      同一个槽，后到的角色层上报就会把本群覆盖值打回角色层默认。 */
   let roleStatus = null;
   let windowStatus = null;
+  let groupMasterBusy = false;
+  let groupMasterNotice = "";
+  let groupMasterBad = false;
+  let groupMasterSnapshot = null;
   const reportedStatus = mount => mount === "window" ? windowStatus : roleStatus;
   const harassment = {endpoint: "", data: null, draft: null, loading: false, busy: false,
     notice: "", bad: false, missing: false, tab: "detect", manual: {scope: "", user: "", hours: 24},
@@ -74,13 +78,14 @@ window.CompanionDecisionPage = (() => {
     role: root?.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor || null,
     window: root?.querySelector?.("#groupInterjectionConfigWorkspace")?.companionConfigEditor || null,
   });
-  const instanceState = editor => {
+  const instanceOf = editor => {
     const list = Array.isArray(editor?.state?.instances) ? editor.state.instances : [];
     for (const instance of list) {
-      if (instance?.state && typeof instance.state === "object") return instance.state;
+      if (instance?.state && typeof instance.state === "object") return instance;
     }
     return null;
   };
+  const instanceState = editor => instanceOf(editor)?.state || null;
   const instanceSettings = state => {
     const value = state?.draft || state?.base || state?.status?.settings;
     return value && typeof value === "object" ? value : null;
@@ -136,7 +141,216 @@ window.CompanionDecisionPage = (() => {
   };
   const signal = (label, value) => `<span class="decision-signal"><b>${label}</b><span>${value}</span></span>`;
   const badge = (label, active) => `<span class="decision-state${active ? " is-on" : ""}">${label} · ${active ? "开启" : "关闭"}</span>`;
+  const groupDebouncePreset = settings => {
+    if (!ready(settings)) return "";
+    if (settings.group_debounce_enabled === false || settings.group_debounce_preset === "off") return "off";
+    const preset = settings.group_debounce_preset;
+    if (["standard", "smart_natural", "speaker_burst", "group_burst", "custom"].includes(preset)) return preset;
+    if (settings.group_burst_enabled === true) {
+      return settings.group_burst_merge_scope === "group" ? "group_burst" : "speaker_burst";
+    }
+    return "standard";
+  };
+  const groupDebounceSummary = settings => {
+    const preset = groupDebouncePreset(settings);
+    if (!preset) return "—";
+    return ({
+      off: "已关闭",
+      standard: "标准合并",
+      smart_natural: "智能自然 · 情景防抖",
+      speaker_burst: "活跃群·按发言人",
+      group_burst: "活跃群·同题合并",
+      custom: "高级自定义",
+    })[preset] || "标准合并";
+  };
+  const groupDebounceBadge = settings => {
+    const preset = groupDebouncePreset(settings);
+    if (!preset) return "—";
+    return ({
+      off: "已关闭",
+      standard: "标准合并",
+      smart_natural: "智能自然",
+      speaker_burst: "按发言人",
+      group_burst: "同题合并",
+      custom: "自定义",
+    })[preset] || "标准合并";
+  };
+  const groupDebounceNote = settings => {
+    const preset = groupDebouncePreset(settings);
+    if (!preset) return pending();
+    if (preset === "off") return "0 秒等待 · 逐条进入回复判定";
+    if (preset === "standard") return "平时 0.8–1.6 秒合并连发 · 高峰合并关闭";
+    if (preset === "smart_natural") return "随群聊活跃度合并连发 · 单独发图时等待配文";
+    if (preset === "speaker_burst") return "高峰 10 秒≥4 条切入 6 秒按发言人防抖";
+    if (preset === "group_burst") return "共用窗口内合并同题，10 秒内满 4 条时等 6 秒";
+    const minS = (Number(settings.group_debounce_min_ms ?? 800) / 1000).toFixed(1).replace(/\.0$/, "");
+    const maxS = (Number(settings.group_debounce_max_ms ?? 1600) / 1000).toFixed(1).replace(/\.0$/, "");
+    return settings.group_burst_enabled === true
+      ? `基础 ${minS}–${maxS} 秒 · 高峰 ${shown(settings.group_burst_merge_seconds, " 秒")}合并`
+      : `基础 ${minS}–${maxS} 秒 · 高峰合并关闭`;
+  };
 
+  const GROUP_MASTER_ROLE_KEYS = ["enable_group_topic_threads", "enable_group_social_context", "enable_group_repeat_follow"];
+  const GROUP_MASTER_WINDOW_KEYS = ["enable_group_interjection"];
+  function editableKeysFor(instance, keys) {
+    const fields = instance?.state?.container?.fields;
+    const defaultLayer = instance?.state?.container?.writeLayer || "";
+    if (!fields || typeof fields !== "object") return [];
+    return keys.filter(key => {
+      const item = fields[key];
+      if (!item) return false;
+      const layer = item.writeLayer || defaultLayer;
+      return !Array.isArray(item.editable) || !item.editable.length || item.editable.includes(layer);
+    });
+  }
+  function groupMasterSummary() {
+    const roleSrc = participationSource("role");
+    const winSrc = participationSource("window");
+    const editors = participationEditors();
+    const roleInst = instanceOf(editors.role);
+    const winInst = instanceOf(editors.window);
+    const g = participation();
+    const roleReady = roleSrc.phase === "ready";
+    const winReady = winSrc.phase === "ready";
+    const anyReady = roleReady || winReady;
+    const anyLoading = roleSrc.phase === "loading" || winSrc.phase === "loading";
+    const tracked = [];
+    if (roleReady) {
+      for (const key of GROUP_MASTER_ROLE_KEYS) tracked.push({ key, on: on(g, key) });
+    }
+    if (winReady || (roleReady && Object.hasOwn(g, "enable_group_interjection"))) {
+      tracked.push({ key: "enable_group_interjection", on: on(g, "enable_group_interjection") });
+    }
+    const activeCount = tracked.filter(item => item.on).length;
+    const canEdit = Boolean(
+      (roleReady && roleInst && editableKeysFor(roleInst, GROUP_MASTER_ROLE_KEYS).length)
+      || (winReady && winInst && editableKeysFor(winInst, GROUP_MASTER_WINDOW_KEYS).length)
+      || (roleReady && roleInst && editableKeysFor(roleInst, GROUP_MASTER_WINDOW_KEYS).length)
+    );
+    return {
+      ready: anyReady,
+      loading: !anyReady && anyLoading,
+      total: tracked.length,
+      activeCount,
+      masterOn: activeCount > 0,
+      canEdit,
+    };
+  }
+  function groupMasterCardMarkup() {
+    const info = groupMasterSummary();
+    const toneClass = !info.ready ? "" : info.masterOn ? " is-on" : " is-paused";
+    const badgeText = !info.ready
+      ? (info.loading ? "正在读取配置…" : "未读取到群聊参与配置")
+      : info.masterOn
+        ? `自主参与已开启 · ${info.activeCount} / ${info.total} 项`
+        : "自主参与已暂停 · 仅回应 @ 与点名";
+    const btnLabel = groupMasterBusy
+      ? "正在保存…"
+      : info.masterOn ? "一键暂停自主参与" : "一键开启自主参与";
+    const btnPrimary = !info.masterOn && info.ready ? " primary" : "";
+    const disabled = groupMasterBusy || !info.ready || !info.canEdit;
+    return `<section class="decision-group-master${toneClass}" data-decision-group-master-card aria-label="群聊自主参与总开关">
+      <div class="decision-group-master-copy">
+        <div class="decision-group-master-head">
+          <strong>群聊自主参与总开关</strong>
+          <span class="decision-group-master-pill${info.ready && info.masterOn ? " is-on" : ""}">${badgeText}</span>
+        </div>
+        <p>一键控制话题线、氛围参考、主动插话与复读跟读；关闭后仅暂停自主参与，群友 @ 或直接点名时仍正常回复。</p>
+        ${groupMasterNotice ? `<small class="decision-group-master-note${groupMasterBad ? " is-bad" : ""}" role="status">${guardEscape(groupMasterNotice)}</small>` : ""}
+      </div>
+      <div class="decision-group-master-actions">
+        <button type="button" class="button small${btnPrimary}" data-decision-group-master aria-pressed="${info.masterOn}" ${disabled ? "disabled" : ""}>${btnLabel}</button>
+      </div>
+    </section>`;
+  }
+  async function toggleGroupParticipationMaster() {
+    if (groupMasterBusy) return;
+    const summary = groupMasterSummary();
+    if (!summary.ready) return;
+    const editors = participationEditors();
+    const roleInst = instanceOf(editors.role);
+    const winInst = instanceOf(editors.window);
+    const turningOff = summary.masterOn;
+    const roleEditable = roleInst ? editableKeysFor(roleInst, GROUP_MASTER_ROLE_KEYS) : [];
+    const winEditable = winInst ? editableKeysFor(winInst, GROUP_MASTER_WINDOW_KEYS) : [];
+    const roleInterjectEditable = !winEditable.length && roleInst
+      ? editableKeysFor(roleInst, GROUP_MASTER_WINDOW_KEYS) : [];
+    const roleKeys = [...roleEditable, ...roleInterjectEditable];
+    const roleCurrent = roleInst?.state?.draft || roleInst?.state?.base || {};
+    const winCurrent = winInst?.state?.draft || winInst?.state?.base || {};
+    const roleChanges = {};
+    const winChanges = {};
+    if (turningOff) {
+      const snap = { role: [], window: [] };
+      for (const key of roleKeys) {
+        if (roleCurrent[key] === true) { snap.role.push(key); roleChanges[key] = false; }
+      }
+      for (const key of winEditable) {
+        if (winCurrent[key] === true) { snap.window.push(key); winChanges[key] = false; }
+      }
+      groupMasterSnapshot = (snap.role.length || snap.window.length) ? snap : null;
+    } else {
+      const snapRole = Array.isArray(groupMasterSnapshot?.role) && groupMasterSnapshot.role.length
+        ? groupMasterSnapshot.role : roleKeys;
+      const snapWin = Array.isArray(groupMasterSnapshot?.window) && groupMasterSnapshot.window.length
+        ? groupMasterSnapshot.window : winEditable;
+      for (const key of roleKeys) {
+        if (snapRole.includes(key) && roleCurrent[key] !== true) roleChanges[key] = true;
+      }
+      for (const key of winEditable) {
+        if (snapWin.includes(key) && winCurrent[key] !== true) winChanges[key] = true;
+      }
+    }
+    const jobs = [];
+    if (Object.keys(roleChanges).length && roleInst) jobs.push({ inst: roleInst, changes: roleChanges, label: "角色层群聊参与" });
+    if (Object.keys(winChanges).length && winInst) jobs.push({ inst: winInst, changes: winChanges, label: "本群主动插话" });
+    if (!jobs.length) {
+      groupMasterBad = false;
+      groupMasterNotice = turningOff ? "群聊自主参与已处于暂停状态。" : "群聊自主参与已处于开启状态。";
+      renderPanels(["group"]);
+      return;
+    }
+    groupMasterBusy = true;
+    groupMasterBad = false;
+    groupMasterNotice = turningOff ? "正在暂停群聊自主参与…" : "正在开启群聊自主参与…";
+    renderPanels(["group"]);
+    const failed = [];
+    try {
+      for (const job of jobs) {
+        if (typeof job.inst.stageFields === "function") {
+          const staged = job.inst.stageFields(job.changes);
+          if (!staged) {
+            failed.push(`${job.label}（请先核对冲突或未确认保存）`);
+            continue;
+          }
+        } else if (job.inst.state?.draft) {
+          Object.assign(job.inst.state.draft, job.changes);
+        }
+        if (typeof job.inst.save === "function") {
+          await job.inst.save();
+          if (job.inst.state?.bad || job.inst.state?.pending) {
+            failed.push(`${job.label}（${job.inst.state?.notice || "保存未完成"}）`);
+          }
+        }
+      }
+      if (failed.length) {
+        groupMasterBad = true;
+        groupMasterNotice = `部分设置未保存：${failed.join("；")}`;
+      } else {
+        if (!turningOff) groupMasterSnapshot = null;
+        groupMasterBad = false;
+        groupMasterNotice = turningOff
+          ? "已暂停群聊自主参与（被 @ 或直接点名时仍正常回应）。"
+          : "已开启群聊自主参与。";
+      }
+    } catch (error) {
+      groupMasterBad = true;
+      groupMasterNotice = `操作未完成：${guardErrorText(error)}`;
+    } finally {
+      groupMasterBusy = false;
+      renderPanels(["group"]);
+    }
+  }
   function overviewMarkup() {
     const s = setting();
     const g = participation();
@@ -155,7 +369,21 @@ window.CompanionDecisionPage = (() => {
     const directCount = replyReady ? count(s.group_wakeup_direct_words) : null;
     const interestCount = replyReady ? count(s.group_wakeup_interest_keywords) : null;
     const memberCount = replyReady ? count(s.group_wakeup_primary_member_ids) : null;
+    const layaCounts = window.CompanionLayaControlCenter?.summaryCounts?.() || null;
+    const layaBannerCopy = layaCounts
+      ? `统一管理全站 ${layaCounts.switches} 项模块 Laya / JEV 决策引擎、一键全局预设、${layaCounts.advancedControls} 项进阶阈值与 ${layaCounts.autoGates} 项内置自动门控。`
+      : "统一管理全站模块 Laya / JEV 决策引擎、一键全局预设、进阶阈值与内置自动门控。";
     return `
+      <section class="decision-laya-banner" aria-label="Laya 决策控制中心入口">
+        <div class="decision-laya-banner-copy">
+          <span class="decision-laya-banner-icon">${icon("cpu")}</span>
+          <div>
+            <strong>Laya 决策控制中心</strong>
+            <small>${layaBannerCopy}</small>
+          </div>
+        </div>
+        <button type="button" class="button small primary" data-decision-open="laya">进入控制中心 ›</button>
+      </section>
       <div class="decision-stats decision-stats-five">
         ${stat("近期群聊判定", records ? `${records.length} / ${shown(limit)} 条` : "—",
           records ? "当前群聊窗口 · 不含消息正文" : "选择群聊窗口后读取")}
@@ -174,7 +402,7 @@ window.CompanionDecisionPage = (() => {
             <span class="decision-step-number">1</span><span class="decision-step-copy"><b>回应判断</b><small>直呼、提问、兴趣与图片相关性</small><em>${directCount === null ? "—" : `${directCount} 个`} 直呼词 · 提问识别 ${flag(s, "group_wakeup_question_enabled")}</em></span>${icon("arrow-right")}
           </button>
           <button type="button" class="decision-chain-step" data-decision-open="tempo">
-            <span class="decision-step-number">2</span><span class="decision-step-copy"><b>参与节奏</b><small>冷群重启、等待、疲劳与冷却</small><em>冷群重启 ${flag(s, "group_wakeup_cold_group_enabled")} · 疲劳上限 ${shown(s.group_wakeup_fatigue_limit)} 点</em></span>${icon("arrow-right")}
+            <span class="decision-step-number">2</span><span class="decision-step-copy"><b>参与节奏</b><small>群聊防抖、冷群重启、等待、疲劳与冷却</small><em>群聊防抖 ${groupDebounceSummary(s)} · 冷群重启 ${flag(s, "group_wakeup_cold_group_enabled")} · 疲劳上限 ${shown(s.group_wakeup_fatigue_limit)} 点</em></span>${icon("arrow-right")}
           </button>
           <button type="button" class="decision-chain-step" data-decision-open="safety">
             <span class="decision-step-number">3</span><span class="decision-step-copy"><b>沉默与安全</b><small>撤回、收尾、空气护栏与内容边界</small><em>撤回沉默 ${flag(s, "recall_silence_enabled")} · 收尾 ${flag(s, "private_closing_guard_enabled")} · 空气护栏 ${flag(s, "group_air_guard_enabled")}</em></span>${icon("arrow-right")}
@@ -195,6 +423,7 @@ window.CompanionDecisionPage = (() => {
               ${signal("主要成员", memberCount === null ? "—" : `${memberCount} 人`)}
             </div></div>
             <div><strong>参考信号</strong><div class="decision-signals">
+              ${signal("群聊防抖", groupDebounceSummary(s))}
               ${signal("上下文关联", listCount(s, "group_wakeup_context_words"))}
               ${signal("兴趣关键词", interestCount === null ? "—" : `${interestCount} 个`)}
               ${signal("图片相关性", flag(s, "group_wakeup_image_enabled"))}
@@ -235,7 +464,9 @@ window.CompanionDecisionPage = (() => {
       </div>`;
     }
     if (view === "tempo") {
-      return `<div class="decision-stats decision-stats-three">
+      return `<div class="decision-stats decision-stats-four">
+        ${stat("群聊防抖", groupDebounceSummary(s), groupDebounceNote(s),
+          groupDebouncePreset(s) && groupDebouncePreset(s) !== "off" ? "ok" : "")}
         ${stat("冷群重启", flag(s, "group_wakeup_cold_group_enabled"),
           on(s, "group_wakeup_cold_group_enabled") ? `静默 ${shown(s.group_wakeup_cold_group_idle_minutes)} 分钟后评估` : replyReady ? "只作为判断材料" : pending())}
         ${stat("参与疲劳上限", shown(s.group_wakeup_fatigue_limit, " 点"), `每 ${shown(s.group_wakeup_fatigue_decay_minutes)} 分钟恢复 1 点`)}
@@ -256,9 +487,40 @@ window.CompanionDecisionPage = (() => {
     }
     const atmosphere = ["enable_group_mood_detection", "enable_group_roleplay_strength",
       "enable_group_moments", "enable_group_moment_portrait"].filter(key => on(g, key)).length;
+    const repeatModeLabels = {pool: "多句轮换", llm: "人设即兴", hybrid: "混合模式"};
+    const repeatEngineLabels = {probability: "固定概率", auto_jev: "自动优先 Laya", laya_only: "仅 Laya 语义"};
+    const repeatModeText = g.group_repeat_interrupt_mode
+      ? (repeatModeLabels[g.group_repeat_interrupt_mode] || g.group_repeat_interrupt_mode)
+      : "";
+    const repeatEngineText = g.group_repeat_decision_engine && g.group_repeat_decision_engine !== "probability"
+      ? (repeatEngineLabels[g.group_repeat_decision_engine] || g.group_repeat_decision_engine)
+      : "";
+    const repeatQuoteCount = typeof g.group_repeat_interrupt_text === "string"
+      ? g.group_repeat_interrupt_text.split(/\r?\n/).map(line => line.trim()).filter(Boolean).length
+      : 0;
+    let repeatImageCount = 0;
+    if (Array.isArray(g.group_repeat_interrupt_images)) {
+      repeatImageCount = g.group_repeat_interrupt_images.length;
+    } else if (typeof g.group_repeat_interrupt_images === "string" && g.group_repeat_interrupt_images.trim() && g.group_repeat_interrupt_images.trim() !== "[]") {
+      try {
+        const parsedImgs = JSON.parse(g.group_repeat_interrupt_images);
+        if (Array.isArray(parsedImgs)) repeatImageCount = parsedImgs.length;
+      } catch {}
+    }
+    if (!repeatImageCount && typeof g.group_repeat_interrupt_image_path === "string" && g.group_repeat_interrupt_image_path.trim()) {
+      repeatImageCount = 1;
+    }
+    const repeatDetailParts = [];
+    if (repeatEngineText) repeatDetailParts.push(repeatEngineText);
+    if (repeatModeText || repeatQuoteCount) {
+      repeatDetailParts.push(`${repeatModeText || "多句轮换"}${repeatQuoteCount ? `（${repeatQuoteCount} 句）` : ""}`);
+    }
+    if (repeatImageCount) repeatDetailParts.push(`${repeatImageCount} 张打断图`);
+    const repeatDetailSuffix = repeatDetailParts.length ? ` · ${repeatDetailParts.join(" · ")}` : "";
     /* 四张卡各自的来源（与配置分区声明一致）：话题线、氛围、复读来自角色层
        默认挂载点；主动插话整段挂在本群窗口挂载点（那里只上报 5 个插话键）。 */
-    return `<div class="decision-stats decision-stats-four">
+    return `${groupMasterCardMarkup()}
+    <div class="decision-stats decision-stats-four">
       ${card("群聊话题线", "role", flag(g, "enable_group_topic_threads"),
         on(g, "enable_group_topic_threads")
           ? `最多保留 ${shown(g.group_topic_thread_max)} 条 · 90 分钟无更新后失效` : "该能力未开启")}
@@ -270,31 +532,116 @@ window.CompanionDecisionPage = (() => {
           : "该能力未开启")}
       ${card("复读跟读", "role", flag(g, "enable_group_repeat_follow"),
         on(g, "enable_group_repeat_follow")
-          ? `阈值 ${shown(g.group_repeat_trigger_threshold)} 人次 · 概率 ${shown(g.group_repeat_follow_probability)}`
+          ? `阈值 ${shown(g.group_repeat_trigger_threshold)} 人次 · 概率 ${shown(g.group_repeat_follow_probability)}${repeatDetailSuffix}`
           : "该能力未开启")}
     </div>`;
   }
 
-  function renderPanels() {
+  function hydrateLucide(containers) {
+    if (typeof window.lucide?.createIcons !== "function") return;
+    const list = Array.isArray(containers) ? containers : [containers];
+    const nodes = [];
+    let sawDomContainer = false;
+    for (const box of list) {
+      if (typeof box?.querySelectorAll !== "function") continue;
+      sawDomContainer = true;
+      const found = box.querySelectorAll("[data-lucide]:not(svg)");
+      if (found?.length) {
+        for (const node of found) nodes.push(node);
+      }
+    }
+    if (!sawDomContainer && typeof root?.querySelectorAll === "function") {
+      const found = root.querySelectorAll("[data-lucide]:not(svg)");
+      const fallback = found?.length ? found : root.querySelectorAll("[data-lucide]");
+      for (const node of fallback || []) {
+        if (String(node?.tagName || "").toUpperCase() !== "SVG") nodes.push(node);
+      }
+    }
+    if (!nodes.length) return;
+    window.lucide.createIcons({
+      nodes,
+      root: { querySelectorAll: sel => (sel === "[data-lucide]" ? nodes : []) },
+      attrs: { "aria-hidden": "true" },
+    });
+  }
+
+  function renderPanels(onlyViews = null) {
     if (!root) return;
+    const filterSet = Array.isArray(onlyViews) && onlyViews.length ? new Set(onlyViews) : null;
+    const updatedPanels = [];
     for (const [view] of views) {
+      if (view === "laya") continue;
+      if (filterSet && !filterSet.has(view)) continue;
       const panel = root.querySelector?.(`[data-decision-panel="${view}"]`);
-      if (panel) panel.innerHTML = panelMarkup(view);
+      if (panel) {
+        panel.innerHTML = panelMarkup(view);
+        updatedPanels.push(panel);
+      }
     }
     const current = root.querySelector?.("[data-decision-current]");
     if (current) {
       const s = setting(), g = participation();
       const replyReady = ready(s);
       const states = {
+        laya: "统一调度 · 一键预设与模块矩阵",
         overview: "四段独立 · 只回应不发起",
         response: `总闸 · ${replyReady ? on(s, "group_wakeup_enabled") ? "默认开" : "已关闭" : "读取中"}`,
-        tempo: `冷群重启 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
+        tempo: `群聊防抖 · ${groupDebounceBadge(s)} · 冷群 · ${flag(s, "group_wakeup_cold_group_enabled")}`,
         safety: `沉默 · ${flag(s, "recall_silence_enabled")} · 护栏 ${replyReady ? ["enable_group_injection_guard", "enable_group_privacy_guard", "enable_group_reality_promise_guard"].filter(key => on(s, key)).length + " / 3" : "读取中"}`,
         guard: !harassmentApplies() ? "只对私聊窗口生效"
-          : harassment.data ? `已拦截 ${harassment.data.entries.length} 人 · ${harassment.data.settings.enabled ? "已开启" : "未开启"}` : "读取中",
+          : harassment.data ? `已拦截 ${(harassment.data.entries || []).length} 人 · ${harassment.data.settings?.enabled ? "已开启" : "未开启"}` : "读取中",
         group: `复读跟读 · ${sourceFlag("role", g, "enable_group_repeat_follow")}`,
       };
       current.textContent = states[activeView] || states.overview;
+      current.title = current.textContent;
+    }
+    hydrateLucide(updatedPanels);
+  }
+
+  function syncTabsOverflow() {
+    const list = root?.querySelector?.(".decision-tab-list");
+    if (!list || !list.dataset) return;
+    const maxScroll = Math.max(0, (list.scrollWidth || 0) - (list.clientWidth || 0));
+    const left = list.scrollLeft || 0;
+    list.dataset.fadeLeft = left > 4 ? "1" : "0";
+    list.dataset.fadeRight = maxScroll - left > 4 ? "1" : "0";
+  }
+
+  function bindTabsOverflow() {
+    const list = root?.querySelector?.(".decision-tab-list") || null;
+    if (tabsScrollList && tabsScrollList !== list) {
+      tabsScrollList.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollList = null;
+    }
+    if (list && tabsScrollList !== list && typeof list.addEventListener === "function") {
+      list.addEventListener("scroll", syncTabsOverflow, {passive: true});
+      tabsScrollList = list;
+    }
+    if (!resizeBound && typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("resize", syncTabsOverflow, {passive: true});
+      resizeBound = true;
+    }
+    syncTabsOverflow();
+  }
+
+  function scrollActiveTabIntoView(view) {
+    const activeBtn = root?.querySelector?.(`[data-decision-tab="${view}"]`);
+    if (!activeBtn || typeof activeBtn.scrollIntoView !== "function") {
+      syncTabsOverflow();
+      return;
+    }
+    const reduced = (typeof document !== "undefined" && (
+      document.documentElement?.dataset?.motion === "off"
+      || document.body?.classList?.contains?.("reduce-motion")
+    )) || (typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    try {
+      activeBtn.scrollIntoView({behavior: reduced ? "instant" : "smooth", inline: "center", block: "nearest"});
+    } catch {
+      try { activeBtn.scrollIntoView(); } catch {}
+    }
+    syncTabsOverflow();
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      window.requestAnimationFrame(syncTabsOverflow);
     }
   }
 
@@ -308,11 +655,14 @@ window.CompanionDecisionPage = (() => {
       button.tabIndex = active ? 0 : -1;
       button.classList.toggle("is-active", active);
     }
+    scrollActiveTabIntoView(view);
     for (const panel of root.querySelectorAll?.("[data-decision-panel]") || []) {
       panel.hidden = panel.dataset.decisionPanel !== view;
     }
     const reply = root.querySelector?.("#decisionReplyWorkspace");
     if (reply) reply.hidden = !["response", "tempo", "safety"].includes(view);
+    const groupToolBudget = root.querySelector?.("#groupToolBudgetWorkspace");
+    if (groupToolBudget) groupToolBudget.hidden = view !== "tempo";
     const groupWrap = root.querySelector?.("[data-decision-editor='participation']");
     if (groupWrap) groupWrap.hidden = !["safety", "group"].includes(view);
     const groupOnly = root.querySelector?.("[data-decision-group-only]");
@@ -321,6 +671,21 @@ window.CompanionDecisionPage = (() => {
     if (jokeHeading) jokeHeading.hidden = view !== "safety";
     const domainLink = root.querySelector?.("[data-decision-domain-link]");
     if (domainLink) domainLink.hidden = view !== "group";
+    if (view === "laya") {
+      const layaHost = root.querySelector?.("#layaControlCenter");
+      if (layaHost) {
+        window.CompanionLayaControlCenter?.mount?.(layaHost, {
+          scopeKind,
+          harassmentApi: harassment.endpoint,
+          refreshOnReenter: true,
+          onSaved: () => {
+            if (harassment.endpoint && harassmentApplies()) void loadHarassment();
+            void window.CompanionReplyPage?.state?.instance?.refresh?.();
+            void root?.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor?.refresh?.({force: true, quiet: true});
+          },
+        });
+      }
+    }
     if (view === "guard" && harassmentApplies()) void loadHarassment();
     window.CompanionReplyPage?.setDecisionView?.(view);
     const groupEditor = root.querySelector?.("#groupParticipationConfigWorkspace")?.companionConfigEditor;
@@ -331,7 +696,26 @@ window.CompanionDecisionPage = (() => {
     return true;
   }
 
+  function requestViewSwitch(view) {
+    if (!view) return;
+    if (activeView === "laya" && view !== "laya"
+      && window.CompanionLayaControlCenter?.isDirty?.()
+      && typeof window.navigate === "function") {
+      void window.navigate("manage", "decision", view);
+      return;
+    }
+    setView(view);
+  }
+
   function onClick(event) {
+    if (window.CompanionExperiencePresets?.handleActionClick(event, {onRefresh: () => {
+      window.CompanionExperiencePresets?.syncHost?.(root);
+      renderPanels();
+    }})) return;
+    if (event.target?.closest?.("[data-decision-group-master]")) {
+      void toggleGroupParticipationMaster();
+      return;
+    }
     const retry = event.target?.closest?.("[data-participation-retry]");
     if (retry) {
       /* 只重读这一张卡的来源：读失败的那一处才需要重新发起，另一处不该被连带
@@ -346,7 +730,7 @@ window.CompanionDecisionPage = (() => {
     const button = event.target?.closest?.("[data-decision-tab], [data-decision-open]");
     if (!button) return;
     const view = button.dataset.decisionTab || button.dataset.decisionOpen;
-    if (view) setView(view);
+    if (view) requestViewSwitch(view);
   }
 
   function onKeydown(event) {
@@ -364,11 +748,13 @@ window.CompanionDecisionPage = (() => {
     event.preventDefault();
     const target = root?.querySelector?.(`[data-decision-tab="${tabs[next][0]}"]`);
     target?.focus?.();
-    setView(tabs[next][0]);
+    requestViewSwitch(tabs[next][0]);
   }
 
   function onGroupInput(event) {
-    if (event.target?.closest?.("#groupParticipationConfigWorkspace, #groupInterjectionConfigWorkspace")) renderPanels();
+    if (event.target?.closest?.("#groupParticipationConfigWorkspace, #groupInterjectionConfigWorkspace")) {
+      renderPanels(["overview", "group"]);
+    }
   }
 
   function render(groupSettingsMarkup = "") {
@@ -383,14 +769,18 @@ window.CompanionDecisionPage = (() => {
        文字，而不是一片空白。 */
     const panels = views.map(([id, , label]) => `<section id="decision-panel-${id}" class="decision-panel"
       role="tabpanel" ${viewScoped(id) ? `aria-labelledby="decision-tab-${id}"` : `aria-label="${label}"`}
-      data-decision-panel="${id}"${activeView === id ? "" : " hidden"}></section>`).join("");
+      data-decision-panel="${id}"${activeView === id ? "" : " hidden"}>${id === "laya"
+        ? '<section id="layaControlCenter" class="laya-hub-host" aria-label="Laya 决策控制中心"></section>'
+        : ""}</section>`).join("");
     root.innerHTML = `<div class="decision-page" data-active-view="${activeView}">
+      ${window.CompanionExperiencePresets?.renderCard({variant:"compact", surface:"decision"}) || ""}
       <nav class="decision-tabs" aria-label="群聊决策分区">
         <div class="decision-tab-list" role="tablist">${tabs}</div>
         <span class="decision-current" data-decision-current></span></nav>
       <div class="decision-panels">${panels}</div>
       <div class="decision-editors">
         <section id="decisionReplyWorkspace" class="decision-reply-workspace" aria-label="回应判断设置" hidden></section>
+        <section id="groupToolBudgetWorkspace" class="decision-group-tool-budget-workspace" aria-label="群聊单轮工具步数上限" hidden></section>
         <div class="decision-group-workspace" data-decision-editor="participation" hidden>
           <div class="decision-joke-heading" data-decision-joke-heading hidden><span>附加边界</span><h3>玩笑护栏</h3></div>
           ${groupSettingsMarkup}
@@ -414,9 +804,13 @@ window.CompanionDecisionPage = (() => {
     root.addEventListener?.("click", onGuardClick);
     root.addEventListener?.("input", onGuardInput);
     root.addEventListener?.("change", onGuardInput);
-    renderPanels();
+    bindTabsOverflow();
+    hydrateLucide([
+      root.querySelector?.(".decision-tabs"),
+      root.querySelector?.("[data-decision-domain-link]"),
+      root.querySelector?.("[data-experience-preset-card]"),
+    ]);
     setView(activeView);
-    window.lucide?.createIcons?.({nodes: root.querySelectorAll?.("[data-lucide]")});
   }
 
 
@@ -492,9 +886,11 @@ window.CompanionDecisionPage = (() => {
         ${guardField("keywords_strong", "强词（命中直接拉黑）", "textarea", draft, disabled)}
         ${guardField("keywords_weak", "弱词（命中先冷却）", "textarea", draft, disabled)}
         ${guardField("keyword_regex", "正则（可选）", "text", draft, disabled)}
-        ${guardField("judge_enabled", "判断模型（预留，当前版本未接入）", "bool", draft, "disabled")}
+        ${guardField("judge_enabled", "语义判断模型（Laya / JEV 四类边界分诊，可选）", "bool", draft, disabled)}
+        ${guardField("judge_threshold", "语义分诊判定灵敏度（0.05–0.99，默认 0.70）", "number", { ...draft, judge_threshold: draft.judge_threshold ?? 0.7 }, `${disabled} min="0.05" max="0.99" step="0.01"`)}
         ${guardField("model_tag_enabled", "模型输出标签（预留，当前版本未接入）", "bool", draft, "disabled")}
       </div>
+      <aside class="laya-hub-jump-banner is-compact" role="note" aria-label="Laya 决策控制中心入口"><span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关（含防骚扰边界语义分诊）现已汇总至「Laya 控制中心」，可一键统调</span></span><button type="button" class="laya-hub-jump-btn" data-decision-open="laya">前往控制中心 ›</button></aside>
       <div class="guard-signals">${guardDetectors.map(item => `<div class="guard-signal">
         ${guardField(item.key, item.label, "bool", draft, disabled)}
         <small>${item.hint}</small>
@@ -643,7 +1039,7 @@ window.CompanionDecisionPage = (() => {
     harassment.missing = false;
     /* 重试期间要回到「正在读取」，不能继续挂着上一次的失败文案。 */
     harassment.bad = false;
-    renderPanels();
+    renderPanels(["guard"]);
     try {
       const snapshot = await guardRequest("GET", "");
       if (!guardLive(ticket, endpoint)) return;
@@ -659,7 +1055,7 @@ window.CompanionDecisionPage = (() => {
     } finally {
       if (!guardLive(ticket, endpoint)) return;
       harassment.loading = false;
-      renderPanels();
+      renderPanels(["guard"]);
     }
   }
 
@@ -669,7 +1065,7 @@ window.CompanionDecisionPage = (() => {
     const ticket = harassmentTicket;
     harassment.busy = true;
     harassment.notice = "正在处理…";
-    renderPanels();
+    renderPanels(["guard"]);
     try {
       const snapshot = await guardRequest("POST", path, body);
       if (!guardLive(ticket, endpoint)) return;
@@ -683,7 +1079,7 @@ window.CompanionDecisionPage = (() => {
     } finally {
       if (!guardLive(ticket, endpoint)) return;
       harassment.busy = false;
-      renderPanels();
+      renderPanels(["guard"]);
     }
   }
 
@@ -709,7 +1105,7 @@ window.CompanionDecisionPage = (() => {
 
   function onGuardClick(event) {
     const tab = event.target?.closest?.("[data-guard-tab]");
-    if (tab) { harassment.tab = tab.dataset.guardTab; renderPanels(); return; }
+    if (tab) { harassment.tab = tab.dataset.guardTab; renderPanels(["guard"]); return; }
     if (event.target?.closest?.("[data-guard-save]")) { void saveHarassment(); return; }
     if (event.target?.closest?.("[data-guard-retry]")) { void loadHarassment(); return; }
     const unblock = event.target?.closest?.("[data-guard-unblock]");
@@ -733,7 +1129,7 @@ window.CompanionDecisionPage = (() => {
     if (event.target?.closest?.("[data-guard-manual-add]")) {
       const scope = String(harassment.manual.scope || "").trim();
       const user = String(harassment.manual.user || "").trim();
-      if (!scope || !user) { harassment.notice = "手动拉黑需要填写窗口和用户 ID。"; harassment.bad = true; renderPanels(); return; }
+      if (!scope || !user) { harassment.notice = "手动拉黑需要填写窗口和用户 ID。"; harassment.bad = true; renderPanels(["guard"]); return; }
       void guardMutate("/block", {scope, user_id: user, hours: Number(harassment.manual.hours) || 0,
         note: "页面手动加入"}, "已加入黑名单。");
       return;
@@ -743,7 +1139,7 @@ window.CompanionDecisionPage = (() => {
       if (!endpoint || harassment.busy) return;
       const ticket = harassmentTicket;
       harassment.busy = true;
-      renderPanels();
+      renderPanels(["guard"]);
       void guardRequest("POST", "/export", {scope: ""}).then(document => {
         if (!guardLive(ticket, endpoint)) return;
         harassment.exported = JSON.stringify(document, null, 2);
@@ -756,14 +1152,14 @@ window.CompanionDecisionPage = (() => {
       }).finally(() => {
         if (!guardLive(ticket, endpoint)) return;
         harassment.busy = false;
-        renderPanels();
+        renderPanels(["guard"]);
       });
       return;
     }
     if (event.target?.closest?.("[data-guard-import]")) {
       let document;
       try { document = JSON.parse(harassment.exported || "{}"); }
-      catch { harassment.notice = "下方 JSON 无法解析。"; harassment.bad = true; renderPanels(); return; }
+      catch { harassment.notice = "下方 JSON 无法解析。"; harassment.bad = true; renderPanels(["guard"]); return; }
       void guardMutate("/import", {document}, "已导入。");
     }
   }
@@ -782,6 +1178,12 @@ window.CompanionDecisionPage = (() => {
     /* 挂载方给的是插件相对路径（页面桥只收这种），这里只管在后面拼子路径。 */
     harassment.endpoint = nextEndpoint;
     render(options.groupSettingsMarkup || "");
+    if (!unsubExperience && typeof window.CompanionExperiencePresets?.subscribe === "function") {
+      unsubExperience = window.CompanionExperiencePresets.subscribe(() => {
+        if (root) window.CompanionExperiencePresets?.syncHost?.(root);
+      });
+    }
+    void window.CompanionExperiencePresets?.refreshLiveStatus?.();
     if (harassment.endpoint && harassmentApplies() && !harassment.data) void loadHarassment();
   }
 
@@ -805,6 +1207,16 @@ window.CompanionDecisionPage = (() => {
   }
 
   function unmount() {
+    window.CompanionLayaControlCenter?.unmount?.();
+    if (unsubExperience) { try { unsubExperience(); } catch (_) {} unsubExperience = null; }
+    if (tabsScrollList) {
+      tabsScrollList.removeEventListener?.("scroll", syncTabsOverflow);
+      tabsScrollList = null;
+    }
+    if (resizeBound && typeof window !== "undefined") {
+      window.removeEventListener?.("resize", syncTabsOverflow);
+      resizeBound = false;
+    }
     if (root) {
       root.removeEventListener?.("click", onClick);
       root.removeEventListener?.("keydown", onKeydown);
@@ -820,7 +1232,11 @@ window.CompanionDecisionPage = (() => {
     replyStatus = null;
     roleStatus = null;
     windowStatus = null;
+    groupMasterBusy = false;
+    groupMasterNotice = "";
+    groupMasterBad = false;
+    groupMasterSnapshot = null;
   }
 
-  return {mount, unmount, setView, updateReplyStatus, updateParticipationStatus};
+  return {mount, unmount, setView, currentView: () => activeView, updateReplyStatus, updateParticipationStatus, VALID_VIEWS};
 })();

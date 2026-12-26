@@ -3,27 +3,35 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import nullcontext
+from contextvars import ContextVar
 from copy import copy, deepcopy
 from datetime import datetime, timedelta, timezone
 import json
 import logging
 import time as _time
+from types import SimpleNamespace
 from uuid import uuid4
 
 from astrbot.api.web import request
 
 from companion_v2.adapters.astrbot.memory_owner import read_memory_companion_status
+from companion_v2.adapters.astrbot.native import native_client_connected, safe_platform_client
 from companion_v2.adapters.astrbot.provider import (
     PROBE_OUTPUT_TOKENS,
     looks_like_text_provider,
 )
 from companion_v2.adapters.astrbot.provider_transport import extract_error_status_code
-from companion_v2.execution.models import TERMINAL, TaskError, require
+from companion_v2.execution.models import TERMINAL, TaskError, digest, require
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind
-from companion_v2.proactive.configuration import PURPOSES
+from companion_v2.foundation.refs import OperationRef, ScopeKind, ScopeRef, SubjectKind, SubjectRef, VersionRef
+from companion_v2.proactive.configuration import GROUP as CONTACT_GROUP, PURPOSES, target_for as contact_target_for
 from companion_v2.proactive.diagnostic_models import DiagnosticSourceError
 from companion_v2.proactive.management import ContactManagement
+from companion_v2.proactive.rhythm_configuration import (
+    WINDOW_CONTACT_OPERATION_PREFIX,
+    private_contact_operations,
+)
 from companion_v2.proactive.scheduling import DIAGNOSTIC_ENVIRONMENT_VARIANTS
 from companion_v2.sources.privacy import redact_text
 
@@ -34,10 +42,18 @@ from .bootstrap_provider import (active_chat_provider_info, provider_capabilitie
                                  text_provider_predicate)
 from .identity_derivation import derive_bot_id, derive_role_id, normalize_persona_id
 from .management_identity import dashboard_operator
+from .model_settings import configured_fallback_ids, requested_fallback_ids, write_fallback_ids
 from .page_api import read_user_hint_preferences
 from .persona_catalog import available_personas, refresh_persona_mapping_cache
 from .settings import HostControlError
-from .setup_state import SETUP_STEPS, SetupStateStore, SetupStepsIncomplete
+from .setup_state import (
+    InvalidDeferredPreset,
+    InvalidSetupProgress,
+    SETUP_STEPS,
+    SetupStateStore,
+    SetupStepsIncomplete,
+    normalize_pending_preset_patch,
+)
 from .display_names import display_names
 
 
@@ -45,13 +61,24 @@ PREFIX = "/astrbot_plugin_private_companion/setup"
 # Profile editors submit the complete edited field set in one request. The
 # per-field limits are larger than the small command-route body cap.
 PROFILE_BODY_LIMIT = 262144
-MODEL_PROBE_TIMEOUT_SECONDS = 15.0
+MODEL_PROBE_TIMEOUT_SECONDS = 45.0
+# A large native directory is read in the background. The Dashboard gets a
+# cached or local snapshot immediately instead of waiting on every window.
+TARGETS_CACHE_SECONDS = 60.0
+TARGETS_REQUEST_BUDGET_SECONDS = 4.0
+TARGETS_PARTIAL_CACHE_SECONDS = 5.0
+# The legacy upgrade plan walks the AstrBot data tree. Cache it so the setup
+# page never repeats that filesystem scan on every read.
+UPGRADE_PLAN_CACHE_SECONDS = 60.0
 VISION_SETUP_TASKS = (
     "conversation.image_narration",
     "conversation.context_image_caption",
     "screen.interpretation",
     "conversation.image_review",
 )
+INSTALLATION_SETUP_CONFIG_SECTIONS = frozenset({"proactive.contact"})
+_SETUP_CONFIG_ACTION: ContextVar[str | None] = ContextVar("_setup_config_action", default=None)
+_SETUP_CONTEXT_DIAGNOSIS: ContextVar[dict | None] = ContextVar("_setup_context_diagnosis", default=None)
 logger = logging.getLogger(__name__)
 
 ROUTE_REJECTION_LABELS = {
@@ -65,6 +92,43 @@ ROUTE_REJECTION_LABELS = {
     "account_link_weight_zero": "该账号的随机权重为 0",
     "delivery_not_sent": "平台明确未发送",
 }
+
+
+def _has_private_window_enabled_override(app, context) -> bool:
+    """Return True when this private window holds a user-saved override for ``proactive.contact.enabled``."""
+    configuration = getattr(app, "configuration", None)
+    runtime = getattr(app, "runtime", None)
+    if configuration is None or runtime is None or context is None:
+        return False
+    store = getattr(configuration, "store", None)
+    if store is None:
+        return False
+    window_target = contact_target_for(context)
+    row = store.read_one(
+        "SELECT revision FROM configuration_values WHERE target_key = ? AND field_id = ?",
+        (window_target.key, CONTACT_GROUP + ".enabled"),
+    )
+    if row is None:
+        return False
+    change_rows = store.read_all(
+        """SELECT operation_id,
+                  json_extract(CASE WHEN json_valid(result_json) THEN result_json ELSE '{}' END,
+                               '$.revision') AS revision
+           FROM configuration_changes
+           WHERE target_key = ? AND group_id = ? AND changed = 1""",
+        (window_target.key, CONTACT_GROUP),
+    )
+    matching_ops = {
+        str(change["operation_id"])
+        for change in change_rows
+        if change["revision"] == row["revision"] and change["operation_id"]
+    }
+    if not matching_ops:
+        return False
+    if any(op.startswith(WINDOW_CONTACT_OPERATION_PREFIX) for op in matching_ops):
+        return True
+    personal_ops = private_contact_operations(runtime, {window_target.key})
+    return bool(matching_ops & personal_ops)
 
 
 def _diagnostic_route_failure(observation):
@@ -106,6 +170,16 @@ PROACTIVE_TEST_SUGGESTIONS = {
     "contact_purpose_paused": "检查所选目的的暂停状态和恢复时间。",
     "contact_quiet_hours": "当前处于静默时段；结束后再运行测试。",
     "contact_diagnostic_source_required": "展开技术详情查看本次没有测试机会的原因。关系表达类使用已完成的私聊窗口和用途设置；事件类需要当前有效事件来源。没有候选时不会调用模型。若是首次使用：请用核心管理员账号私聊 bot，完成一次问答后回到这里重试。",
+    "contact_foreground_reply_in_flight": "这个私聊窗口上一轮回复还没收尾（测试已自动等待 15 秒）。请等 Bot 把上一句彻底回完再点测试；若超过 1 分钟仍提示回复中，回私聊随便发一句短消息，或查看宿主日志是否有卡住的对话轮次。",
+    "contact_diagnostic_turn_stale_after_context_change": "刚执行过 /reset、切换过角色人格或更新了会话绑定，最近一条聊天记录仍属于变更前的旧会话。请先用核心管理员账号给 Bot 发一句普通文字私聊，等 Bot 回复完再回来重测。",
+    "contact_role_instruction_empty": "当前绑定角色的人格提示词还是空的。请先在 AstrBot「人格管理」里填好非空提示词，私聊发一句话让新设定生效后再回来重测。",
+    "contact_conversation_changed": "测试运行期间该私聊窗口收到了新消息，或切换了人格与会话；为防止内容串线，本次测试已安全中止。请等私聊安静下来、测试期间先别发新消息，再重新点一次测试。",
+    "conversation_context_reset": "这个私聊窗口刚执行过重置（/reset），重置前的旧聊天记录不能再用作测试来源。请先用核心管理员账号给 Bot 发一句普通文字私聊，等 Bot 回复完再回来重测。",
+    "native_turn_input_unavailable": "最近一条私聊里没有可用的纯文字内容（比如只发了图片、表情包，或记录已被清理）。请用核心管理员账号补发一句普通文字私聊，等 Bot 回复完再重测。",
+    "native_turn_input_changed": "最近一条私聊消息在读取时已发生变化或撤回。请用核心管理员账号新发一句普通文字私聊，等 Bot 回复完再重测。",
+    "contact_input_changed": "用作测试起点的那条私聊消息已发生变化。请用核心管理员账号新发一句普通文字私聊，等 Bot 回复完再重测。",
+    "contact_input_unavailable": "用作测试起点的私聊消息已不可用（可能刚被撤回或清理）。请用核心管理员账号新发一句普通文字私聊，等 Bot 回复完再重测。",
+    "contact_context_mismatch": "测试来源与当前私聊窗口或核心管理员身份对不上。请先刷新顶部收件人并保存，再用当前核心管理员账号私聊 Bot 发一句话后重测。",
     "contact_weather_unavailable": "检查角色地点与天气观测设置，并确认 Open-Meteo 或已配置的和风凭据可访问；刷新后先在状态页确认出现当前观测。",
     "contact_news_unavailable": "检查当前资讯源的网络抓取结果与条目发布时间；真实测试不会用合成新闻替代。",
     "screen_peek_unavailable": "检查当前私聊已配置的截图设备、识屏开关与窥屏授权。",
@@ -132,11 +206,16 @@ PROACTIVE_TEST_SUGGESTIONS = {
     "model_budget_soft_deferred": "本次 proactive.compose 被本地每日软限额暂缓；检查软限额设置，额度恢复后再测。",
     "persona_review_denied": "检查 proactive.judge 的 Provider、角色设定和拒绝理由；调整后重新验收，不能绕过人格复核。",
     "delivery_result_unknown": "投递结果未知；核对核心管理员私聊与平台消息记录。确认是否收到前不要重试本次测试。",
-    "delivery_failed": "检查 OneBot 私聊连接、机器人在线状态和平台返回错误；确认没有收到后，再用新的验收尝试重测。",
+    "delivery_failed": "检查当前消息平台的私聊连接、机器人在线状态和平台返回错误；确认没有收到后，再用新的验收尝试重测。",
     "setup_core_window_ambiguous": "检查已配置私聊目标的核心用户身份；主动测试只会发送到唯一且当前有效的核心管理员私聊窗口。",
     "host_persona_binding_changed": "绑定已按当前窗口自动修复；若反复出现，请在「开始使用」重新确认管理员私聊窗口。",
-    "host_account_unavailable": "在 AstrBot 的账号设置里确认该 Bot 已登录并在线，然后重新测试；错误详情里带着具体的平台与账号。",
+    "host_account_unavailable": "在 AstrBot 的平台设置里确认该 Bot 已启用并在线，然后重新测试；错误详情里带着具体的平台与账号。",
+    "host_account_offline": "当前账号尚未在线连接 AstrBot。请先确认对应消息平台适配器已启动并在线，再重试需要私聊上下文的操作。",
+    "host_context_unavailable": "当前角色尚未解析到私聊会话上下文。请先确认对应消息平台已在线，并给机器人发送任意一条私聊消息以建立会话。",
     "host_platform_unavailable": "确认 AstrBot 里仍存在这条平台实例；改名或重建平台后，回「账号与会话」重新核对映射。",
+    "host_platform_changed": "绑定的平台类型或实例标识与当前运行中的 AstrBot 平台不一致；请在「账号与会话」核对平台绑定后重试。",
+    "host_account_changed": "绑定的 Bot 账号身份发生变化；请回「账号与会话」重新核对平台与 Bot 账号后重试。",
+    "host_account_identity_unavailable": "当前平台尚未提供可核验的 Bot 账号身份；请确认适配器已就绪并重载后重试。",
     "host_persona_window_unbound": "打开「账号与会话」，在角色映射里给这个私聊窗口补上它现在使用的人格；或在 AstrBot 里把该会话的人格改回已映射的那个，保存后重新测试。",
     "host_persona_unmapped": "这台 Bot 还没有任何人格映射；先在「账号与会话」把角色人格绑定到当前 Bot，再重新测试。",
     "task_lane_full": "本次测试没有抢到后台任务通道，还没开始生成。稍等几十秒再测；同一通道也被自动主动消息、人格复核、记忆反思共用，bot 较忙时可把「运行环境 → 后台任务槽」调到 2 以上。",
@@ -159,6 +238,9 @@ PROACTIVE_TEST_FAILURE_LABELS = {
     "authorization_expired": ("authorization", "当前 Dashboard 身份的管理授权已过期"),
     "authorization_not_active": ("authorization", "当前 Dashboard 身份的管理授权尚未生效"),
     "host_persona_binding_changed": ("binding", "管理员私聊绑定已变化"),
+    "host_platform_changed": ("binding", "绑定的平台类型或实例标识不一致"),
+    "host_account_changed": ("binding", "绑定的 Bot 账号身份发生变化"),
+    "host_account_identity_unavailable": ("binding", "Bot 账号身份暂不可核验"),
     "contact_attempt_budget": ("attempt_budget", "主动模型调用次数上限已触发"),
     "contact_delivery_budget": ("delivery_budget", "本私聊今日实际联系额度已用完"),
     "contact_permission_required": ("authorization", "主动联系授权未通过"),
@@ -168,6 +250,12 @@ PROACTIVE_TEST_FAILURE_LABELS = {
     "contact_diagnostic_source_required": ("trusted_candidate", "当前用途没有可核验的测试机会"),
     "contact_diagnostic_source_changed": ("trusted_candidate", "诊断来源凭据已变化"),
     "contact_diagnostic_variant_invalid": ("trusted_candidate", "测试来源选择无效"),
+    "contact_foreground_reply_in_flight": ("trusted_candidate", "当前私聊窗口正在回复中，暂时无法启动测试"),
+    "contact_diagnostic_turn_stale_after_context_change": ("trusted_candidate", "当前会话或角色设定已更新，尚无新的私聊记录可作为测试来源"),
+    "contact_role_instruction_empty": ("trusted_candidate", "当前角色的人格设定内容为空"),
+    "conversation_context_reset": ("trusted_candidate", "当前私聊窗口已重置，重置后尚无新的私聊记录"),
+    "native_turn_input_unavailable": ("trusted_candidate", "最近一条私聊记录缺少可用的文字原文"),
+    "native_turn_input_changed": ("trusted_candidate", "最近一条私聊原文已变化或不可校验"),
     "contact_conversation_changed": ("trusted_candidate", "诊断来源会话在测试期间发生变化"),
     "contact_input_changed": ("trusted_candidate", "诊断来源原文已变化"),
     "contact_input_unavailable": ("trusted_candidate", "诊断来源原文不可用"),
@@ -266,6 +354,12 @@ PROACTIVE_TEST_STAGE_BY_CODE = {
     "contact_diagnostic_source_required": "trusted_candidate",
     "contact_diagnostic_source_changed": "trusted_candidate",
     "contact_diagnostic_variant_invalid": "trusted_candidate",
+    "contact_foreground_reply_in_flight": "trusted_candidate",
+    "contact_diagnostic_turn_stale_after_context_change": "trusted_candidate",
+    "contact_role_instruction_empty": "trusted_candidate",
+    "conversation_context_reset": "trusted_candidate",
+    "native_turn_input_unavailable": "trusted_candidate",
+    "native_turn_input_changed": "trusted_candidate",
     "contact_conversation_changed": "trusted_candidate",
     "contact_input_changed": "trusted_candidate",
     "contact_input_unavailable": "trusted_candidate",
@@ -290,11 +384,19 @@ PROACTIVE_TEST_STAGE_BY_CODE = {
 }
 
 
+_TRANSIENT_DIAGNOSTIC_ORIGIN_CODES = frozenset({"contact_foreground_reply_in_flight"})
+_DIAGNOSTIC_FOREGROUND_RETRY_ATTEMPTS = 15
+_DIAGNOSTIC_FOREGROUND_RETRY_DELAY_SECONDS = 1.0
+
+
 # A model choice is saved even when the shared installation cannot be created
 # yet: these codes mean "this Bot is not connected right now", which the host's
 # own start loop keeps retrying, so the setup step reports a deferral instead of
 # a failure. Every other code is a configuration problem the operator must fix.
-INIT_DEFERRED_CODES = frozenset(("host_account_unavailable", "host_platform_unavailable"))
+INIT_DEFERRED_CODES = frozenset((
+    "host_account_unavailable", "host_platform_unavailable",
+    "host_context_unavailable", "host_native_session_unavailable",
+))
 
 
 def deferred_initialization(failure):
@@ -308,8 +410,10 @@ def deferred_initialization(failure):
     code = getattr(failure, "code", None)
     if code not in INIT_DEFERRED_CODES:
         return None
-    return {"prepared": False, "init_deferred": True, "init_code": code,
-            "init_reason": getattr(failure, "reason", "") or ""}
+    reason = getattr(failure, "reason", "") or ""
+    if code in ("host_context_unavailable", "host_native_session_unavailable"):
+        reason = "请确认 Bot 在线，并从已绑定的管理员账号给它发一条私聊消息，再回来初始化。"
+    return {"prepared": False, "init_deferred": True, "init_code": code, "init_reason": reason}
 
 
 def _fail_stage(stages, stage):
@@ -358,33 +462,45 @@ class SetupWebAPI:
         from .configuration_api import ConfigurationWebAPI
         self.settings = ConfigurationWebAPI(controller,
             allowed_sections=("proactive.contact", "life", "group_participation"),
-            setup_context=self._setup_context)
+            setup_context=self._setup_config_context)
         from .diagnostic_recipient import DiagnosticRecipientStore
         self.diagnostic_recipient = DiagnosticRecipientStore(controller.data_root)
         self._test_lock = asyncio.Lock()
+        self._preset_lock = asyncio.Lock()
         self._test_task = None
+        self._targets_cache = None
+        self._targets_cache_at = 0.0
+        self._targets_partial = None
+        self._targets_partial_at = 0.0
+        self._targets_refresh = None
+        self._targets_budget_paid = False
+        self._upgrade_plan_cache = None
+        self._upgrade_plan_lock = asyncio.Lock()
 
     def cancel_background_tasks(self) -> None:
-        task = self._test_task
-        if task is not None and not task.done():
-            task.cancel()
+        for task in (self._test_task, self._targets_refresh):
+            if task is not None and not task.done():
+                task.cancel()
 
     async def aclose(self) -> None:
-        task = self._test_task
-        self._test_task = None
-        if task is not None and not task.done():
+        tasks = (self._test_task, self._targets_refresh)
+        self._test_task = self._targets_refresh = None
+        for task in tasks:
+            if task is None or task.done():
+                continue
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
             except Exception as error:
-                logger.debug("[CompanionV2] 设置测试任务停机清理异常 error_type=%s",
+                logger.debug("[CompanionV2] 设置任务停机清理异常 error_type=%s",
                              type(error).__name__)
 
     def routes(self):
         return [
             (PREFIX + "/status", self.status, ["GET"], "Read persistent Companion V2 setup progress"),
+            (PREFIX + "/progress/reset", self.reset_progress, ["POST"], "Back up invalid setup progress and restart onboarding"),
             (PREFIX + "/health", self.health, ["GET"], "Run a zero-side-effect onboarding readiness health check"),
             (PREFIX + "/upgrade", self.prepare_upgrade, ["POST"], "Confirm existing legacy account and persona mappings"),
             (PREFIX + "/targets", self.api_targets, ["GET"], "Read connected OneBot accounts and native personas"),
@@ -398,8 +514,9 @@ class SetupWebAPI:
             (PREFIX + "/profile", self.profile, ["GET"], "Read setup-role profile and relationship cards"),
             (PREFIX + "/profile-draft", self.profile_draft, ["POST"], "Draft role canon or relationship card from the current persona"),
             (PREFIX + "/profile/save", self.save_profile, ["POST"], "Save reviewed setup profile fields"),
-            (PREFIX + "/config", self.settings.status, ["GET"], "Read settings for the confirmed setup window"),
-            (PREFIX + "/config/configure", self.settings.configure, ["POST"], "Save settings for the confirmed setup window"),
+            (PREFIX + "/config", self.config_status, ["GET"], "Read settings for the confirmed setup window"),
+            (PREFIX + "/config/configure", self.config_configure, ["POST"], "Save settings for the confirmed setup window"),
+            (PREFIX + "/preset/defer", self.defer_preset, ["POST"], "Stage whitelisted preset patches until the core administrator window is confirmed"),
             (PREFIX + "/host/start", self.reconnect_host, ["POST"], "Reconnect a completed Companion V2 setup"),
             (PREFIX + "/prepare", self.prepare, ["POST"], "Prepare the confirmed Companion V2 profile"),
             (PREFIX + "/complete", self.complete, ["POST"], "Record a completed Companion V2 setup section"),
@@ -448,8 +565,8 @@ class SetupWebAPI:
         return outcome_response(result)
 
     @staticmethod
-    def _error(code: str, reason: str):
-        return SetupWebAPI._response(Outcome.failed(code, reason))
+    def _error(code: str, reason: str, *, details: dict | None = None):
+        return SetupWebAPI._response(Outcome.failed(code, reason, details=details))
 
     def _binding(self) -> dict:
         getter = getattr(self.controller, "binding_state", None)
@@ -506,10 +623,273 @@ class SetupWebAPI:
             dismissed = bool(hints.get("memoryCompanion", False))
         return {**summary, "hint_dismissed": dismissed}
 
-    def _configured_fallback_provider_id(self) -> str:
+    def _configured_fallbacks(self):
         config = getattr(self.controller, "config", {})
         section = config.get("model", {}) if isinstance(config, dict) else {}
-        return str(section.get("fallback_provider_id", "")) if isinstance(section, dict) else ""
+        return configured_fallback_ids(section) if isinstance(section, dict) else ()
+
+    def _capabilities_summary(self, *, session=None, ctx=None, username: str = "") -> dict:
+        """Read-only, zero-network summary of optional companion capabilities (image/voice/laya)."""
+        image_info = {"ready": False, "state": "off", "label": "未配置（可选）", "detail": ""}
+        voice_info = {"ready": False, "state": "off", "label": "未配置（可选）", "detail": ""}
+        laya_info = {"ready": False, "state": "off", "label": "未配置（可选）", "detail": ""}
+
+        model_api = None
+        try:
+            from .model_api import ModelWebAPI
+            model_api = ModelWebAPI(self.controller)
+        except Exception:
+            model_api = None
+
+        # 1. Image generation / native drawing
+        try:
+            if model_api is not None:
+                image_proj = model_api._image_projection()
+                actions = image_proj.get("actions") or []
+                enabled_rows = [row for row in actions if isinstance(row, dict) and row.get("enabled")]
+                ready_rows = [row for row in enabled_rows if row.get("state") == "ready"]
+                preferred = image_proj.get("preferred") if isinstance(image_proj.get("preferred"), dict) else {}
+                preferred_name = str(preferred.get("name") or preferred.get("model") or "").strip()
+                if ready_rows:
+                    detail = preferred_name or f"{len(ready_rows)} 项生图能力"
+                    image_info = {
+                        "ready": True,
+                        "state": "ok",
+                        "label": f"已就绪 · {detail}",
+                        "detail": detail,
+                    }
+                elif enabled_rows:
+                    image_info = {
+                        "ready": False,
+                        "state": "warn",
+                        "label": "已开启 · 待排查",
+                        "detail": preferred_name,
+                    }
+        except Exception:
+            pass
+
+        # 2. Voice reply (TTS)
+        try:
+            config = getattr(self.controller, "config", None)
+            voice_cfg = (
+                config.get("voice_reply", {})
+                if isinstance(config, dict) and isinstance(config.get("voice_reply"), dict)
+                else {}
+            )
+            cfg_voice_enabled = bool(
+                voice_cfg.get("enabled")
+                or voice_cfg.get("private_enabled")
+                or voice_cfg.get("group_enabled")
+            )
+            role_voice_enabled = False
+            active_provider_id = str(
+                voice_cfg.get("provider_id")
+                or voice_cfg.get("zh_provider_id")
+                or voice_cfg.get("ja_provider_id")
+                or ""
+            ).strip()
+            loaded_tts_names: dict[str, str] = {}
+            if model_api is not None and session is not None and username:
+                try:
+                    operator = self._operator(self.controller, username)
+                    voice_proj = model_api._voice_projection(session, operator)
+                    role_voice_enabled = bool(
+                        voice_proj.get("effective_voice_enabled") or voice_proj.get("voice_enabled")
+                    )
+                    proj_pid = str(voice_proj.get("active_provider_id") or "").strip()
+                    if proj_pid:
+                        active_provider_id = proj_pid
+                    for item in voice_proj.get("providers") or ():
+                        if isinstance(item, dict) and item.get("id"):
+                            pid = str(item["id"]).strip()
+                            loaded_tts_names[pid] = str(item.get("name") or pid).strip()
+                except Exception:
+                    pass
+            if not loaded_tts_names:
+                try:
+                    from .reply_api import ReplyWebAPI
+                    catalog = ReplyWebAPI(self.controller)._tts_catalog()
+                    for item in catalog.get("providers") or ():
+                        if isinstance(item, dict) and item.get("id"):
+                            pid = str(item["id"]).strip()
+                            loaded_tts_names[pid] = str(item.get("name") or pid).strip()
+                except Exception:
+                    pass
+            voice_enabled = cfg_voice_enabled or role_voice_enabled
+            if voice_enabled:
+                if active_provider_id and active_provider_id in loaded_tts_names:
+                    label_name = loaded_tts_names[active_provider_id]
+                    voice_info = {"ready": True, "state": "ok", "label": f"已就绪 · {label_name}", "detail": label_name}
+                elif not active_provider_id and loaded_tts_names:
+                    first_name = next(iter(loaded_tts_names.values()))
+                    voice_info = {"ready": True, "state": "ok", "label": f"已就绪 · {first_name}", "detail": first_name}
+                elif active_provider_id:
+                    voice_info = {"ready": False, "state": "warn", "label": "已开启 · 语音未加载", "detail": active_provider_id}
+                else:
+                    voice_info = {"ready": False, "state": "warn", "label": "已开启 · 待配置语音", "detail": ""}
+        except Exception:
+            pass
+
+        # 3. Laya group semantic decision
+        try:
+            if model_api is not None:
+                laya_status = model_api._laya_service().status()
+                laya_settings = (
+                    laya_status.get("settings")
+                    if isinstance(laya_status, dict) and isinstance(laya_status.get("settings"), dict)
+                    else (laya_status if isinstance(laya_status, dict) else {})
+                )
+                laya_enabled = bool(laya_settings.get("enabled"))
+                if laya_enabled:
+                    mode = str(laya_settings.get("mode") or "local").strip().lower()
+                    if mode == "astrbot":
+                        catalog = laya_status.get("astrbot_decision") if isinstance(laya_status, dict) else None
+                        if not isinstance(catalog, dict):
+                            try:
+                                from .laya_client import astrbot_decision_catalog
+                                catalog = astrbot_decision_catalog(getattr(self.controller, "context", None))
+                            except Exception:
+                                catalog = {}
+                        providers = catalog.get("providers") or []
+                        chosen = str(laya_settings.get("astrbot_provider_id") or "").strip()
+                        provider_ids = {str(item.get("id") or "") for item in providers if isinstance(item, dict)}
+                        ready = bool(catalog.get("supported")) and bool(providers) and (
+                            (not chosen and bool(catalog.get("default_provider_id") or providers))
+                            or (chosen in provider_ids)
+                        )
+                        if ready:
+                            detail = chosen or str(catalog.get("default_provider_id") or "AstrBot 原生").strip()
+                            laya_info = {"ready": True, "state": "ok", "label": f"已就绪 · {detail}", "detail": detail}
+                        else:
+                            laya_info = {"ready": False, "state": "warn", "label": "已开启 · 原生决策不可用", "detail": chosen}
+                    elif mode == "local":
+                        local_bad = (
+                            laya_status.get("package_installed") is False
+                            or laya_status.get("gpu_available") is False
+                        )
+                        if local_bad:
+                            laya_info = {"ready": False, "state": "warn", "label": "已开启 · 本地运行不可用", "detail": "local"}
+                        else:
+                            model_name = str(laya_settings.get("model") or "本地决策").strip()
+                            laya_info = {"ready": True, "state": "ok", "label": f"已就绪 · {model_name}", "detail": model_name}
+                    else:
+                        endpoint = str(laya_settings.get("endpoint") or "").strip()
+                        configured = bool(endpoint) and (
+                            mode != "workers_ai"
+                            or bool(laya_settings.get("api_key_set") or laya_settings.get("api_key_configured"))
+                        )
+                        if configured:
+                            mode_label = str(laya_settings.get("model") or mode or "远端决策").strip()
+                            laya_info = {"ready": True, "state": "ok", "label": f"已就绪 · {mode_label}", "detail": mode_label}
+                        else:
+                            laya_info = {"ready": False, "state": "warn", "label": "已开启 · 配置待完善", "detail": mode}
+        except Exception:
+            pass
+
+        return {
+            "image": image_info,
+            "voice": voice_info,
+            "laya": laya_info,
+            "image_ready": bool(image_info["ready"]),
+            "voice_ready": bool(voice_info["ready"]),
+            "laya_ready": bool(laya_info["ready"]),
+        }
+
+    def _profile_and_preset_summary(self, *, session=None, ctx=None, username: str = "") -> tuple[dict, dict]:
+        """Strictly read-only snapshot of canonical role/user profile and proactive/group presets."""
+        from companion_v2.configuration.management import (
+            GroupParticipationManagement,
+            ProactiveContactManagement,
+            RELATIONSHIP_PROFILE_FIELD_LIMITS,
+            ROLE_PROFILE_FIELD_LIMITS,
+            RelationshipProfileManagement,
+            RoleProfileManagement,
+        )
+
+        profile_summary = {
+            "loaded": False,
+            "role_profile_saved": None,
+            "relationship_profile_saved": None,
+            "role_name": "",
+            "default_nickname": "",
+            "avatar_data_url": "",
+            "has_avatar": False,
+            "role_name_limit": int(ROLE_PROFILE_FIELD_LIMITS.get("name", 80)),
+            "nickname_limit": int(RELATIONSHIP_PROFILE_FIELD_LIMITS.get("default_nickname", 100)),
+        }
+        preset_summary = {
+            "loaded": False,
+            "proactive": {},
+            "group_participation": {},
+        }
+        if session is None or getattr(session, "application", None) is None or not username:
+            return profile_summary, preset_summary
+        try:
+            operator = self._operator(self.controller, username)
+        except Exception:
+            return profile_summary, preset_summary
+
+        app = session.application
+        if ctx is not None:
+            try:
+                role_status = require(RoleProfileManagement(app, ctx).status(operator))
+                role_settings = role_status.get("settings") or {}
+                avatar_url = str(role_settings.get("avatar_data_url") or "")
+                profile_summary["role_name"] = str(role_settings.get("name") or "")
+                profile_summary["avatar_data_url"] = avatar_url
+                profile_summary["has_avatar"] = bool(avatar_url)
+                profile_summary["role_profile_saved"] = self._profile_has_content(role_settings, "knowledge")
+                profile_summary["loaded"] = True
+            except Exception:
+                pass
+            try:
+                rel_status = require(RelationshipProfileManagement(app, ctx).status(operator))
+                rel_settings = rel_status.get("settings") or {}
+                profile_summary["default_nickname"] = str(rel_settings.get("default_nickname") or "")
+                profile_summary["relationship_profile_saved"] = self._profile_has_content(rel_settings, "relationships")
+                profile_summary["loaded"] = True
+            except Exception:
+                pass
+            try:
+                proactive_status = require(ProactiveContactManagement(app, ctx).status(operator))
+                p_settings = proactive_status.get("settings") or {}
+                preset_summary["proactive"] = {
+                    key: p_settings.get(key)
+                    for key in (
+                        "enabled",
+                        "automatic_enabled",
+                        "proactive_intensity_preset",
+                        "max_contacts_24h",
+                        "quiet_enabled",
+                        "quiet_start",
+                        "quiet_end",
+                        "enable_daily_greetings",
+                        "enable_proactive_burst",
+                    )
+                    if key in p_settings
+                }
+                if preset_summary["proactive"]:
+                    preset_summary["loaded"] = True
+            except Exception:
+                pass
+            try:
+                group_status = require(GroupParticipationManagement(app, ctx).status(operator))
+                g_settings = group_status.get("settings") or {}
+                preset_summary["group_participation"] = {
+                    key: g_settings.get(key)
+                    for key in (
+                        "enable_group_social_context",
+                        "enable_group_interjection",
+                        "mention_force_reply_enabled",
+                    )
+                    if key in g_settings
+                }
+                if preset_summary["group_participation"]:
+                    preset_summary["loaded"] = True
+            except Exception:
+                pass
+
+        return profile_summary, preset_summary
 
     def _status_document(self, *, username: str = "") -> dict:
         state = self.progress.read()
@@ -530,6 +910,32 @@ class SetupWebAPI:
         selected_entry = next((item for item in catalog if item["id"] == active_provider_id), None)
         vision_providers = [item for item in catalog if "image" in (item.get("capabilities") or ())]
         primary_supports_vision = bool(selected_entry and "image" in (selected_entry.get("capabilities") or ()))
+        backups = tuple(item for item in self._configured_fallbacks() if item != active_provider_id)
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        ctx = (self._readonly_health_context(session, binding)
+               if session is not None and confirmed and username else None)
+        capabilities = self._capabilities_summary(session=session, ctx=ctx, username=username)
+        profile_summary, preset_summary = self._profile_and_preset_summary(
+            session=session, ctx=ctx, username=username,
+        )
+        for profile_step, key in (("knowledge", "role_profile_saved"),
+                                  ("relationships", "relationship_profile_saved")):
+            if profile_step in completed and profile_summary.get(key) is False:
+                completed.remove(profile_step)
+        data_warnings = []
+        if confirmed:
+            if profile_summary.get("role_profile_saved") is False:
+                data_warnings.append({
+                    "code": "role_profile_empty",
+                    "step": "knowledge",
+                    "message": "角色档案当前为空，建议补充基本人设资料。",
+                })
+            if profile_summary.get("relationship_profile_saved") is False:
+                data_warnings.append({
+                    "code": "relationship_profile_empty",
+                    "step": "relationships",
+                    "message": "关系档案当前为空，建议补充对主人的称呼与相处说明。",
+                })
         if not confirmed:
             step = "binding"
         elif state["ready"]:
@@ -541,17 +947,28 @@ class SetupWebAPI:
         else:
             step = next((name for name in SETUP_STEPS if name not in completed and name not in skipped),
                         "proactive_test")
+        pending_presets = list(state.get("pending_preset_patches") or ())
+        replayed_presets = list(state.get("replayed_preset_sections") or ())
         return {"step": step,
                 "binding": binding, "binding_confirmed": confirmed, "prepared": prepared,
                 "completed": completed, "skipped": skipped,
                 "model": {"provider_id": active_provider_id,
-                          "fallback_provider_id": self._configured_fallback_provider_id(),
+                          "configured_provider_id": self._configured_provider_id(),
+                          "fallback_provider_id": next(iter(backups), ""),
+                          "fallback_provider_ids": list(backups),
                           "provider_source": (selection.source if selection_id and selection is not None
                                               else "unavailable"),
                           "providers": catalog,
                           "effective_chat_model": self._effective_chat_model(),
                           "primary_supports_vision": primary_supports_vision,
                           "vision_providers": vision_providers},
+                "capabilities": capabilities,
+                "profile_summary": profile_summary,
+                "data_warnings": data_warnings,
+                "preset_summary": preset_summary,
+                "pending_preset_count": len(pending_presets),
+                "pending_preset_sections": [item["section"] for item in pending_presets],
+                "replayed_preset_sections": replayed_presets,
                 "memory_companion": self._memory_companion_document(username=username),
                 "proactive_test": state["proactive_test"], "ready": state["ready"],
                 "finished_at": state.get("finished_at"),
@@ -559,31 +976,18 @@ class SetupWebAPI:
                 "settings_error": getattr(getattr(self.controller, "settings_error", None), "code", None),
                 "host": status}
 
-    @staticmethod
-    def _call_progress_sync(fn, *args, **kwargs):
-        # Retry transient Windows file-sharing errors when concurrent readers
-        # inspect setup_state.json during atomic replacement.
-        for attempt in range(6):
-            try:
-                return fn(*args, **kwargs)
-            except PermissionError:
-                if attempt == 5:
-                    raise
-                _time.sleep(0.01 * (attempt + 1))
-
     async def _test_progress(self, username: str) -> dict:
-        saved = await asyncio.to_thread(self._call_progress_sync, self.progress.read)
+        saved = await asyncio.to_thread(self.progress.read)
         receipt = saved["proactive_test"]
         if (receipt and receipt["state"] == "started"
                 and (self._test_task is None or self._test_task.done())):
             async with self._test_lock:
-                saved = await asyncio.to_thread(self._call_progress_sync, self.progress.read)
+                saved = await asyncio.to_thread(self.progress.read)
                 receipt = saved["proactive_test"]
                 if (receipt and receipt["state"] == "started"
                         and (self._test_task is None or self._test_task.done())):
                     await self._restore_test_contact_permission(username, receipt["attempt_id"])
                     saved = await asyncio.to_thread(
-                        self._call_progress_sync,
                         self.progress.finish_proactive_test,
                         outcome="unknown",
                         finished_at=datetime.now(timezone.utc).isoformat(),
@@ -597,7 +1001,7 @@ class SetupWebAPI:
             return self._response(Outcome.success({"proactive_test": saved["proactive_test"],
                                                    "ready": saved["ready"]}))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_progress_unavailable", "the existing test receipt could not be read")
 
@@ -606,28 +1010,70 @@ class SetupWebAPI:
             username = self._admin()
             await self._test_progress(username)
             document = await asyncio.to_thread(self._status_document, username=username)
-            from .upgrade_setup import UpgradeSetup
-            try:
-                document["upgrade"], _ = await UpgradeSetup(self.controller).plan()
-            except (TaskError, ValueError, OSError, UnicodeError) as error:
-                # 升级计划读不出来不该把整页设置进度一起弄没：页面还能显示绑定、
-                # 模型和步骤，只把这一块标成不可用，并把原因留在日志里。
-                logger.warning("[CompanionV2] 升级计划读取失败 error_type=%s code=%s",
-                               type(error).__name__, getattr(error, "code", ""))
-                document["upgrade"] = {"present": False, "configured": False, "can_prepare": False,
-                                       "unavailable": True,
-                                       "reason": getattr(error, "code", None) or type(error).__name__}
+            document["upgrade"] = await self._upgrade_plan()
             names = display_names(self.controller)
             if document["binding"].get("participant_id"):
                 document["binding"] = (await names.targets([document["binding"]]))[0]
             self._admin()
             return self._response(Outcome.success(document))
         except TaskError as error:
+            return self._error(error.code, str(error), details=error.details or None)
+        except InvalidSetupProgress as error:
             return self._error(error.code, str(error))
         except (ValueError, OSError, UnicodeError) as error:
             logger.warning("[CompanionV2] 设置进度读取失败 error_type=%s detail=%s",
                            type(error).__name__, str(error)[:200])
             return self._error("setup_progress_unavailable", "the saved setup progress cannot be read")
+
+    async def config_status(self):
+        action_token = _SETUP_CONFIG_ACTION.set("status")
+        diag_token = _SETUP_CONTEXT_DIAGNOSIS.set(None)
+        try:
+            response = await self.settings.status()
+            diagnosis = _SETUP_CONTEXT_DIAGNOSIS.get()
+            if (isinstance(response, dict) and response.get("status") == "error"
+                    and isinstance(diagnosis, dict) and diagnosis):
+                data = response.get("data")
+                if isinstance(data, dict):
+                    for key, value in diagnosis.items():
+                        data.setdefault(key, value)
+            return response
+        finally:
+            _SETUP_CONFIG_ACTION.reset(action_token)
+            _SETUP_CONTEXT_DIAGNOSIS.reset(diag_token)
+
+    async def config_configure(self):
+        action_token = _SETUP_CONFIG_ACTION.set("configure")
+        diag_token = _SETUP_CONTEXT_DIAGNOSIS.set(None)
+        try:
+            response = await self.settings.configure()
+            diagnosis = _SETUP_CONTEXT_DIAGNOSIS.get()
+            if (isinstance(response, dict) and response.get("status") == "error"
+                    and isinstance(diagnosis, dict) and diagnosis):
+                data = response.get("data")
+                if isinstance(data, dict):
+                    for key, value in diagnosis.items():
+                        data.setdefault(key, value)
+            return response
+        finally:
+            _SETUP_CONFIG_ACTION.reset(action_token)
+            _SETUP_CONTEXT_DIAGNOSIS.reset(diag_token)
+
+    async def reset_progress(self):
+        try:
+            self._admin()
+            data = await self._body({"confirm"})
+            if data["confirm"] is not True:
+                raise TaskError("setup_progress_reset_confirmation_required", "confirm resetting invalid setup progress")
+            async with self._test_lock:
+                if self._test_task is not None and not self._test_task.done():
+                    raise TaskError("setup_progress_reset_test_running", "wait for the current proactive test to finish")
+                backup = await asyncio.to_thread(self.progress.reset_invalid)
+            return self._response(Outcome.success({"reset": backup is not None, "backup": backup}))
+        except TaskError as error:
+            return self._error(error.code, str(error))
+        except (ValueError, OSError):
+            return self._error("setup_progress_reset_failed", "the saved setup progress could not be backed up and reset")
 
     async def prepare_upgrade(self):
         try:
@@ -636,7 +1082,10 @@ class SetupWebAPI:
             if body["confirmed"] is not True or type(body["plan_token"]) is not str:
                 raise ValueError("review confirmation is required")
             from .upgrade_setup import UpgradeSetup
-            return self._response(Outcome.success(await UpgradeSetup(self.controller).prepare(body["plan_token"])))
+            result = await UpgradeSetup(self.controller).prepare(body["plan_token"])
+            # The reviewed mapping changed the destination configuration.
+            self._upgrade_plan_cache = None
+            return self._response(Outcome.success(result))
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, OSError, UnicodeError):
@@ -645,91 +1094,11 @@ class SetupWebAPI:
     async def api_targets(self):
         try:
             self._admin()
-            context = self.controller.context
-            accounts = await asyncio.to_thread(self.controller.session_topology.accounts)
-            persona_names = await available_personas(context)
-            from .multi_settings import MultiHostSettings
-
-            def read_mapping_rows():
-                try:
-                    # The runtime may already share one persona role across Bot
-                    # accounts; use the same normalized mapping in the setup picker.
-                    parsed = getattr(self.controller, "settings", None)
-                    if parsed is None or not hasattr(parsed, "personas"):
-                        parsed = MultiHostSettings.parse(self.controller.config)
-                    return [{"bot_id": item.bot_id, "persona_id": item.persona_id,
-                             "role_id": item.role_id} for item in parsed.personas]
-                except (HostControlError, ValueError):
-                    return self.controller.config.get("multi_host", {}).get("personas", [])
-
-            mapping_rows = await asyncio.to_thread(read_mapping_rows)
-            choices = []
-            for account in accounts:
-                names = [*persona_names, "[%None]"]
-                for persona_id in names:
-                    mapping = next((item for item in mapping_rows
-                                    if item.get("bot_id") == account["bot_id"] and item.get("persona_id") == persona_id), None)
-                    choices.append({"platform_id": account["platform_id"], "account_id": account["account_id"],
-                                    "bot_id": account["bot_id"], "persona_id": persona_id,
-                                    "role_id": mapping["role_id"] if mapping else derive_role_id(account["account_id"], persona_id),
-                                    "label": persona_id, "mapped": mapping is not None})
-            # When the shared host is assembled, use its normalized settings so
-            # a persona that is shared by several Bot accounts reports the same
-            # canonical role id that the role editor and runtime use.
-            inventory_settings = getattr(self.controller, "settings", None)
-            if inventory_settings is not None and not hasattr(inventory_settings, "targets"):
-                # Single-target HostSettings has no shared account inventory.
-                inventory_settings = None
-            directory = await self.controller.session_topology.inventory_report(
-                settings=inventory_settings, include_unmanaged=True)
-            targets = directory["targets"]
-            # The setup page runs before the first runtime profile exists, so
-            # page/targets cannot supply migration routes yet. The setup catalog
-            # must still describe which native roles can receive an old install.
-            from .legacy_api import PREFIX as LEGACY_PREFIX
-            from .role_paths import role_legacy_paths
-            inventory_roles = {}
-            inventory = getattr(getattr(self.controller, "web_api", None), "target_inventory", None)
-            if callable(inventory):
-                def read_inventory_roles():
-                    try:
-                        return {
-                            (target.get("target_id"), role.get("role_id")): role
-                            for target in inventory() for role in target.get("roles", [])
-                            if target.get("target_id") and role.get("role_id")
-                        }
-                    except Exception:
-                        return {}
-                inventory_roles = await asyncio.to_thread(read_inventory_roles)
-            for target in targets:
-                scope_kind = target.get("scope_kind")
-                for role in target.get("roles", []):
-                    target_id, role_id = target.get("target_id"), role.get("role_id")
-                    matched = inventory_roles.get((target_id, role_id))
-                    if matched:
-                        for key in ("role_name", "legacy_api", "legacy_group_data_api"):
-                            if not role.get(key) and matched.get(key):
-                                role[key] = matched[key]
-                        role["persona_ids"] = list(dict.fromkeys(
-                            [*(role.get("persona_ids") or []), *(matched.get("persona_ids") or [])]))
-                    if target_id and role_id:
-                        if getattr(self.controller, "_multi_host", False):
-                            paths = role_legacy_paths(target_id, role_id, scope_kind)
-                            if not role.get("legacy_api"):
-                                role["legacy_api"] = paths["legacy_api"]
-                            if not role.get("legacy_group_data_api"):
-                                role["legacy_group_data_api"] = paths["legacy_group_data_api"]
-                        elif scope_kind != "group" and not role.get("legacy_api"):
-                            # The single-target host mounts migration at the root.
-                            role["legacy_api"] = LEGACY_PREFIX
-            names = display_names(self.controller)
-            accounts = await names.targets(accounts)
-            targets = await names.targets(targets)
+            document = await self._targets_document()
+            # The scan may outlive the request; revalidate before handing the
+            # document out so a revoked operator never receives it.
             self._admin()
-            return self._response(Outcome.success({"accounts": accounts, "personas": choices,
-                                                    "targets": targets,
-                                                    "directory": {"complete": directory["complete"],
-                                                                  "issues": directory["issues"]}}))
+            return self._response(Outcome.success(document))
         except TaskError as error:
             return self._error(error.code, str(error))
         except Exception as error:
@@ -742,9 +1111,343 @@ class SetupWebAPI:
                 reason += f" ({type(error).__name__})"
             return self._error("setup_targets_unavailable", reason)
 
-    async def confirm_binding(self):
+    async def _targets_document(self):
+        now = _time.monotonic()
+        cached = self._targets_cache
+        if cached is not None:
+            cache_seconds = (TARGETS_CACHE_SECONDS if cached["directory"]["complete"]
+                             else TARGETS_PARTIAL_CACHE_SECONDS)
+            if now - self._targets_cache_at < cache_seconds:
+                return deepcopy(cached)
+            # Stale-while-revalidate: paint the last directory now and
+            # let the slow native scan finish in the background.
+            self._ensure_targets_refresh()
+            return deepcopy(cached)
+        task = self._ensure_targets_refresh()
+        if not self._targets_budget_paid:
+            # Only the first request of one refresh cycle waits; later polls
+            # read the fast local snapshot instead of paying the budget again.
+            self._targets_budget_paid = True
+            await asyncio.wait({task}, timeout=TARGETS_REQUEST_BUDGET_SECONDS)
+            if self._targets_cache is not None:
+                return deepcopy(self._targets_cache)
+        partial = self._targets_partial
+        if (partial is not None
+                and _time.monotonic() - self._targets_partial_at < TARGETS_PARTIAL_CACHE_SECONDS):
+            return deepcopy(partial)
+        document = await self._partial_targets_document()
+        self._targets_partial = deepcopy(document)
+        self._targets_partial_at = _time.monotonic()
+        return document
+
+    def _ensure_targets_refresh(self):
+        task = self._targets_refresh
+        if task is not None and not task.done():
+            return task
+        self._targets_budget_paid = False
+        task = asyncio.create_task(self._refresh_targets(), name="companion-v2-targets-refresh")
+        self._targets_refresh = task
+        return task
+
+    def invalidate_targets(self):
+        if self._targets_refresh is not None and not self._targets_refresh.done():
+            self._targets_refresh.cancel()
+        self._targets_refresh = self._targets_cache = self._targets_partial = None
+
+    async def _refresh_targets(self):
+        try:
+            document = await self._collect_targets()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            logger.warning("[CompanionV2] 会话目录后台刷新失败 error_type=%s", type(error).__name__)
+            return
+        self._targets_cache = deepcopy(document)
+        self._targets_cache_at = _time.monotonic()
+
+    async def _collect_targets(self):
+        accounts = await asyncio.to_thread(self.controller.session_topology.accounts)
+        persona_names = await available_personas(self.controller.context)
+        mapping_rows = await asyncio.to_thread(self._mapping_rows)
+        directory = await self.controller.session_topology.inventory_report(
+            settings=self._inventory_settings(), include_unmanaged=True)
+        return await self._targets_payload(accounts, persona_names, mapping_rows, directory,
+                                           cached_only=False)
+
+    async def _partial_targets_document(self):
+        directory = await asyncio.to_thread(
+            self.controller.session_topology.local_report, settings=self._inventory_settings())
+        accounts = directory.pop("accounts")
+        persona_names = await available_personas(self.controller.context)
+        mapping_rows = await asyncio.to_thread(self._mapping_rows)
+        # Names may already be cached from an earlier directory read; never
+        # wait for OneBot while painting a local snapshot.
+        return await self._targets_payload(accounts, persona_names, mapping_rows, directory,
+                                           cached_only=True)
+
+    def _mapping_rows(self):
+        try:
+            # The runtime may already share one persona role across Bot
+            # accounts; use the same normalized mapping in the setup picker.
+            parsed = getattr(self.controller, "settings", None)
+            if parsed is None or not hasattr(parsed, "personas"):
+                from .multi_settings import MultiHostSettings
+                parsed = MultiHostSettings.parse(self.controller.config)
+            return [{"bot_id": item.bot_id, "persona_id": item.persona_id,
+                     "role_id": item.role_id} for item in parsed.personas]
+        except (HostControlError, ValueError):
+            return self.controller.config.get("multi_host", {}).get("personas", [])
+
+    def _inventory_settings(self):
+        # When the shared host is assembled, use its normalized settings so a
+        # persona that is shared by several Bot accounts reports the same
+        # canonical role id that the role editor and runtime use.
+        settings = getattr(self.controller, "settings", None)
+        if settings is not None and not hasattr(settings, "targets"):
+            # Single-target HostSettings has no shared account inventory.
+            return None
+        return settings
+
+    async def _inventory_roles(self):
+        inventory = getattr(getattr(self.controller, "web_api", None), "target_inventory", None)
+        if not callable(inventory):
+            return {}
+
+        def read():
+            try:
+                return {
+                    (target.get("target_id"), role.get("role_id")): role
+                    for target in inventory() for role in target.get("roles", [])
+                    if target.get("target_id") and role.get("role_id")
+                }
+            except Exception:
+                return {}
+
+        return await asyncio.to_thread(read)
+
+    async def _targets_payload(self, accounts, persona_names, mapping_rows, directory, *, cached_only):
+        choices = []
+        for account in accounts:
+            names = [*persona_names, "[%None]"]
+            for persona_id in names:
+                mapping = next((item for item in mapping_rows
+                                if item.get("bot_id") == account["bot_id"] and item.get("persona_id") == persona_id), None)
+                choices.append({"platform_id": account["platform_id"], "account_id": account["account_id"],
+                                "bot_id": account["bot_id"], "persona_id": persona_id,
+                                "role_id": mapping["role_id"] if mapping else derive_role_id(account["account_id"], persona_id),
+                                "label": persona_id, "mapped": mapping is not None})
+        targets = directory["targets"]
+        # The setup page runs before the first runtime profile exists, so
+        # page/targets cannot supply migration routes yet. The setup catalog
+        # must still describe which native roles can receive an old install.
+        from .legacy_api import PREFIX as LEGACY_PREFIX
+        from .role_paths import role_legacy_paths
+        inventory_roles = await self._inventory_roles()
+        for target in targets:
+            scope_kind = target.get("scope_kind")
+            for role in target.get("roles", []):
+                target_id, role_id = target.get("target_id"), role.get("role_id")
+                matched = inventory_roles.get((target_id, role_id))
+                if matched:
+                    for key in ("role_name", "legacy_api", "legacy_group_data_api"):
+                        if not role.get(key) and matched.get(key):
+                            role[key] = matched[key]
+                    role["persona_ids"] = list(dict.fromkeys(
+                        [*(role.get("persona_ids") or []), *(matched.get("persona_ids") or [])]))
+                if target_id and role_id:
+                    if getattr(self.controller, "_multi_host", False):
+                        paths = role_legacy_paths(target_id, role_id, scope_kind)
+                        if not role.get("legacy_api"):
+                            role["legacy_api"] = paths["legacy_api"]
+                        if not role.get("legacy_group_data_api"):
+                            role["legacy_group_data_api"] = paths["legacy_group_data_api"]
+                    elif scope_kind != "group" and not role.get("legacy_api"):
+                        # The single-target host mounts migration at the root.
+                        role["legacy_api"] = LEGACY_PREFIX
+        names = display_names(self.controller)
+        accounts = await names.targets(accounts, cached_only=cached_only)
+        targets = await names.targets(targets, cached_only=cached_only)
+        return {"accounts": accounts, "personas": choices, "targets": targets,
+                "directory": {"complete": directory["complete"], "issues": directory["issues"]}}
+
+    async def _upgrade_plan(self):
+        """Cached, single-flight legacy upgrade plan for the setup page."""
+        from .upgrade_setup import UpgradeSetup
+        cached = self._upgrade_plan_cache
+        if cached is not None and cached[0] > _time.monotonic():
+            return deepcopy(cached[1])
+        async with self._upgrade_plan_lock:
+            cached = self._upgrade_plan_cache
+            if cached is not None and cached[0] > _time.monotonic():
+                return deepcopy(cached[1])
+            try:
+                document, _candidate = await UpgradeSetup(self.controller).plan()
+            except (TaskError, ValueError, OSError, UnicodeError) as error:
+                # 升级计划读不出来不该把整页设置进度一起弄没：页面还能显示绑定、
+                # 模型和步骤，只把这一块标成不可用，并把原因留在日志里。
+                logger.warning("[CompanionV2] 升级计划读取失败 error_type=%s code=%s",
+                               type(error).__name__, getattr(error, "code", ""))
+                document = {"present": False, "configured": False, "can_prepare": False,
+                            "unavailable": True,
+                            "reason": getattr(error, "code", None) or type(error).__name__}
+            self._upgrade_plan_cache = (_time.monotonic() + UPGRADE_PLAN_CACHE_SECONDS, document)
+            return deepcopy(document)
+
+    async def defer_preset(self):
+        """Stage strictly allowlisted preset patches until the core window is confirmed."""
         try:
             self._admin()
+            data = await self._body({"patches"}, optional={"preset_id", "replace"})
+            replace = data.get("replace", False)
+            if type(replace) is not bool:
+                raise InvalidDeferredPreset("setup_preset_patch_invalid", "replace must be a boolean")
+            async with self._preset_lock:
+                if data["patches"] == []:
+                    await asyncio.to_thread(self.progress.clear_pending_preset_patches)
+                    return self._response(Outcome.success({
+                        "deferred": False, "deferred_sections": [], "pending_preset_count": 0,
+                        "pending_preset_sections": [],
+                    }))
+                binding = await asyncio.to_thread(self._binding)
+                if binding.get("bound") and not binding.get("pending"):
+                    raise TaskError(
+                        "setup_preset_defer_not_needed",
+                        "save configuration directly after the core administrator window is confirmed",
+                    )
+                state = await asyncio.to_thread(
+                    self.progress.stage_pending_preset_patches,
+                    data["patches"], preset_id=data.get("preset_id", ""), replace=replace,
+                    queued_at=datetime.now(timezone.utc).isoformat(),
+                )
+            pending = state["pending_preset_patches"]
+            deferred_sections = list(dict.fromkeys(
+                item["section"] for item in data["patches"]
+                if isinstance(item, dict) and isinstance(item.get("section"), str)
+            ))
+            return self._response(Outcome.success({
+                "deferred": True,
+                "deferred_sections": deferred_sections,
+                "pending_preset_count": len(pending),
+                "pending_preset_sections": [item["section"] for item in pending],
+            }))
+        except InvalidDeferredPreset as error:
+            return self._error(error.code, str(error))
+        except TaskError as error:
+            return self._error(error.code, str(error))
+        except (ValueError, TypeError, KeyError, OSError, UnicodeError):
+            return self._error("setup_preset_patch_invalid", "the deferred preset patch is invalid")
+
+    async def _replay_pending_preset_patches(self, username: str) -> tuple[list[str], int]:
+        """Serialize replay with new preset selections and recoverable setup writes."""
+        async with self._preset_lock:
+            try:
+                state = await asyncio.to_thread(self.progress.read)
+            except (InvalidSetupProgress, OSError) as error:
+                logger.warning("[CompanionV2] 待绑定预设读取失败 error_type=%s", type(error).__name__)
+                return [], 0
+            pending = state["pending_preset_patches"]
+            if not pending or not username:
+                return [], len(pending)
+            return await self._apply_pending_preset_patches(username, pending)
+
+    async def _apply_pending_preset_patches(self, username: str, pending: list[dict]) -> tuple[list[str], int]:
+        try:
+            session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+            if session is None:
+                refresh = getattr(self.controller, "refresh_settings", None)
+                if callable(refresh):
+                    await asyncio.to_thread(refresh)
+                if getattr(self.controller, "settings_error", None) is not None:
+                    return [], len(pending)
+                initializer = getattr(self.controller, "initialize_profile", None)
+                if not callable(initializer):
+                    return [], len(pending)
+                initialized = await initializer()
+                if initialized.failure is not None and initialized.failure.code != "host_must_stop":
+                    return [], len(pending)
+
+            async def _execute_replay():
+                from companion_v2.configuration.models import ConfigurationError
+                from companion_v2.storage.runtime import StorageOpenError
+                from .configuration_api import SECTIONS, setup_session_allows_unstarted
+
+                bound = await asyncio.to_thread(self._binding)
+                route_fields = ("platform_id", "account_id", "participant_id")
+                session_obj, context, _instruction = await self._setup_context()
+
+                def replay_sync():
+                    runtime = getattr(self.controller, "runtime", None)
+                    if runtime is None:
+                        raise TaskError("staging_not_initialized", "initialize the selected V2 role first")
+                    application = session_obj.application
+                    current_binding = self._binding()
+                    if (not current_binding.get("bound") or current_binding.get("pending")
+                            or any(current_binding.get(key) != bound.get(key) for key in route_fields)):
+                        raise TaskError("setup_binding_confirmation_required", "the confirmed private window changed")
+                    operator = dashboard_operator(runtime, username, at=self.controller.now())
+                    allow_unstarted = setup_session_allows_unstarted(self.controller, session_obj)
+                    prepared = []
+                    for raw_item in pending:
+                        item = normalize_pending_preset_patch(raw_item, require_queued_at=True)
+                        section = item["section"]
+                        if section not in self.settings.sections or section not in SECTIONS:
+                            raise TaskError("setup_preset_section_not_allowed", f"section {section} is not allowed")
+                        editor = SECTIONS[section](application, context)
+                        current_status = require(editor.status(operator))
+                        edit_token = current_status.get("edit_token")
+                        fields = current_status.get("fields") or {}
+                        changes = item["changes"]
+                        if not edit_token or set(changes) - fields.keys():
+                            raise TaskError("setup_preset_patch_invalid", f"section {section} is missing deferred fields")
+                        prepared.append((item, editor, edit_token, changes))
+
+                    config_store = getattr(getattr(application, "configuration", None), "store", None)
+                    cfg_tx = (
+                        config_store.transaction()
+                        if (config_store is not None and config_store is not runtime
+                            and callable(getattr(config_store, "transaction", None)))
+                        else nullcontext()
+                    )
+                    replayed: list[str] = []
+                    with runtime.transaction(), cfg_tx:
+                        for item, editor, edit_token, changes in prepared:
+                            op_key = "setup-deferred-preset:" + item["section"] + ":" + digest(
+                                [item["section"], changes, item["queued_at"]]
+                            )[:24]
+                            require(editor.configure(
+                                operator,
+                                {"operation_key": op_key, "edit_token": edit_token, "changes": changes},
+                                allow_unstarted=allow_unstarted,
+                            ))
+                            replayed.append(item["section"])
+                    self.settings._invalidate_section_cache()
+                    updated = self.progress.mark_pending_preset_patches_replayed(replayed, expected=pending)
+                    return replayed, len(updated["pending_preset_patches"])
+
+                try:
+                    return await asyncio.to_thread(replay_sync)
+                except (ConfigurationError, StorageOpenError, InvalidDeferredPreset) as error:
+                    logger.warning(
+                        "[CompanionV2] 待绑定预设重放暂缓 error_type=%s code=%s",
+                        type(error).__name__, getattr(error, "code", ""),
+                    )
+                    return [], len(pending)
+
+            lifecycle_lock = getattr(self.controller, "_lifecycle_lock", None)
+            if lifecycle_lock is not None:
+                async with lifecycle_lock:
+                    return await _execute_replay()
+            return await _execute_replay()
+        except TaskError as error:
+            logger.info("[CompanionV2] 待绑定预设重放等待就绪 code=%s", error.code)
+            return [], len(pending)
+        except Exception as error:
+            logger.warning("[CompanionV2] 待绑定预设重放异常 error_type=%s", type(error).__name__)
+            return [], len(pending)
+
+    async def confirm_binding(self):
+        try:
+            username = self._admin()
             await self._body(set())
             confirm = getattr(self.controller, "confirm_binding", None)
             if not callable(confirm):
@@ -758,7 +1461,14 @@ class SetupWebAPI:
                 return self._binding()
 
             binding = await asyncio.to_thread(confirm_sync)
-            return self._response(Outcome.success({"binding": binding, "confirmed": True}))
+            self.invalidate_targets()
+            replayed_sections, pending_count = await self._replay_pending_preset_patches(username)
+            return self._response(Outcome.success({
+                "binding": binding,
+                "confirmed": True,
+                "pending_preset_count": pending_count,
+                "replayed_preset_sections": replayed_sections,
+            }))
         except TaskError as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError, OSError):
@@ -784,10 +1494,19 @@ class SetupWebAPI:
                     participant_id=data["participant_id"],
                     persona_id=data.get("persona_id", ""),
                 )
-                return result.get("binding") or self._binding(), self._status_document(username=username)
+                return result.get("binding") or self._binding()
 
-            binding, status = await asyncio.to_thread(select_sync)
-            return self._response(Outcome.success({"binding": binding, "confirmed": True, "status": status}))
+            binding = await asyncio.to_thread(select_sync)
+            self.invalidate_targets()
+            replayed_sections, pending_count = await self._replay_pending_preset_patches(username)
+            status = await asyncio.to_thread(self._status_document, username=username)
+            return self._response(Outcome.success({
+                "binding": binding,
+                "confirmed": True,
+                "status": status,
+                "pending_preset_count": pending_count,
+                "replayed_preset_sections": replayed_sections,
+            }))
         except (TaskError, HostControlError) as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
@@ -825,6 +1544,7 @@ class SetupWebAPI:
                 return self._binding()
 
             binding = await asyncio.to_thread(reset_sync)
+            self.invalidate_targets()
             return self._response(Outcome.success({"binding": binding, "reset": True}))
         except TaskError as error:
             return self._error(error.code, str(error))
@@ -835,7 +1555,7 @@ class SetupWebAPI:
     @staticmethod
     def _probe_error_hint(error: Exception) -> tuple[str, str]:
         if isinstance(error, (asyncio.TimeoutError, TimeoutError)):
-            return "timeout", "请求超时（15 秒内未返回）。请检查代理、接口地址或模型服务状态。"
+            return "timeout", f"请求超时（{int(MODEL_PROBE_TIMEOUT_SECONDS)} 秒内未返回）。请检查代理、接口地址或模型服务状态。"
         if isinstance(error, TaskError) and error.code == "host_provider_empty_reply":
             return "failed", "模型未返回可显示的文本。请检查模型类型和输出设置。"
         status_code = extract_error_status_code(error)
@@ -871,20 +1591,35 @@ class SetupWebAPI:
         protocol = str(config_dict.get("type") or "").lower()
         client = getattr(provider, "client", None)
         if looks_like_text_provider(provider):
+            from companion_v2.model_gateway.aux_dispatch import (
+                adapt_aux_llm_output_tokens,
+                is_thinking_model_provider,
+            )
+
+            probe_tokens = (
+                adapt_aux_llm_output_tokens(
+                    PROBE_OUTPUT_TOKENS,
+                    provider,
+                    model_name=model,
+                    reasoning_policy="inherit",
+                )
+                if is_thinking_model_provider(provider, model)
+                else PROBE_OUTPUT_TOKENS
+            )
             with_options = getattr(client, "with_options", None)
             if callable(with_options):
                 native.client = with_options(max_retries=0)
             if "responses" in protocol and callable(getattr(native, "_prepare_chat_payload", None)):
                 payload, _ = await native._prepare_chat_payload(
                     prompt="Reply OK.", contexts=[], model=model)
-                payload["max_output_tokens"] = PROBE_OUTPUT_TOKENS
+                payload["max_output_tokens"] = probe_tokens
                 result = await native._query(payload, None, request_max_retries=1)
             else:
                 output_key = self._probe_output_key(model, protocol)
                 payload = {
                     "model": model,
                     "messages": [{"role": "user", "content": "Reply OK."}],
-                    output_key: PROBE_OUTPUT_TOKENS,
+                    output_key: probe_tokens,
                 }
                 result = await native._query(payload, None, request_max_retries=1)
         elif callable(getattr(native, "text_chat", None)):
@@ -971,7 +1706,7 @@ class SetupWebAPI:
         if not vision_provider_id:
             return []
         try:
-            session, context, _instruction = await self._setup_context()
+            session, context, _instruction = await self._setup_context(allow_system_fallback=True)
         except TaskError:
             return []
 
@@ -1031,26 +1766,20 @@ class SetupWebAPI:
         try:
             username = self._admin()
             raw = await request.body()
-            if len(raw) > 4096:
+            if len(raw) > 32768:
                 raise ValueError("request is too large")
             data = json.loads(raw.decode("utf-8"))
-            has_fallback = isinstance(data, dict) and "fallback_provider_id" in data
             has_vision = isinstance(data, dict) and "vision_provider_id" in data
             complete_step = bool(data.get("complete_step", False)) if isinstance(data, dict) else False
             if (type(data) is not dict or "provider_id" not in data
-                    or set(data) - {"provider_id", "fallback_provider_id", "vision_provider_id", "complete_step"}
+                    or set(data) - {"provider_id", "fallback_provider_id", "fallback_provider_ids",
+                                    "vision_provider_id", "complete_step"}
                     or ("complete_step" in data and type(data["complete_step"]) is not bool)):
                 raise ValueError("invalid model fields")
             provider_id = data["provider_id"]
-            if type(provider_id) is not str or not provider_id.strip() or len(provider_id) > 512:
+            if type(provider_id) is not str or len(provider_id.strip()) > 512:
                 raise ValueError("invalid provider")
             provider_id = provider_id.strip()
-            fallback_provider_id = None
-            if has_fallback:
-                raw_fallback = data["fallback_provider_id"]
-                if type(raw_fallback) is not str or len(raw_fallback.strip()) > 512:
-                    raise ValueError("invalid fallback provider")
-                fallback_provider_id = raw_fallback.strip()
             vision_provider_id = ""
             if has_vision:
                 raw_vision = data["vision_provider_id"]
@@ -1068,23 +1797,24 @@ class SetupWebAPI:
                 status = self._status_document(username=username)
                 if not status["binding_confirmed"]:
                     raise TaskError("setup_step_order_invalid", "confirm the core administrator window before choosing a model")
-                if fallback_provider_id == provider_id:
-                    raise TaskError("model_fallback_duplicate",
-                                    "fallback model provider must differ from the primary provider")
                 available = {item["id"] for item in status["model"]["providers"]}
-                provider = self.controller.context.get_provider_by_id(provider_id)
                 expected_type = text_provider_predicate(getattr(self.controller, "native_types", None))
-                if (provider_id not in available or expected_type is None
-                        or not supported_text_provider(provider, expected_type)):
-                    raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
-                if fallback_provider_id:
-                    fallback_provider = self.controller.context.get_provider_by_id(fallback_provider_id)
-                    if (fallback_provider_id not in available
-                            or not supported_text_provider(fallback_provider, expected_type)):
-                        raise TaskError("host_provider_unavailable",
-                                        "choose a loaded AstrBot text provider for the fallback model")
+                context = getattr(self.controller, "context", None)
+                effective_auto_id = ""
+                if provider_id:
+                    provider = context.get_provider_by_id(provider_id) if context is not None else None
+                    if (provider_id not in available or expected_type is None
+                            or not supported_text_provider(provider, expected_type)):
+                        raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                else:
+                    auto_selection = (resolve_bootstrap_provider(context, expected_type, "")
+                                      if context is not None and expected_type is not None else None)
+                    if (auto_selection is None or auto_selection.source != "auto"
+                            or not auto_selection.provider_id or auto_selection.provider_id not in available):
+                        raise TaskError("host_provider_unavailable", "choose a loaded AstrBot text provider supported by V2")
+                    effective_auto_id = auto_selection.provider_id
                 if vision_provider_id:
-                    vision_provider = self.controller.context.get_provider_by_id(vision_provider_id)
+                    vision_provider = context.get_provider_by_id(vision_provider_id) if context is not None else None
                     if (vision_provider_id not in available
                             or not supported_text_provider(vision_provider, expected_type)):
                         raise TaskError("host_provider_unavailable",
@@ -1099,17 +1829,29 @@ class SetupWebAPI:
                 model_settings = candidate.setdefault("model", {})
                 if type(model_settings) is not dict:
                     raise TaskError("setup_config_invalid", "the plugin model settings have an invalid shape")
+                try:
+                    requested = requested_fallback_ids(data, model_settings)
+                except ValueError as error:
+                    raise TaskError("setup_model_invalid", "choose valid ordered fallback providers") from error
+                if ("fallback_provider_id" in data or "fallback_provider_ids" in data) and provider_id and provider_id in requested:
+                    raise TaskError("model_fallback_duplicate",
+                                    "fallback model provider must differ from the primary provider")
+                effective_primary = provider_id or effective_auto_id
+                backups = tuple(item for item in requested if item != effective_primary)
+                saved = configured_fallback_ids(model_settings)
+                for item in backups:
+                    if item not in saved and (item not in available or not supported_text_provider(
+                            context.get_provider_by_id(item) if context is not None else None, expected_type)):
+                        raise TaskError("host_provider_unavailable",
+                                        "choose a loaded AstrBot text provider for the fallback model")
                 model_settings["provider_id"] = provider_id
                 profiles = model_settings.get("additional_providers")
-                if type(profiles) is list:
+                if provider_id and type(profiles) is list:
                     model_settings["additional_providers"] = [
                         profile for profile in profiles
                         if not isinstance(profile, dict) or profile.get("provider_id") != provider_id
                     ]
-                if fallback_provider_id is not None:
-                    model_settings["fallback_provider_id"] = fallback_provider_id
-                elif model_settings.get("fallback_provider_id") == provider_id:
-                    model_settings["fallback_provider_id"] = ""
+                write_fallback_ids(model_settings, backups)
                 stage_box[0] = "config_persistence"
                 save(candidate)
                 stage_box[0] = "settings_refresh"
@@ -1143,6 +1885,7 @@ class SetupWebAPI:
                 # already running. The provider is saved and the current host
                 # keeps serving; it will use the new selection after reload.
                 vision_applied = await self._apply_vision_provider(username, vision_provider_id)
+                await self._replay_pending_preset_patches(username)
                 if complete_step:
                     await asyncio.to_thread(self.progress.complete, "model", skipped=False)
                 return self._response(Outcome.success({"provider_id": provider_id,
@@ -1150,6 +1893,7 @@ class SetupWebAPI:
                     "vision_applied": vision_applied,
                     "status": await asyncio.to_thread(self._status_document, username=username)}))
             vision_applied = await self._apply_vision_provider(username, vision_provider_id)
+            await self._replay_pending_preset_patches(username)
             if complete_step:
                 await asyncio.to_thread(self.progress.complete, "model", skipped=False)
             return self._response(Outcome.success({"provider_id": provider_id,
@@ -1196,7 +1940,7 @@ class SetupWebAPI:
 
     async def prepare(self):
         try:
-            self._admin()
+            username = self._admin()
             await self._body(set())
 
             def check_prepare_sync():
@@ -1214,8 +1958,9 @@ class SetupWebAPI:
             result = await self.controller.initialize_profile()
             if result.failure is not None:
                 raise TaskError(result.failure.code, result.failure.reason)
+            await self._replay_pending_preset_patches(username)
             return self._response(Outcome.success({"prepared": True, "profile": result.unwrap(),
-                                                  "status": await asyncio.to_thread(self._status_document)}))
+                                                  "status": await asyncio.to_thread(self._status_document, username=username)}))
         except TaskError as error:
             return self._error(error.code, str(error))
         except (ValueError, TypeError, KeyError, OSError):
@@ -1223,7 +1968,7 @@ class SetupWebAPI:
 
     async def complete(self):
         try:
-            self._admin()
+            username = self._admin()
             data = await self._body({"step", "skipped"})
             step, skipped = data["step"], data["skipped"]
             if step not in SETUP_STEPS or type(skipped) is not bool:
@@ -1267,17 +2012,52 @@ class SetupWebAPI:
             if need_init:
                 result = await self.controller.initialize_profile()
                 if result.failure is not None:
+                    deferred = deferred_initialization(result.failure) if step == "model" else None
+                    if deferred is not None:
+                        return self._response(Outcome.success(deferred))
                     raise TaskError(result.failure.code, result.failure.reason)
-            state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
+            if not skipped and step in ("knowledge", "relationships"):
+                async with self.controller._lifecycle_lock:
+                    await self._verify_profile_step(username, step)
+                    state = await asyncio.to_thread(self.progress.complete, step, skipped=False)
+            else:
+                state = await asyncio.to_thread(self.progress.complete, step, skipped=skipped)
             return self._response(Outcome.success({"completed": state["completed"],
                 "skipped": state["skipped"], "step": step, "skipped_this_step": skipped,
                 "prepared": bool(getattr(self.controller, "runtime", None)
                                   and (getattr(self.controller, "session", None)
                                        or getattr(self.controller, "last_session", None)))}))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_request_invalid", "finish or skip the current setup section")
+
+    @staticmethod
+    def _profile_has_content(settings, step):
+        from companion_v2.role_profile.configuration import CONTROL_FIELDS, FIELD_LIMITS
+        from companion_v2.relationships.profile import FIELD_LIMITS as RELATIONSHIP_FIELDS
+
+        fields = FIELD_LIMITS.keys() - CONTROL_FIELDS if step == "knowledge" else RELATIONSHIP_FIELDS
+        return any(isinstance(settings.get(name), str) and settings[name].strip() for name in fields)
+
+    async def _verify_profile_step(self, username, step):
+        from companion_v2.configuration.management import RelationshipProfileManagement, RoleProfileManagement
+
+        session, context, _instruction = await self._setup_context()
+        role_step = step == "knowledge"
+        manager = RoleProfileManagement if role_step else RelationshipProfileManagement
+        target = "role_profile" if role_step else "relationship_profile"
+        label = "角色档案" if role_step else "熟人卡"
+        code = "setup_profile_empty" if role_step else "setup_relationship_empty"
+
+        def read():
+            operator = self._operator(self.controller, username)
+            return require(manager(session.application, context).status(operator))
+
+        document = await asyncio.to_thread(read)
+        if not self._profile_has_content(document.get("settings") or {}, step):
+            raise TaskError(code, f"请先在「{label}」填写并保存至少一项资料，或选择「暂时跳过」。",
+                            details={"step": step, "target": target})
 
     def _readonly_health_context(self, session, binding: dict):
         """Resolve the confirmed private TaskContext strictly read-only (zero DB writes)."""
@@ -1655,7 +2435,125 @@ class SetupWebAPI:
         logger.info("[CompanionV2] 管理员私聊绑定已按当前窗口人格自动修复 target=%s", target.target_id)
         return True
 
-    async def _setup_context_with_target(self):
+    def _diagnose_context_unavailable(self, target, error: TaskError) -> dict:
+        """Distinguish account_offline vs no_message_yet when private context is missing."""
+        platform = None
+        client = None
+        has_client_getter = False
+        connected = False
+        ctx = getattr(self.controller, "context", None)
+        if target is not None and ctx is not None and callable(getattr(ctx, "get_platform_inst", None)):
+            try:
+                platform = ctx.get_platform_inst(target.platform_id)
+            except Exception:
+                platform = None
+            if platform is not None:
+                client, has_client_getter = safe_platform_client(platform)
+                connected = native_client_connected(platform, target.account_id, client)
+        platform_name = ""
+        if platform is not None:
+            try:
+                platform_name = str(getattr(platform.meta(), "name", "") or "")
+            except Exception:
+                platform_name = ""
+        is_webchat = platform_name == "webchat" or getattr(target, "platform_id", "") == "webchat"
+        adapter_missing_client = platform is not None and not has_client_getter
+        if error.code in ("host_account_offline", "host_platform_unavailable") or not connected:
+            sub_reason = "account_offline"
+            if is_webchat:
+                hint = "请先确认 AstrBot 内置 WebChat（ChatUI）已就绪，并在 ChatUI 中发送任意一条消息以建立会话。"
+            elif adapter_missing_client:
+                hint = (
+                    "当前平台适配器未提供标准 get_client() 连接接口或尚未就绪；"
+                    "请确认对应消息平台适配器已启动并在线，再给机器人发送任意一条私聊消息以建立会话。"
+                )
+            else:
+                hint = "请先确认对应消息平台适配器已启动并在线，并给机器人发送任意一条私聊消息以建立会话。"
+        else:
+            sub_reason = "no_message_yet"
+            if is_webchat:
+                hint = "内置 WebChat 已在线，但尚未建立对话上下文；请先在 ChatUI 中发送任意一条消息以建立会话。"
+            else:
+                hint = "账号已在线，但尚未建立私聊会话上下文；请先给机器人发送任意一条私聊消息以建立会话。"
+        return {
+            "sub_reason": sub_reason,
+            "adapter_missing_client": adapter_missing_client,
+            "hint": hint,
+        }
+
+    def _synthetic_system_context(self, session, binding: dict, target=None):
+        """Build a ScopeKind.SYSTEM management context for installation/role setup reads and writes."""
+        runtime = getattr(self.controller, "runtime", None) or getattr(
+            getattr(session, "application", None), "runtime", None
+        )
+        if runtime is None:
+            raise TaskError("staging_not_initialized", "initialize the selected V2 role first")
+        installation_id = runtime.installation_id
+        bot_id = getattr(target, "bot_id", None) or (binding.get("bot_id") if isinstance(binding, dict) else None)
+        role_id = (binding.get("role_id") if isinstance(binding, dict) else None) or ""
+        if not role_id and target is not None:
+            settings = getattr(self.controller, "settings", None)
+            for persona in getattr(settings, "personas", ()) or ():
+                if persona.bot_id == target.bot_id:
+                    role_id = self._canonical_role(persona.role_id)
+                    break
+        if role_id:
+            role_id = self._canonical_role(role_id)
+        scope = ScopeRef(installation_id, "companion", ScopeKind.SYSTEM, "page.management", bot_id=bot_id)
+        role_binding = None
+        if role_id:
+            role_ref = SubjectRef(installation_id, SubjectKind.BOT, role_id)
+            role_binding = SimpleNamespace(role=role_ref, revision=0)
+        return SimpleNamespace(
+            scope=scope,
+            role_binding=role_binding,
+            key=digest(["setup-system-context.v1", scope.document(), role_id]),
+        )
+
+    @staticmethod
+    def _active_web_request():
+        """Return the active request proxy from setup_api or configuration_api, or None."""
+        from . import configuration_api as _cfg_api
+        for candidate in (request, getattr(_cfg_api, "request", None)):
+            if candidate is None:
+                continue
+            try:
+                _ = candidate.query
+            except RuntimeError:
+                continue
+            return candidate
+        return None
+
+    async def _setup_config_allows_system_fallback(self) -> bool:
+        """Return True when the current /setup/config request targets INSTALLATION-layer settings."""
+        action = _SETUP_CONFIG_ACTION.get()
+        active_req = self._active_web_request()
+        query = (getattr(active_req, "query", None) or {}) if active_req is not None else {}
+        if action == "status" or (action is None and query.get("sections")):
+            raw_sections = query.get("sections", "") or ""
+            if not raw_sections:
+                return True
+            wanted = [part.strip() for part in raw_sections.split(",") if part.strip()]
+            return any(name in INSTALLATION_SETUP_CONFIG_SECTIONS for name in wanted)
+        if action == "configure" or action is None:
+            body_fn = getattr(active_req, "body", None) if active_req is not None else None
+            if callable(body_fn):
+                try:
+                    raw = await body_fn()
+                except Exception:
+                    raw = b""
+                if raw:
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (ValueError, UnicodeError):
+                        return False
+                    if isinstance(parsed, dict) and "section" in parsed:
+                        return parsed["section"] in INSTALLATION_SETUP_CONFIG_SECTIONS
+                    return False
+        # Default GET without explicit sections query includes installation-layer proactive.contact.
+        return action != "configure"
+
+    async def _setup_context_with_target(self, *, allow_system_fallback: bool = False):
         binding = await asyncio.to_thread(self._binding)
         if not binding.get("bound") or binding.get("pending"):
             code = binding.get("error") if type(binding.get("error")) is str else None
@@ -1680,7 +2578,20 @@ class SetupWebAPI:
             if (target.platform_id, target.account_id, target.participant_id) != (
                     binding.get("platform_id"), binding.get("account_id"), binding.get("participant_id")):
                 raise TaskError("setup_binding_confirmation_required", "the confirmed administrator private window changed")
-            context, instruction = await session.synchronize(target)
+            try:
+                context, instruction = await session.synchronize(target)
+            except TaskError as error:
+                if error.code in ("host_context_unavailable", "host_account_offline", "host_platform_unavailable"):
+                    diagnosis = self._diagnose_context_unavailable(target, error)
+                    if allow_system_fallback:
+                        logger.info(
+                            "[CompanionV2] 引导安装/角色级配置降级使用 ScopeKind.SYSTEM 上下文 code=%s sub_reason=%s",
+                            error.code, diagnosis["sub_reason"],
+                        )
+                        return session, self._synthetic_system_context(session, binding, target), "", target
+                    _SETUP_CONTEXT_DIAGNOSIS.set(diagnosis)
+                    raise TaskError(error.code, str(error), details=diagnosis) from error
+                raise
             current = await asyncio.to_thread(self._binding)
             if (not current.get("bound") or current.get("pending")
                     or (target.platform_id, target.account_id, target.participant_id) != (
@@ -1701,9 +2612,21 @@ class SetupWebAPI:
             instruction = await session.bridge.verify_role(context.scope, context.role_binding)
             return session, context, instruction, None
 
-    async def _setup_context(self):
-        session, context, instruction, _target = await self._setup_context_with_target()
+    async def _setup_context(self, *, allow_system_fallback: bool = False):
+        session, context, instruction, _target = await self._setup_context_with_target(
+            allow_system_fallback=allow_system_fallback
+        )
         return session, context, instruction
+
+    async def _setup_config_context(self):
+        try:
+            return await self._setup_context(allow_system_fallback=False)
+        except TaskError as error:
+            if error.code not in ("host_context_unavailable", "host_account_offline", "host_platform_unavailable"):
+                raise
+            if not await self._setup_config_allows_system_fallback():
+                raise
+            return await self._setup_context(allow_system_fallback=True)
 
     async def _recipient_document(self):
         resolver = getattr(self.controller, "proactive_diagnostic_targets", None)
@@ -1845,7 +2768,7 @@ class SetupWebAPI:
     async def model_tasks(self):
         try:
             username = self._admin()
-            _session, context, _instruction = await self._setup_context()
+            _session, context, _instruction = await self._setup_context(allow_system_fallback=True)
 
             def read_model_tasks():
                 from companion_v2.model_gateway.management import ModelManagement
@@ -1858,7 +2781,7 @@ class SetupWebAPI:
 
             return self._response(Outcome.success(await asyncio.to_thread(read_model_tasks)))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_model_routes_unavailable", "the setup role's model routes could not be read")
 
@@ -1866,7 +2789,7 @@ class SetupWebAPI:
         try:
             username = self._admin()
             data = await self._body({"kind", "operation_key", "edit_token", "changes", "reset"}, optional={"section"})
-            _session, context, _instruction = await self._setup_context()
+            _session, context, _instruction = await self._setup_context(allow_system_fallback=True)
 
             def save_model_task():
                 from companion_v2.model_gateway.management import ModelManagement
@@ -1876,26 +2799,77 @@ class SetupWebAPI:
             saved = await asyncio.to_thread(save_model_task)
             return self._response(Outcome.success(saved))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_model_routes_invalid", "check the selected task, providers and edit token")
+
+    @staticmethod
+    def _profile_documents(session, context, operator):
+        from companion_v2.configuration.management import RoleProfileManagement, RelationshipProfileManagement
+
+        return {
+            "role_profile": require(RoleProfileManagement(session.application, context).status(operator)),
+            "relationship_profile": require(RelationshipProfileManagement(session.application, context).status(operator)),
+        }
+
+    def _offline_profile(self, username, binding, error):
+        """Only the confirmed private window may expose a saved profile while disconnected."""
+        controller = self.controller
+        session = controller.session or controller.last_session
+        runtime = controller.runtime
+        role = self._canonical_role(binding.get("role_id"))
+        if (not binding.get("bound") or not binding.get("confirmed") or binding.get("pending")
+                or not role or binding.get("participant_id") in (None, "", "*")
+                or session is None or runtime is None or controller.authority is None
+                or controller.settings is None or binding != self._binding()):
+            raise error
+        route = (binding.get("platform_id"), binding.get("account_id"), binding["participant_id"])
+        target = next((item for item in controller.settings.targets
+                       if item.route_key == route and item.bot_id == binding.get("bot_id")), None)
+        if target is None:
+            raise error
+
+        with runtime.read_snapshot():
+            try:
+                context = controller.authority.context(target.target_id, role, read_only=True)
+            except TaskError:
+                raise error from None
+            scope = context.scope
+            if (scope.kind is not ScopeKind.PRIVATE or scope.bot_id != target.bot_id
+                    or (scope.platform, scope.account_id, scope.native_scope_id) != route
+                    or self._canonical_role(self._context_role(context)) != role):
+                raise error
+            operator = dashboard_operator(runtime, username, at=controller.now(), allow_binding=False)
+            documents = self._profile_documents(session, context, operator)
+        if binding != self._binding() or session is not (controller.session or controller.last_session):
+            raise TaskError("setup_binding_confirmation_required", "the private window changed during setup")
+        if not (self._profile_has_content(documents["role_profile"]["settings"], "knowledge")
+                or self._profile_has_content(documents["relationship_profile"]["settings"], "relationships")):
+            raise error
+        for document in documents.values():
+            document.pop("edit_token", None)
+        return {**documents, "read_only": True, "offline_reason": error.code}
 
     async def profile(self):
         try:
             username = self._admin()
-            session, context, _instruction = await self._setup_context()
+            binding = await asyncio.to_thread(self._binding)
+            try:
+                session, context, _instruction = await self._setup_context()
+            except TaskError as error:
+                if (not getattr(self.controller, "_multi_host", False)
+                        or error.code not in ("host_account_offline", "host_platform_unavailable")):
+                    raise
+                saved = await asyncio.to_thread(self._offline_profile, username, binding, error)
+                return self._response(Outcome.success(saved))
 
             def read_profile():
-                from companion_v2.configuration.management import RoleProfileManagement, RelationshipProfileManagement
                 operator = self._operator(self.controller, username)
-                return {
-                    "role_profile": require(RoleProfileManagement(session.application, context).status(operator)),
-                    "relationship_profile": require(RelationshipProfileManagement(session.application, context).status(operator)),
-                }
+                return self._profile_documents(session, context, operator)
 
             return self._response(Outcome.success(await asyncio.to_thread(read_profile)))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_profile_unavailable", "the selected role and private relationship profiles could not be read")
 
@@ -1906,7 +2880,7 @@ class SetupWebAPI:
             from .persona_workshop_api import PersonaWorkshopWebAPI
             return await PersonaWorkshopWebAPI(view).profile_draft()
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
 
     async def save_profile(self):
         try:
@@ -1934,7 +2908,7 @@ class SetupWebAPI:
                 saved = await asyncio.to_thread(write_profile)
             return self._response(Outcome.success(saved))
         except TaskError as error:
-            return self._error(error.code, str(error))
+            return self._error(error.code, str(error), details=error.details or None)
         except (ValueError, TypeError, KeyError, OSError, UnicodeError):
             return self._error("setup_profile_invalid", "review the draft fields and save with the current profile version")
 
@@ -1985,6 +2959,9 @@ class SetupWebAPI:
                                     "the proactive test already started; its result cannot be replayed")
                 if any(step not in saved["completed"] + saved["skipped"] for step in SETUP_STEPS):
                     raise TaskError("setup_steps_incomplete", "complete the guided setup steps first")
+                for step in ("knowledge", "relationships"):
+                    if step in saved["completed"]:
+                        await self._verify_profile_step(username, step)
                 active = await self.controller.start()
                 if active.failure is not None:
                     raise TaskError(active.failure.code, active.failure.reason)
@@ -2099,16 +3076,30 @@ class SetupWebAPI:
                         if reality is None:
                             raise TaskError("reality_location_unavailable",
                                             "the Reality mobile location service is not active")
-                        _row, _batch, _event, receipt = schedule.diagnostic_receipt(
-                            context, purpose, "reality_location_event", now)
+                        _row, _batch, _event, receipt = await self._retry_diagnostic_foreground(
+                            session,
+                            purpose=purpose,
+                            variant=variant,
+                            fetch=lambda current_now: asyncio.to_thread(
+                                schedule.diagnostic_receipt, context, purpose, "reality_location_event", current_now
+                            ),
+                        )
                         candidate = await reality.v2_api().mobile_location_diagnostic_candidate(
                             context.scope.native_scope_id, test_id=attempt_id, diagnostic_origin=receipt)
                         if not candidate.get("accepted"):
                             code = candidate.get("reason") or "contact_diagnostic_source_required"
                             raise TaskError(code, "the current authorized mobile location is unavailable")
                     else:
-                        candidate = (await producer(context, purpose, at=now, test_id=attempt_id, variant=variant)
-                                     if variant is not None else await producer(context, purpose, at=now, test_id=attempt_id))
+                        candidate = await self._retry_diagnostic_foreground(
+                            session,
+                            purpose=purpose,
+                            variant=variant,
+                            fetch=lambda current_now: (
+                                producer(context, purpose, at=current_now, test_id=attempt_id, variant=variant)
+                                if variant is not None
+                                else producer(context, purpose, at=current_now, test_id=attempt_id)
+                            ),
+                        )
                 except DiagnosticSourceError as error:
                     stages = [{"stage": name, "state": "passed"} for name in
                         ("authorization", "binding", "runtime", "settings", "purpose")]
@@ -2302,6 +3293,26 @@ class SetupWebAPI:
                     data.get("purpose") if "data" in locals() and isinstance(data, dict) else None,
                     None, "execution", "proactive_test_failed", f"{type(error).__name__}: {error}")))
 
+    async def _retry_diagnostic_foreground(self, session, *, purpose, variant, fetch):
+        """Wait briefly for a transient in-flight private reply to settle before failing."""
+        attempts = max(1, int(_DIAGNOSTIC_FOREGROUND_RETRY_ATTEMPTS))
+        for attempt_no in range(attempts):
+            current_now = session.application.now()
+            try:
+                return await fetch(current_now)
+            except TaskError as error:
+                if error.code not in _TRANSIENT_DIAGNOSTIC_ORIGIN_CODES or attempt_no == attempts - 1:
+                    raise
+                active_session = self.controller.session
+                if active_session is None or active_session.application.state != "running":
+                    raise
+                if attempt_no % 5 == 0:
+                    logger.info(
+                        "[CompanionV2] 主动诊断等待当前私聊轮次完成 purpose=%s variant=%s attempt=%s/%s",
+                        purpose, variant or "-", attempt_no + 1, attempts,
+                    )
+                await asyncio.sleep(_DIAGNOSTIC_FOREGROUND_RETRY_DELAY_SECONDS)
+
     @staticmethod
     def _diagnostic_delivery_targets(session, context, task_id):
         getter = getattr(session.application.proactive, "_delivery_rows", None)
@@ -2423,18 +3434,27 @@ class SetupWebAPI:
                 manager = ContactManagement(app, context)
                 current = require(manager.status(operator))
                 enabled_before = current["settings"]["enabled"]
-                self._call_progress_sync(
-                    self.progress.record_test_contact_permission,
+                self.progress.record_test_contact_permission(
                     attempt_id=attempt_id, enabled_before=enabled_before,
                 )
                 if not enabled_before:
-                    require(manager.configure(operator, {
-                        "operation_key": "setup-test-" + attempt_id,
-                        "edit_token": current["edit_token"],
-                        "changes": {"enabled": True},
-                    }))
-                self._call_progress_sync(
-                    self.progress.record_proactive_test_progress,
+                    if _has_private_window_enabled_override(app, context):
+                        with app.runtime.transaction():
+                            manager._authorize(operator)
+                            app.require_running()
+                            require(app.tasks.check_generation())
+                            op_id = "contact-config:" + digest(
+                                [operator.subject, context.key, "setup-test-" + attempt_id]
+                            )
+                            manager._grants(True, op_id)
+                        app.notify()
+                    else:
+                        require(manager.configure(operator, {
+                            "operation_key": "setup-test-" + attempt_id,
+                            "edit_token": current["edit_token"],
+                            "changes": {"enabled": True},
+                        }))
+                self.progress.record_proactive_test_progress(
                     attempt_id=attempt_id, stages=stages,
                 )
 
@@ -2448,10 +3468,10 @@ class SetupWebAPI:
             try:
                 # The guide asks the administrator to send one private message
                 # immediately before this test.  The new turn can still be
-                # completing when the button is pressed; _origin then correctly
-                # reports contact_conversation_changed.  That is a transient
-                # race, not an unusable test opportunity: wait briefly for the
-                # current turn to settle and retry the same real producer.
+                # completing when the button is pressed; diagnostic origin
+                # resolution then reports contact_foreground_reply_in_flight.
+                # That is a transient race, not an unusable test opportunity:
+                # wait briefly for the current turn to settle and retry.
                 candidate = None
                 for attempt_no in range(30):
                     now = self.controller.now()
@@ -2465,7 +3485,7 @@ class SetupWebAPI:
                             candidate = await synthetic(context, "chat", at=now, test_id=attempt_id,
                                                         role_instruction=instruction)
                             break
-                        if error.code != "contact_conversation_changed" or attempt_no == 29:
+                        if error.code not in _TRANSIENT_DIAGNOSTIC_ORIGIN_CODES or attempt_no == 29:
                             raise
                         if attempt_no % 5 == 0:
                             logger.info(
@@ -2475,7 +3495,6 @@ class SetupWebAPI:
             except TaskError:
                 stages.append({"stage": "trusted_candidate", "state": "failed"})
                 await asyncio.to_thread(
-                    self._call_progress_sync,
                     self.progress.record_proactive_test_progress,
                     attempt_id=attempt_id, stages=stages,
                 )
@@ -2490,7 +3509,6 @@ class SetupWebAPI:
                            {"stage": "receipt", "state": "pending"}))
             task_id = app.proactive.task_id(context, opportunity, administrator_test=True)
             await asyncio.to_thread(
-                self._call_progress_sync,
                 self.progress.record_proactive_test_progress,
                 attempt_id=attempt_id, route=route, stages=stages, task_id=task_id,
             )
@@ -2506,8 +3524,7 @@ class SetupWebAPI:
 
                 def finish_admission_failed():
                     self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="failed",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code=result.failure.code,
@@ -2522,8 +3539,7 @@ class SetupWebAPI:
 
                 def finish_not_started():
                     self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="failed",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code="setup_contact_not_started",
@@ -2536,7 +3552,7 @@ class SetupWebAPI:
             last_progress = None
             while asyncio.get_running_loop().time() < deadline:
                 def poll_step_sync():
-                    receipt = self._call_progress_sync(self.progress.read)["proactive_test"]
+                    receipt = self.progress.read()["proactive_test"]
                     if not receipt or receipt["attempt_id"] != attempt_id or receipt["state"] != "started":
                         return None, None
                     return receipt, require(app.proactive.observe(context, task.task_id))
@@ -2564,8 +3580,7 @@ class SetupWebAPI:
                         stage_state("delivery", "skipped")
                         stage_state("receipt", "skipped")
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="unknown" if generation == "uncertain" else "failed",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="setup_contact_generation_failed", report=report(),
@@ -2577,7 +3592,6 @@ class SetupWebAPI:
                                   for item in stages), delivery, observed.get("receipt_ref"))
                 if progress != last_progress:
                     await asyncio.to_thread(
-                        self._call_progress_sync,
                         self.progress.record_proactive_test_progress,
                         attempt_id=attempt_id, stages=stages, route=route,
                         task_id=task.task_id, delivery_state=delivery or "",
@@ -2590,8 +3604,7 @@ class SetupWebAPI:
 
                     def finish_delivered():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="delivered",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             report=report(delivery, observed.get("receipt_ref") or ""),
@@ -2607,8 +3620,7 @@ class SetupWebAPI:
 
                     def finish_not_delivered():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="failed",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="setup_contact_not_delivered", report=report(delivery or "skipped"),
@@ -2622,8 +3634,7 @@ class SetupWebAPI:
 
                     def finish_unknown():
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                        self._call_progress_sync(
-                            self.progress.finish_proactive_test,
+                        self.progress.finish_proactive_test(
                             outcome="unknown",
                             finished_at=datetime.now(timezone.utc).isoformat(),
                             error_code="delivery_result_unknown",
@@ -2638,8 +3649,7 @@ class SetupWebAPI:
 
             def finish_timeout():
                 self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                self._call_progress_sync(
-                    self.progress.finish_proactive_test,
+                self.progress.finish_proactive_test(
                     outcome="unknown",
                     finished_at=datetime.now(timezone.utc).isoformat(),
                     error_code="setup_contact_timeout",
@@ -2652,8 +3662,7 @@ class SetupWebAPI:
                 def finish_cancelled():
                     if app is not None and context is not None:
                         self._restore_test_contact_permission_with_context(username, attempt_id, app, context)
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome="unknown",
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code="setup_test_interrupted",
@@ -2678,8 +3687,7 @@ class SetupWebAPI:
                     for item in stages:
                         if item["state"] == "running":
                             item["state"] = "failed"
-                    self._call_progress_sync(
-                        self.progress.finish_proactive_test,
+                    self.progress.finish_proactive_test(
                         outcome=outcome,
                         finished_at=datetime.now(timezone.utc).isoformat(),
                         error_code=code, report=report(),
@@ -2690,14 +3698,13 @@ class SetupWebAPI:
             await asyncio.to_thread(finish_exception)
 
     async def _restore_test_contact_permission(self, username: str, attempt_id: str) -> None:
-        receipt = (await asyncio.to_thread(self._call_progress_sync, self.progress.read))["proactive_test"]
+        receipt = (await asyncio.to_thread(self.progress.read))["proactive_test"]
         if (not receipt or receipt["attempt_id"] != attempt_id
                 or "contact_enabled_before" not in receipt
                 or receipt.get("contact_permission_restored")):
             return
         if receipt["contact_enabled_before"]:
             await asyncio.to_thread(
-                self._call_progress_sync,
                 self.progress.mark_test_contact_permission_restored, attempt_id=attempt_id,
             )
             return
@@ -2713,7 +3720,7 @@ class SetupWebAPI:
 
     def _restore_test_contact_permission_with_context(self, username: str, attempt_id: str,
                                                       app, context) -> None:
-        receipt = self._call_progress_sync(self.progress.read)["proactive_test"]
+        receipt = self.progress.read()["proactive_test"]
         if (not receipt or receipt["attempt_id"] != attempt_id
                 or "contact_enabled_before" not in receipt
                 or receipt.get("contact_permission_restored")):
@@ -2721,17 +3728,47 @@ class SetupWebAPI:
         enabled_before = receipt["contact_enabled_before"]
         operator = dashboard_operator(self.controller.runtime, username, at=self.controller.now())
         manager = ContactManagement(app, context)
-        current = require(manager.status(operator))
+        require(manager.status(operator))
         # Restore the public switch independently from the administrator's
         # temporary grant, so the test can be repeated without hidden reauthorization.
         if not enabled_before:
-            data = {
-                "operation_key": "setup-test-restore-" + attempt_id,
-                "edit_token": current["edit_token"],
-                "changes": {"enabled": False},
-            }
-            if app.state == "running":
-                require(manager.configure(operator, data))
-            else:
-                require(manager.restore_temporary_disable(operator, data))
-        self._call_progress_sync(self.progress.mark_test_contact_permission_restored, attempt_id=attempt_id)
+            window_target = contact_target_for(context)
+            operation_id = "contact-config:" + digest(
+                [operator.subject, context.key, "setup-test-restore-" + attempt_id]
+            )
+            running = app.state == "running"
+            with app.runtime.transaction():
+                manager._authorize(operator)
+                if running:
+                    app.require_running()
+                    require(app.tasks.check_generation())
+                if _has_private_window_enabled_override(app, context):
+                    if running:
+                        manager._grants(False, operation_id)
+                else:
+                    snapshot = require(app.configuration.read(
+                        operator,
+                        target=window_target,
+                        group_id=CONTACT_GROUP,
+                        observed_at=app.now(),
+                    ))
+                    patch_receipt = require(app.configuration.patch(
+                        operator,
+                        target=window_target,
+                        group_id=CONTACT_GROUP,
+                        operation=OperationRef(
+                            operation_id,
+                            CONTACT_GROUP,
+                            window_target.authorization_scope,
+                            VersionRef(operation_id, 1),
+                            operation_id,
+                        ),
+                        expected_edit_token=snapshot.edit_token,
+                        changes={},
+                        reset_to_inherit=(CONTACT_GROUP + ".enabled",),
+                        observed_at=app.now(),
+                    ))
+                    if running and not patch_receipt.replayed:
+                        manager._grants(False, operation_id)
+            app.notify()
+        self.progress.mark_test_contact_permission_restored(attempt_id=attempt_id)

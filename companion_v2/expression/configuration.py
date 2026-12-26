@@ -13,11 +13,13 @@ single turn considers, which keeps the read per turn fixed.
 
 from dataclasses import dataclass
 import json
+import sqlite3
 
 from companion_v2.configuration.models import ApplyMode, ConfigLayer, ConfigTarget, ConfigurationError, encode
 from companion_v2.configuration.owners import SparseConfigurationOwner
 from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.foundation.refs import ScopeKind, SubjectKind
+from companion_v2.storage.read_cache import _TransientReadError, cached_read, transient_read_error
 
 
 GROUP = "expression.learning"
@@ -47,8 +49,9 @@ LIMITS = {
     "group_scan_interval_minutes": (5, 10080),
     "group_daily_batch_limit": (1, 50),
     "group_new_messages": (5, 80),
+    "demoted_release_hours": (1, 8760),
 }
-PROBABILITY_LIMITS = {"minimum_confidence": (0.0, 1.0)}
+PROBABILITY_LIMITS = {"minimum_confidence": (0.0, 1.0), "auto_adopt_min_confidence": (0.0, 1.0)}
 DEFAULTS = {
     "private_learning_enabled": True,
     "group_learning_enabled": False,
@@ -57,7 +60,8 @@ DEFAULTS = {
     "min_samples": 2,
     "group_min_samples": 20,
     "sample_chars": 300,
-    "active_signal_limit": 60,
+    "active_signal_limit": 200,
+    "auto_eviction_enabled": True,
     "rules_per_turn": 2,
     "minimum_confidence": 0.65,
     "payload_chars": 4000,
@@ -69,11 +73,16 @@ DEFAULTS = {
     "private_application_enabled": True,
     "group_application_enabled": True,
     "sample_review_enabled": False,
-    "style_review_enabled": True,
+    "style_review_enabled": False,
     "group_daily_batch_limit": 6,
     "group_new_messages": 20,
     "group_member_mode": "all",
     "group_member_ids": "",
+    "auto_adopt_enabled": False,
+    "auto_adopt_min_confidence": 0.85,
+    "demoted_release_hours": 120,
+    "mmr_diversity_enabled": True,
+    "top_level_text_only": True,
 }
 PRIVATE_DEFAULTS = {"private_learning_enabled": DEFAULTS["private_learning_enabled"]}
 GROUP_DEFAULTS = {"group_learning_enabled": DEFAULTS["group_learning_enabled"],
@@ -88,7 +97,8 @@ ROLE_SCOPE_DEFAULTS = {
 SCOPED_FIELDS = frozenset(("group_member_mode", "group_member_ids"))
 ROLE_DEFAULTS = {name: value for name, value in DEFAULTS.items() if name not in SCOPED_FIELDS}
 BOOLEAN_FIELDS = ("private_learning_enabled", "group_learning_enabled", "private_application_enabled",
-                  "group_application_enabled", "sample_review_enabled", "style_review_enabled")
+                  "group_application_enabled", "sample_review_enabled", "style_review_enabled",
+                  "auto_adopt_enabled", "auto_eviction_enabled", "mmr_diversity_enabled", "top_level_text_only")
 ROLE_BOOLEAN_FIELDS = tuple(name for name in BOOLEAN_FIELDS if name not in SCOPED_FIELDS)
 TEXT_FIELDS = {"learning_mode": 16}
 GROUP_TEXT_FIELDS = {"group_member_mode": 16, "group_member_ids": 4000}
@@ -310,27 +320,99 @@ def main_companion_subject(runtime, context):
 
 
 def _sole_private_participant(runtime, context):
-    """The role's only admitted private participant, or None when ambiguous."""
-    parameters = (context.role_binding.role.subject_id, context.scope.bot_id,
-                  context.scope.installation_id)
+    """The role's only admitted private participant, or None when ambiguous.
+
+    The four source tables are scanned once per role scope and the answer is
+    revision-cached: a transient read failure raises ``_TransientReadError`` from
+    the loader so nothing is cached, and fail-open returns None.
+
+    Two hot-path accelerations keep the per-turn read bounded: legacy scan tables
+    whose rows are already deduplicated are skipped outright, and
+    ``conversation_contexts`` pushes the private-scope predicate down onto its
+    indexed ``scope_kind`` column instead of evaluating JSON on every row.
+    """
+    from companion_v2.storage.native_dedup import has_unhashed_context_rows
+
+    role_subject = context.role_binding.role.subject_id
+    bot_id = context.scope.bot_id
+    installation_id = context.scope.installation_id
+    parameters = (role_subject, bot_id, installation_id)
     filter_sql = """json_extract(context_json, '$.role_binding.role.subject_id') = ?
         AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
         AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
         AND json_extract(context_json, '$.audience.scope.kind') = 'private'
         AND json_extract(context_json, '$.actor.subject.subject_id') IS NOT NULL"""
-    subjects = set()
-    for table in ("conversation_batches", "conversation_native_turns",
-                  "conversation_native_observations", "conversation_contexts"):
+    contexts_sql = """SELECT DISTINCT json_extract(context_json, '$.actor.subject.subject_id') AS subject
+        FROM conversation_contexts
+        WHERE json_extract(context_json, '$.role_binding.role.subject_id') = ?
+          AND json_extract(context_json, '$.role_binding.scope.bot_id') = ?
+          AND json_extract(context_json, '$.role_binding.scope.installation_id') = ?
+          AND scope_kind IN ('private', '')
+          AND (scope_kind = 'private' OR json_extract(context_json, '$.audience.scope.kind') = 'private')
+          AND json_extract(context_json, '$.actor.subject.subject_id') IS NOT NULL
+        LIMIT 64"""
+    tables = frozenset((
+        "conversation_batches",
+        "conversation_native_turns",
+        "conversation_native_observations",
+        "conversation_contexts",
+    ))
+    cache_key = ("expression.sole_private_participant", role_subject, bot_id, installation_id)
+
+    def load():
+        subjects = set()
         try:
             rows = runtime.read_all(f"""SELECT DISTINCT json_extract(context_json,
-                '$.actor.subject.subject_id') AS subject FROM {table}
+                '$.actor.subject.subject_id') AS subject FROM conversation_batches
                 WHERE {filter_sql} LIMIT 64""", parameters)
-        except Exception:
-            continue
-        subjects.update(row["subject"] for row in rows if row["subject"])
-        if len(subjects) > 1:
-            return None
-    return next(iter(subjects)) if len(subjects) == 1 else None
+            subjects.update(row["subject"] for row in rows if row["subject"])
+            if len(subjects) > 1:
+                return None
+        except _TransientReadError:
+            raise
+        except Exception as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                raise transient from error
+        can_probe_unhashed = (
+            isinstance(runtime, sqlite3.Connection)
+            or callable(getattr(runtime, "read_one", None))
+        )
+        for table in ("conversation_native_turns", "conversation_native_observations"):
+            try:
+                if can_probe_unhashed and not has_unhashed_context_rows(
+                        runtime, table, raise_on_transient=True):
+                    continue
+                rows = runtime.read_all(f"""SELECT DISTINCT json_extract(context_json,
+                    '$.actor.subject.subject_id') AS subject FROM {table}
+                    WHERE {filter_sql} LIMIT 64""", parameters)
+            except _TransientReadError:
+                raise
+            except Exception as error:
+                transient = transient_read_error(error)
+                if transient is not None:
+                    raise transient from error
+                continue
+            subjects.update(row["subject"] for row in rows if row["subject"])
+            if len(subjects) > 1:
+                return None
+        try:
+            rows = runtime.read_all(contexts_sql, parameters)
+            subjects.update(row["subject"] for row in rows if row["subject"])
+            if len(subjects) > 1:
+                return None
+        except _TransientReadError:
+            raise
+        except Exception as error:
+            transient = transient_read_error(error)
+            if transient is not None:
+                raise transient from error
+        return next(iter(subjects)) if len(subjects) == 1 else None
+
+    try:
+        return cached_read(runtime, cache_key, tables, load)
+    except _TransientReadError:
+        return None
 
 
 def resolve_role_source_gate(runtime, context):
@@ -396,12 +478,18 @@ class ExpressionLearningSettings:
     private_application_enabled: bool = True
     group_application_enabled: bool = True
     sample_review_enabled: bool = False
-    style_review_enabled: bool = True
+    style_review_enabled: bool = False
     group_daily_batch_limit: int = 6
     group_new_messages: int = 20
     group_member_mode: str = "all"
     group_member_ids: str = ""
     minimum_confidence: float = 0.65
+    auto_adopt_enabled: bool = False
+    auto_adopt_min_confidence: float = 0.85
+    auto_eviction_enabled: bool = True
+    demoted_release_hours: int = 120
+    mmr_diversity_enabled: bool = True
+    top_level_text_only: bool = True
 
     def __post_init__(self):
         if any(type(getattr(self, name)) is not bool for name in BOOLEAN_FIELDS):
@@ -417,9 +505,11 @@ class ExpressionLearningSettings:
             if type(value) is not int or not minimum <= value <= maximum:
                 raise ConfigurationError("expression_settings_invalid",
                                          f"{name} is outside its registered range")
-        if type(self.minimum_confidence) not in (int, float) or not 0 <= self.minimum_confidence <= 1:
-            raise ConfigurationError("expression_settings_invalid",
-                                     "minimum_confidence must be between 0 and 1")
+        for name, (minimum, maximum) in PROBABILITY_LIMITS.items():
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not minimum <= value <= maximum:
+                raise ConfigurationError("expression_settings_invalid",
+                                         f"{name} must be between {minimum} and {maximum}")
         if self.sample_limit < max(self.min_samples, self.group_min_samples):
             raise ConfigurationError("expression_settings_invalid",
                                      "the sample batch cannot be smaller than either scope's minimum sample count")

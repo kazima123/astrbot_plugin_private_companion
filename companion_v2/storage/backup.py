@@ -65,8 +65,10 @@ backup page — never applied without a visible warning.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -101,6 +103,60 @@ MAX_PATH_LENGTH = 512
 MAX_BUNDLE_BYTES = 64 * 1024 * 1024 * 1024
 STAGING_MARGIN_BYTES = 16 * 1024 * 1024
 STALE_TEMPORARY_SECONDS = 3600.0
+WIN_MAX_PATH = 260
+WIN_LONG_PATH_WARNING_THRESHOLD = 240
+SCRATCH_TEMP_PREFIX = ".bk-"
+
+
+def normalize_windows_long_path(path: Path | str, *, force_windows: bool | None = None) -> Path:
+    """Apply Windows ``\\\\?\\`` extended-length prefix so >260-char backup paths succeed (#1283)."""
+    is_win = (os.name == "nt") if force_windows is None else bool(force_windows)
+    target = Path(path)
+    if not is_win:
+        return target
+    raw = str(target)
+    if raw.startswith("\\\\?\\") or raw.startswith("\\\\.\\"):
+        return target
+    resolved = os.path.abspath(raw)
+    if resolved.startswith("\\\\?\\"):
+        return Path(resolved)
+    if resolved.startswith("\\\\"):
+        return Path("\\\\?\\UNC\\" + resolved[2:])
+    if len(resolved) >= 2 and resolved[1] == ":":
+        return Path("\\\\?\\" + resolved)
+    return Path(resolved)
+
+
+def _io_path(path: Path | str) -> Path:
+    target = Path(path)
+    if os.name == "nt":
+        resolved = os.path.abspath(str(target))
+        if len(resolved) >= WIN_LONG_PATH_WARNING_THRESHOLD:
+            return normalize_windows_long_path(resolved)
+    return target
+
+
+def _is_path_too_long_error(error: OSError, *, path: Path | str | None = None) -> bool:
+    winerror = getattr(error, "winerror", None)
+    if winerror == 206:  # ERROR_FILENAME_EXCED_RANGE
+        return True
+    if error.errno in (errno.ENAMETOOLONG,):
+        return True
+    candidate = str(path or getattr(error, "filename", "") or "")
+    if winerror == 3 and len(candidate) >= WIN_LONG_PATH_WARNING_THRESHOLD:
+        return True
+    return False
+
+
+def _format_backup_os_error(error: OSError, *, path: Path | str | None = None) -> str:
+    candidate = str(path or getattr(error, "filename", "") or "")
+    if _is_path_too_long_error(error, path=candidate):
+        length = len(candidate)
+        return (
+            f"backup path exceeds Windows MAX_PATH ({WIN_MAX_PATH} chars, path_len={length}): "
+            f"{candidate}; enable Windows LongPathsEnabled or configure a shorter backup directory"
+        )
+    return str(error)
 
 # A manifest belongs to one policy revision. Restore only prunes the roots the
 # snapshot itself declared, so a snapshot taken before a new top-level store was
@@ -210,7 +266,7 @@ class _Journal:
 def _is_link(path: Path) -> bool:
     """True for symlinks and Windows reparse points (junctions, mount points)."""
     try:
-        info = os.lstat(path)
+        info = os.lstat(_io_path(path))
     except OSError:
         return False
     if stat.S_ISLNK(info.st_mode):
@@ -221,7 +277,7 @@ def _is_link(path: Path) -> bool:
 
 def _sha256(path: Path) -> str:
     accumulator = hashlib.sha256()
-    with path.open("rb") as handle:
+    with _io_path(path).open("rb") as handle:
         for block in iter(lambda: handle.read(1024 * 1024), b""):
             accumulator.update(block)
     return accumulator.hexdigest()
@@ -280,7 +336,7 @@ def _remove_tree(path: Path) -> None:
     link. Best effort: a read-only entry is retried once, a failure is not fatal for
     scratch cleanup.
     """
-    target = Path(path)
+    target = _io_path(path)
     if _is_link(target) or target.is_file():
         for _attempt in range(2):
             try:
@@ -314,9 +370,9 @@ def _remove_tree(path: Path) -> None:
 
 def _write_json_atomic(path: Path, document: dict) -> None:
     """Publish a JSON document with one atomic replace, never half-written."""
-    target = Path(path)
+    target = _io_path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name("." + target.name + "." + uuid4().hex + ".tmp")
+    temporary = target.with_name("." + target.name + "." + uuid4().hex[:12] + ".tmp")
     try:
         with temporary.open("w", encoding="utf-8", newline="\n") as handle:
             json.dump(document, handle, ensure_ascii=False, sort_keys=True, indent=2)
@@ -331,7 +387,7 @@ def _write_json_atomic(path: Path, document: dict) -> None:
 def _copy_verified(source: Path, destination: Path, *, expected_bytes: int | None = None,
                    expected_hash: str | None = None) -> int:
     """Copy one file and prove the copy matches before anybody trusts it."""
-    source, destination = Path(source), Path(destination)
+    source, destination = _io_path(source), _io_path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     digest_value = hashlib.sha256()
     written = 0
@@ -366,7 +422,22 @@ def _readonly_connection(path: Path) -> sqlite3.Connection:
     inspection never mutates a bundle, a staged copy or the restored installation.
     """
     from .sqlite_path import readonly_uri
-    return sqlite3.connect(readonly_uri(path) + "&immutable=1", uri=True, timeout=10.0)
+    try:
+        return sqlite3.connect(readonly_uri(path) + "&immutable=1", uri=True, timeout=10.0)
+    except sqlite3.OperationalError:
+        if os.name != "nt":
+            raise
+        io_target = _io_path(path)
+        if not str(io_target).startswith("\\\\?\\") or not io_target.is_file():
+            raise
+        # SQLite's Windows file: URI parser rejects \\?\ and fails on >260-char paths when LongPathsEnabled=0.
+        conn = sqlite3.connect(str(io_target), timeout=10.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except Exception:
+            conn.close()
+            raise
+        return conn
 
 
 def _live_connection(path: Path) -> sqlite3.Connection:
@@ -377,7 +448,21 @@ def _live_connection(path: Path) -> sqlite3.Connection:
     read-only open and accepts the empty ``-wal``/``-shm`` sidecars SQLite creates.
     """
     from .sqlite_path import readonly_uri
-    return sqlite3.connect(readonly_uri(path), uri=True, timeout=10.0)
+    try:
+        return sqlite3.connect(readonly_uri(path), uri=True, timeout=10.0)
+    except sqlite3.OperationalError:
+        if os.name != "nt":
+            raise
+        io_target = _io_path(path)
+        if not str(io_target).startswith("\\\\?\\") or not io_target.is_file():
+            raise
+        conn = sqlite3.connect(str(io_target), timeout=10.0)
+        try:
+            conn.execute("PRAGMA query_only = ON")
+        except Exception:
+            conn.close()
+            raise
+        return conn
 
 
 def _read_metadata(connection: sqlite3.Connection) -> dict:
@@ -413,8 +498,12 @@ def _database_details(path: Path, *, installation_id: str | None = None,
             if schema_version is not None and metadata["schema_version"] != schema_version:
                 raise BackupError("backup_snapshot_schema_mismatch",
                                   "the snapshot schema revision differs from this data root")
-        if foreign_keys and connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
-            raise BackupError("backup_snapshot_broken_references", "the snapshot contains broken references")
+        if foreign_keys:
+            violations = Counter(row[0] for row in connection.execute("PRAGMA foreign_key_check"))
+            if violations:
+                detail = ", ".join(f"{table[:80]}={count}" for table, count in violations.most_common(6))
+                raise BackupError("backup_snapshot_broken_references",
+                                  f"the snapshot contains {violations.total()} broken references ({detail})")
         table_count = connection.execute(
             "SELECT COUNT(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
         ).fetchone()["n"]
@@ -544,14 +633,15 @@ def _verify_payload(payload_root: Path, artifacts: tuple[dict, ...] | list[dict]
                     *, installation_id: str | None = None, schema_version: str | None = None) -> dict:
     """Prove every artifact byte exists, matches and, for databases, opens cleanly."""
     payload_root = Path(payload_root)
-    if _is_link(payload_root) or not payload_root.is_dir():
+    io_root = _io_path(payload_root)
+    if _is_link(io_root) or not io_root.is_dir():
         raise BackupError("backup_snapshot_missing", "the snapshot payload is missing")
     expected = set()
     byte_size = 0
     for item in artifacts:
         relative = item["path"]
         expected.add(relative)
-        target = payload_root.joinpath(*_parts(relative))
+        target = _io_path(payload_root.joinpath(*_parts(relative)))
         if _is_link(target):
             raise BackupError("backup_snapshot_incomplete", "the snapshot payload contains a link")
         if not target.is_file():
@@ -575,14 +665,15 @@ def _verify_payload(payload_root: Path, artifacts: tuple[dict, ...] | list[dict]
                     raise BackupError("backup_snapshot_incomplete",
                                       "the main database identity does not match the manifest")
         byte_size += size
-    for current, directories, files in os.walk(payload_root, followlinks=False):
+    walk_root = normalize_windows_long_path(payload_root) if os.name == "nt" else payload_root
+    for current, directories, files in os.walk(walk_root, followlinks=False):
         current_path = Path(current)
         for name in directories:
             if _is_link(current_path / name):
                 raise BackupError("backup_snapshot_incomplete", "the snapshot payload contains a link")
         for name in files:
             candidate = current_path / name
-            relative = candidate.relative_to(payload_root).as_posix()
+            relative = candidate.relative_to(walk_root).as_posix()
             if _is_link(candidate):
                 raise BackupError("backup_snapshot_incomplete", "the snapshot payload contains a link")
             if relative not in expected:
@@ -594,6 +685,7 @@ def _verify_payload(payload_root: Path, artifacts: tuple[dict, ...] | list[dict]
 def _read_snapshot_manifest(directory: Path, snapshot_id: str) -> dict:
     """Read one sidecar and prove it describes the snapshot that was asked for."""
     sidecar, _bundle, _payload = _snapshot_paths(directory, snapshot_id)
+    sidecar = _io_path(sidecar)
     if _is_link(sidecar):
         raise BackupError("backup_snapshot_unreadable", "the snapshot manifest is a link")
     if not sidecar.is_file():
@@ -618,7 +710,8 @@ def _verify_bundle(document: dict, *, directory: Path, installation_id: str,
     if document.get("content_hash") != _canonical_hash(document, artifacts):
         raise BackupError("backup_snapshot_changed", "the snapshot manifest no longer matches its digest")
     _sidecar, bundle, payload = _snapshot_paths(directory, document["snapshot_id"])
-    if _is_link(bundle) or not bundle.is_dir():
+    io_bundle = _io_path(bundle)
+    if _is_link(io_bundle) or not io_bundle.is_dir():
         raise BackupError("backup_snapshot_missing", "the snapshot bundle is missing")
     verified = _verify_payload(payload, artifacts, installation_id=installation_id,
                                schema_version=schema_version)
@@ -641,7 +734,7 @@ def _verify_legacy(document: dict, *, directory: Path, installation_id: str,
     """Verify a v1 single-database snapshot: restorable, main database only."""
     snapshot_id = _valid_snapshot_id(document.get("snapshot_id"))
     _verify_identity(document, installation_id=installation_id, schema_version=schema_version)
-    path = _legacy_database_path(directory, snapshot_id)
+    path = _io_path(_legacy_database_path(directory, snapshot_id))
     if _is_link(path):
         raise BackupError("backup_snapshot_unreadable", "the snapshot database is a link")
     if not path.is_file():
@@ -673,10 +766,11 @@ def _bundle_complete(directory: Path, document: dict) -> bool:
     try:
         artifacts = _validated_artifacts(document)
         _sidecar, bundle, payload = _snapshot_paths(directory, document["snapshot_id"])
-        if _is_link(bundle) or not bundle.is_dir() or _is_link(payload) or not payload.is_dir():
+        io_bundle, io_payload = _io_path(bundle), _io_path(payload)
+        if _is_link(io_bundle) or not io_bundle.is_dir() or _is_link(io_payload) or not io_payload.is_dir():
             return False
         for item in artifacts:
-            target = payload.joinpath(*_parts(item["path"]))
+            target = _io_path(payload.joinpath(*_parts(item["path"])))
             if _is_link(target) or not target.is_file() or target.stat().st_size != item["bytes"]:
                 return False
     except (BackupError, OSError, KeyError, TypeError):
@@ -697,12 +791,13 @@ def _bundle_listable(directory: Path, document: dict) -> bool:
         _sidecar, bundle, payload = _snapshot_paths(directory, document["snapshot_id"])
     except (BackupError, KeyError, TypeError):
         return False
-    if _is_link(bundle) or not bundle.is_dir() or _is_link(payload) or not payload.is_dir():
+    io_bundle, io_payload = _io_path(bundle), _io_path(payload)
+    if _is_link(io_bundle) or not io_bundle.is_dir() or _is_link(io_payload) or not io_payload.is_dir():
         return False
     main_entry = next((item for item in artifacts if item["path"] == MAIN_DATABASE), None)
     if main_entry is None:
         return False
-    main = payload.joinpath(*_parts(MAIN_DATABASE))
+    main = _io_path(payload.joinpath(*_parts(MAIN_DATABASE)))
     try:
         return not _is_link(main) and main.is_file() and main.stat().st_size == main_entry["bytes"]
     except OSError:
@@ -712,7 +807,7 @@ def _bundle_listable(directory: Path, document: dict) -> bool:
 def _legacy_listable(directory: Path, document: dict) -> bool:
     """Cheap presence/size check for a v1 pair; the digest belongs to ``inspect``."""
     try:
-        path = _legacy_database_path(directory, document.get("snapshot_id"))
+        path = _io_path(_legacy_database_path(directory, document.get("snapshot_id")))
     except BackupError:
         return False
     if _is_link(path) or not path.is_file():
@@ -755,16 +850,18 @@ def _listing_problems(directory: Path) -> tuple[dict, ...]:
     listing stays cheap while a broken pair is still visible and repairable.
     """
     directory = Path(directory)
+    io_directory = _io_path(directory)
     try:
-        sidecars = sorted(directory.glob("companion-v2-*.json"))
+        sidecars = sorted(io_directory.glob("companion-v2-*.json"))
     except OSError:
         return ()
     problems: list[dict] = []
     for sidecar in sidecars:
-        if _is_link(sidecar):
+        io_sidecar = _io_path(sidecar)
+        if _is_link(io_sidecar):
             continue
         try:
-            document = json.loads(sidecar.read_text(encoding="utf-8"))
+            document = json.loads(io_sidecar.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             problems.append({"snapshot_id": "", "reason": "manifest_unreadable",
                              "sidecar": sidecar.name})
@@ -1001,8 +1098,13 @@ def _open_source_database(source: Path) -> sqlite3.Connection:
 def _snapshot_database(source: Path, target: Path, *,
                        connection: sqlite3.Connection | None = None) -> None:
     """Write one self-contained SQLite snapshot through the online backup API."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.unlink(missing_ok=True)
+    source = _io_path(source)
+    target = _io_path(target)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.unlink(missing_ok=True)
+    except OSError as error:
+        raise BackupError("backup_write_failed", _format_backup_os_error(error, path=target)) from error
     handle = None
     try:
         if connection is not None:
@@ -1025,7 +1127,10 @@ def _snapshot_database(source: Path, target: Path, *,
     except sqlite3.Error as error:
         if "not a database" in str(error).casefold():
             raise _NotSQLiteDatabase(str(error)) from error
-        raise BackupError("backup_write_failed", f"{source.name} could not be snapshotted") from error
+        detail = f"{source.name} could not be snapshotted ({error})"
+        if os.name == "nt" and len(str(target)) >= WIN_LONG_PATH_WARNING_THRESHOLD:
+            detail += f" [path_len={len(str(target))}, exceeds Windows MAX_PATH={WIN_MAX_PATH}]"
+        raise BackupError("backup_write_failed", detail) from error
     finally:
         if handle is not None:
             handle.close()
@@ -1110,8 +1215,9 @@ def _scan_installation(data_root: Path, *,
             # Derived state is deliberately left out; record it so the manifest
             # shows why the installation snapshot is not byte-for-byte the root.
             excluded.append({"path": name, "reason": "derived_search_index"})
+    walk_root = normalize_windows_long_path(root) if os.name == "nt" else root
     for name in OWNED_ROOT_DIRECTORIES:
-        base = root / name
+        base = walk_root / name
         if not base.exists() and not _is_link(base):
             continue
         if _is_link(base):
@@ -1122,7 +1228,7 @@ def _scan_installation(data_root: Path, *,
             current_path = Path(current)
             for directory_name in sorted(directories):
                 candidate = current_path / directory_name
-                relative = candidate.relative_to(root).as_posix()
+                relative = candidate.relative_to(walk_root).as_posix()
                 if directory_name.casefold() in EXCLUDED_DIRECTORY_NAMES:
                     # Transient/cache subtrees are skipped as a whole, never walked.
                     directories.remove(directory_name)
@@ -1132,7 +1238,7 @@ def _scan_installation(data_root: Path, *,
                     raise BackupError("backup_source_linked", f"the data root contains a link at {relative}")
             for file_name in sorted(files):
                 candidate = current_path / file_name
-                consider(candidate, candidate.relative_to(root).as_posix())
+                consider(candidate, candidate.relative_to(walk_root).as_posix())
     sources.sort(key=lambda item: item.relative)
     excluded.sort(key=lambda item: item["path"])
     return tuple(sources), tuple(excluded)
@@ -1188,7 +1294,8 @@ def _sweep_stale_scratch(directory: Path) -> None:
         return
     for entry in entries:
         name = entry.name
-        if not (name.startswith(".companion-v2-") or name.startswith("companion-v2-")):
+        if not (name.startswith(".companion-v2-") or name.startswith("companion-v2-")
+                or name.startswith(SCRATCH_TEMP_PREFIX)):
             continue
         if ".tmp" not in name and ".old-" not in name:
             continue
@@ -1262,7 +1369,9 @@ class InstallationBackup:
             return Outcome.failed(error.code, str(error))
         except TaskError as error:
             return Outcome.failed(error.code, str(error))
-        except (OSError, sqlite3.Error) as error:
+        except OSError as error:
+            return Outcome.failed("backup_write_failed", _format_backup_os_error(error))
+        except sqlite3.Error as error:
             return Outcome.failed("backup_write_failed", str(error))
 
     def _create(self, *, note: str) -> dict:
@@ -1279,7 +1388,7 @@ class InstallationBackup:
             existing = self._existing_snapshot(sidecar, fingerprint=fingerprint)
             if existing is not None:
                 return existing
-        temporary = self.directory / f".companion-v2-{snapshot_id}.{uuid4().hex[:12]}.tmp"
+        temporary = _io_path(self.directory / f"{SCRATCH_TEMP_PREFIX}{uuid4().hex[:12]}.tmp")
         temporary.mkdir(parents=True)
         try:
             document = self._write_bundle(temporary / PAYLOAD_DIRECTORY, scratch=temporary / "databases",
@@ -1291,12 +1400,13 @@ class InstallationBackup:
                             installation_id=self.runtime.installation_id,
                             schema_version=document["schema_version"])
             displaced = None
-            if bundle.exists():
+            io_bundle = _io_path(bundle)
+            if io_bundle.exists():
                 # The dot prefix keeps the temporary name inside the "managed" set
                 # (`_unmanaged_roots`) and inside the stale-scratch sweep.
-                displaced = bundle.with_name("." + bundle.name + ".old-" + uuid4().hex[:8])
-                os.replace(bundle, displaced)
-            os.replace(temporary, bundle)
+                displaced = _io_path(bundle.with_name("." + bundle.name + ".old-" + uuid4().hex[:8]))
+                os.replace(io_bundle, displaced)
+            os.replace(temporary, io_bundle)
             # The sidecar is written last: its presence marks the snapshot complete.
             _write_json_atomic(sidecar, document)
             if displaced is not None:
@@ -1369,15 +1479,15 @@ class InstallationBackup:
             _seal_snapshot(staged_main)
         # Phase 2: no runtime lock from here on.
         for index, source in enumerate(sources):
-            target = payload.joinpath(*_parts(source.relative))
+            target = _io_path(payload.joinpath(*_parts(source.relative)))
             kind = source.kind
             removed = 0
             if source.relative == MAIN_DATABASE:
                 target.parent.mkdir(parents=True, exist_ok=True)
-                os.replace(staged_main, target)
+                os.replace(_io_path(staged_main), target)
                 kind = main_kind
             elif kind == "sqlite":
-                staged = scratch / f"{index:05d}.sqlite3"
+                staged = _io_path(scratch / f"{index:05d}.sqlite3")
                 try:
                     try:
                         _snapshot_database(source.path, staged)
@@ -1391,7 +1501,7 @@ class InstallationBackup:
                     _drop_sidecars(staged)
                     staged.unlink(missing_ok=True)
             elif _is_json_document(source.relative) and not _is_verbatim(source.relative):
-                removed = _redact_json(source.path, target, relative=source.relative)
+                removed = _redact_json(_io_path(source.path), target, relative=source.relative)
             else:
                 _copy_verified(source.path, target)
             if not target.is_file():
@@ -1436,14 +1546,16 @@ class InstallationBackup:
         instead of silently absent, without a per-artifact scan on every page load.
         """
         try:
-            if not self.directory.is_dir():
+            io_directory = _io_path(self.directory)
+            if not io_directory.is_dir():
                 return Outcome.success({"snapshots": [], "problems": []})
             documents = []
-            for sidecar in sorted(self.directory.glob("companion-v2-*.json")):
-                if _is_link(sidecar):
+            for sidecar in sorted(io_directory.glob("companion-v2-*.json")):
+                io_sidecar = _io_path(sidecar)
+                if _is_link(io_sidecar):
                     continue
                 try:
-                    document = json.loads(sidecar.read_text(encoding="utf-8"))
+                    document = json.loads(io_sidecar.read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     continue
                 if type(document) is not dict:
@@ -1609,18 +1721,19 @@ class InstallationBackup:
                     or confirmed_hash != document.get("content_hash")):
                 raise BackupError("backup_confirmation_mismatch", "the confirmed digest does not match this snapshot")
             sidecar, bundle, _payload = _snapshot_paths(directory, snapshot_id)
+            io_sidecar, io_bundle = _io_path(sidecar), _io_path(bundle)
             if document["format"] == LEGACY_BACKUP_FORMAT:
                 if not _legacy_listable(directory, document):
                     raise BackupError("backup_delete_incomplete", "quarantine the incomplete snapshot instead")
-                _legacy_database_path(directory, snapshot_id).unlink()
+                _io_path(_legacy_database_path(directory, snapshot_id)).unlink()
             else:
                 if not _bundle_complete(directory, document):
                     raise BackupError("backup_delete_incomplete", "quarantine the incomplete snapshot instead")
-                _remove_tree(bundle)
-                if bundle.exists() or _is_link(bundle):
+                _remove_tree(io_bundle)
+                if io_bundle.exists() or _is_link(io_bundle):
                     raise OSError("snapshot bundle removal did not finish")
             # Keep the manifest until the payload is gone, so failures stay visible.
-            sidecar.unlink()
+            io_sidecar.unlink()
             return Outcome.success({"snapshot_id": snapshot_id})
         except BackupError as error:
             return Outcome.failed(error.code, str(error))
@@ -2159,7 +2272,7 @@ def _verify_installation(data_root: Path, artifacts: tuple[dict, ...], *, instal
     """
     expected_overrides = dict(overrides or {})
     for item in artifacts:
-        live = _live_path(data_root, item["path"])
+        live = _io_path(_live_path(data_root, item["path"]))
         if _is_link(live) or not live.is_file():
             raise BackupError("backup_restore_unverified", f"the restored artifact {item['path']} is missing")
         override = expected_overrides.get(item["path"])
@@ -2230,6 +2343,7 @@ def _recover_journal(journal: _Journal, data_root: Path) -> None:
 
 
 def _tree_has_files(root: Path) -> bool:
+    root = normalize_windows_long_path(root) if os.name == "nt" else Path(root)
     if not root.exists():
         return False
     for _current, _directories, files in os.walk(root, followlinks=False):
@@ -2240,6 +2354,7 @@ def _tree_has_files(root: Path) -> bool:
 
 def _restore_tree(source_root: Path, data_root: Path, *, first: str | None = None) -> None:
     """Move journaled files back, main database first."""
+    source_root = normalize_windows_long_path(source_root) if os.name == "nt" else Path(source_root)
     if not source_root.is_dir():
         return
     entries: list[Path] = []
@@ -2252,7 +2367,7 @@ def _restore_tree(source_root: Path, data_root: Path, *, first: str | None = Non
                                    path.relative_to(source_root).as_posix()))
     for path in entries:
         relative = path.relative_to(source_root)
-        target = data_root / relative
+        target = _io_path(data_root / relative)
         target.parent.mkdir(parents=True, exist_ok=True)
         if target.is_dir():
             raise BackupError("backup_restore_rollback_incomplete",

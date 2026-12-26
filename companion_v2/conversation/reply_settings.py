@@ -10,17 +10,37 @@ from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.execution.models import require
 from companion_v2.foundation.refs import ScopeKind, ScopeRef
 
+from .group_debounce_settings import (
+    DEFAULTS as GROUP_DEBOUNCE_DEFAULTS,
+    LIMITS as GROUP_DEBOUNCE_LIMITS,
+    PRESET_CONFIGS as GROUP_DEBOUNCE_PRESET_CONFIGS,
+    PRESET_MODES as GROUP_DEBOUNCE_PRESET_MODES,
+    GroupDebounceSettings,
+    infer_preset as infer_group_debounce_preset,
+)
 from .segmentation import SegmentationPolicy
 from .segmentation import PART_GAP_MODES
-from .outbound_plan import component_order
+from .multimodal_gate import MEDIA_GATE_FIELDS, MULTIMODAL_GATE_DEFAULTS, MULTIMODAL_GATE_ENGINES
+from .group_high_intensity import DEFAULT_GROUP_AIR_GUARD_MODE, GROUP_AIR_GUARD_MODES
+from .outbound_plan import DEFAULT_REPLY_QUOTE_POLICY, REPLY_QUOTE_POLICIES, component_order
+from .passive_cadence import DEFAULTS as PASSIVE_CADENCE_DEFAULTS
+from .passive_cadence import PassiveCadenceSettings
 from .private_closing import DEFAULTS as PRIVATE_CLOSING_DEFAULTS
 from .private_closing import LIMITS as PRIVATE_CLOSING_LIMITS
 from .private_closing import Settings as PrivateClosingSettings
 from .private_debounce import DEFAULTS as PRIVATE_DEBOUNCE_DEFAULTS
+from .private_debounce import IMAGE_MODES as PRIVATE_DEBOUNCE_IMAGE_MODES
 from .private_debounce import LIMITS as PRIVATE_DEBOUNCE_LIMITS
+from .private_debounce import PRESET_CONFIGS as PRIVATE_DEBOUNCE_PRESET_CONFIGS
+from .private_debounce import PRESET_MODES as PRIVATE_DEBOUNCE_PRESET_MODES
 from .private_debounce import Policy as PrivateDebounceSettings
 from .private_debounce import SEMANTIC_MODES as PRIVATE_DEBOUNCE_SEMANTIC_MODES
-from .text_processing import TEXT_DEFAULTS, text_policy
+from .private_debounce import _UNSET as _PRIVATE_DEBOUNCE_UNSET
+from .private_debounce import infer_preset as infer_private_debounce_preset
+from .private_reply_decision import DEFAULTS as PRIVATE_REPLY_DECISION_DEFAULTS
+from .private_reply_decision import LIMITS as PRIVATE_REPLY_DECISION_LIMITS
+from .private_reply_decision import Settings as PrivateReplyDecisionSettings
+from .text_processing import FALLBACK_COPY_FIELDS, OPTIONAL_TEXT_FIELDS, TEXT_DEFAULTS, text_policy
 from .voice_reply import VoiceReplyPolicy
 from .media.understanding import (
     DEFAULTS as UNDERSTANDING_DEFAULTS,
@@ -41,7 +61,9 @@ VOICE_FIELDS = tuple(key for key in asdict(VoiceReplyPolicy())
                                     "private_cooldown_seconds", "group_cooldown_seconds"))
 GROUP_AIR_DEFAULTS = {"group_air_guard_enabled": True, "group_air_guard_window_seconds": 60,
                       "group_air_guard_max_bot_replies": 3, "group_air_guard_cooldown_seconds": 150,
-                      "group_air_guard_polite_loop_limit": 2, "group_high_intensity_enabled": False}
+                      "group_air_guard_polite_loop_limit": 2, "group_high_intensity_enabled": False,
+                      "group_air_guard_mode": DEFAULT_GROUP_AIR_GUARD_MODE}
+GROUP_AIR_OPTIONAL_FIELDS = frozenset(("group_air_guard_mode",))
 GROUP_AIR_LIMITS = {"group_air_guard_window_seconds": (30, 1800),
                     "group_air_guard_max_bot_replies": (1, 20),
                     "group_air_guard_cooldown_seconds": (0, 1800),
@@ -99,6 +121,16 @@ GROUP_WAKEUP_LIMITS = {"group_wakeup_question_threshold": (0, 100),
 # mention or follow-up.
 GROUP_TOOL_PROFILES = frozenset(("lean", "standard", "full"))
 GROUP_TOOL_DEFAULTS = {"group_tool_profile": "full"}
+GROUP_AUTO_QUOTE_POLICIES = frozenset(("auto", "smart_pushed", "probabilistic", "always", "never"))
+GROUP_RHYTHM_DEFAULTS = {
+    "group_talk_value": 0.0,
+    "group_natural_view_without_laya_enabled": False,
+    "group_auto_quote_policy": "auto",
+    "group_zone_c_temporal_elision_enabled": False,
+    "group_laya_peer_framing_enabled": False,
+    "group_voluntary_silence_enabled": False,
+    "group_post_gen_freshness_gate_enabled": False,
+}
 
 # Role-level (with optional window override) private-chat tool manifest.
 # ``full`` preserves existing behavior; ``lean`` keeps core companion tools
@@ -123,6 +155,10 @@ LEAN_PRIVATE_TOOL_GROUPS = frozenset(("agenda", "calendar", "memory", "interacti
 PRIVATE_TOOL_DEFAULTS = {
     "private_tool_profile": "full",
     "private_tool_groups": "、".join(PRIVATE_TOOL_GROUP_ORDER),
+    "web_search_max_per_turn": 2,
+}
+PRIVATE_TOOL_LIMITS = {
+    "web_search_max_per_turn": (1, 8),
 }
 
 # These switches are deliberately part of the sealed reply snapshot.  The
@@ -137,6 +173,8 @@ GROUP_SAFETY_DEFAULTS = {"enable_group_injection_guard": True,
 # in their own sections; this is the one place that says whether that source may
 # cancel a reply at all.
 SILENCE_DEFAULTS = {"recall_silence_enabled": True}
+PROMPT_DIET_DEFAULTS = {"prompt_minimal_persona_mode": False}
+THINKING_MONOLOGUE_DEFAULTS = {"first_person_thinking_monologue_enabled": True}
 
 # What one reply may carry beyond its text and originals. The component order
 # replaces the old four-value position switches only when it is non-empty, so an
@@ -144,7 +182,8 @@ SILENCE_DEFAULTS = {"recall_silence_enabled": True}
 # switches are off by default for the same reason V1's master switch was off.
 OUTBOUND_DEFAULTS = {"component_order": "[]", "reply_quote_enabled": False,
                      "reply_quote_group_enabled": True, "reply_quote_first_part_only": True,
-                     "reply_quote_skip_chars": 0, "reply_mention_speaker_enabled": False}
+                     "reply_quote_skip_chars": 0, "reply_quote_policy": DEFAULT_REPLY_QUOTE_POLICY,
+                     "reply_mention_speaker_enabled": False}
 OUTBOUND_LIMITS = {"reply_quote_skip_chars": (0, 120)}
 OUTBOUND_BOOLEAN_FIELDS = ("reply_quote_enabled", "reply_quote_group_enabled",
                            "reply_quote_first_part_only", "reply_mention_speaker_enabled")
@@ -166,18 +205,23 @@ IMAGE_NARRATION_DEFAULTS = {"enable_private_image_self_recognition": False,
 DIAGNOSTIC_DEFAULTS = {"reply_diagnostic_limit": 80}
 T2I_SEGMENTATION_MODES = frozenset(("per_segment", "whole_reply", "off"))
 T2I_DEFAULTS = {"t2i_segmentation_mode": "per_segment"}
+PRIVATE_INTERRUPT_MODES = frozenset(("text_only", "off", "all"))
+PRIVATE_INTERRUPT_DEFAULTS = {"private_interrupt_mode": "text_only"}
 ROLE_SHARED_FIELDS = (frozenset(asdict(SegmentationPolicy())) | SPACING_FIELDS
     | frozenset(("streaming", "part_gap_ms", "image_position", "rules_enabled"))
     | frozenset(("voice_enabled", *("voice_" + key for key in VOICE_FIELDS)))
     | frozenset(GROUP_AIR_DEFAULTS)
-    | frozenset(GROUP_CONTINUATION_DEFAULTS) | frozenset(PRIVATE_CLOSING_DEFAULTS)
-    | frozenset(PRIVATE_DEBOUNCE_DEFAULTS)
+    | frozenset(GROUP_CONTINUATION_DEFAULTS) | frozenset(GROUP_DEBOUNCE_DEFAULTS)
+    | frozenset(PRIVATE_CLOSING_DEFAULTS)
+    | frozenset(PRIVATE_DEBOUNCE_DEFAULTS) | frozenset(PRIVATE_REPLY_DECISION_DEFAULTS)
     | (frozenset(GROUP_WAKEUP_DEFAULTS) - GROUP_WAKEUP_GROUP_FIELDS)
-    | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
+    | frozenset(GROUP_SAFETY_DEFAULTS) | frozenset(SILENCE_DEFAULTS) | frozenset(PROMPT_DIET_DEFAULTS) | frozenset(THINKING_MONOLOGUE_DEFAULTS) | frozenset(OUTBOUND_DEFAULTS) | frozenset(TEXT_DEFAULTS)
     | frozenset(FORWARD_DEFAULTS) | frozenset(CONTEXT_IMAGE_DEFAULTS)
     | frozenset(IMAGE_NARRATION_DEFAULTS) | frozenset(UNDERSTANDING_DEFAULTS)
-    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS) | frozenset(GROUP_TOOL_DEFAULTS)
-    | frozenset(PRIVATE_TOOL_DEFAULTS) | ROLE_PROMPT_FIELDS)
+    | frozenset(DIAGNOSTIC_DEFAULTS) | frozenset(T2I_DEFAULTS)
+    | frozenset(PRIVATE_INTERRUPT_DEFAULTS) | frozenset(MULTIMODAL_GATE_DEFAULTS)
+    | frozenset(GROUP_TOOL_DEFAULTS) | frozenset(GROUP_RHYTHM_DEFAULTS)
+    | frozenset(PRIVATE_TOOL_DEFAULTS) | frozenset(PASSIVE_CADENCE_DEFAULTS) | ROLE_PROMPT_FIELDS)
 
 
 def private_tool_groups_set(raw):
@@ -225,7 +269,15 @@ def private_tool_settings(values):
         raise ConfigurationError("reply_configuration_invalid", "invalid private tool profile")
     raw_groups = values.get("private_tool_groups", PRIVATE_TOOL_DEFAULTS["private_tool_groups"])
     groups = private_tool_groups_set(raw_groups)
-    return {"private_tool_profile": profile, "private_tool_groups": groups}
+    raw_searches = values.get("web_search_max_per_turn", PRIVATE_TOOL_DEFAULTS["web_search_max_per_turn"])
+    low, high = PRIVATE_TOOL_LIMITS["web_search_max_per_turn"]
+    if type(raw_searches) is not int or not low <= raw_searches <= high:
+        raise ConfigurationError("reply_configuration_invalid", "invalid web search per-turn limit")
+    return {
+        "private_tool_profile": profile,
+        "private_tool_groups": groups,
+        "web_search_max_per_turn": raw_searches,
+    }
 
 
 def outbound_settings(values):
@@ -235,10 +287,55 @@ def outbound_settings(values):
     for key, (minimum, maximum) in OUTBOUND_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid", "invalid outbound quote setting")
+    if type(settings["reply_quote_policy"]) is not str or settings["reply_quote_policy"] not in REPLY_QUOTE_POLICIES:
+        raise ConfigurationError("reply_configuration_invalid", "invalid reply quote policy")
     try:
         component_order(settings)
     except ValueError as error:
         raise ConfigurationError("reply_configuration_invalid", str(error)) from error
+    return settings
+
+
+def group_rhythm_settings(values):
+    """Validate and normalize group natural-view rhythm and auto-quote settings."""
+    from .group_view_rhythm import GROUP_TALK_VALUE_PRESETS, resolve_talk_value
+
+    settings = {key: values.get(key, default) for key, default in GROUP_RHYTHM_DEFAULTS.items()}
+    raw_talk = settings["group_talk_value"]
+    if isinstance(raw_talk, bool):
+        raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+    if isinstance(raw_talk, str):
+        key = raw_talk.strip().lower()
+        if key not in GROUP_TALK_VALUE_PRESETS:
+            try:
+                numeric = float(key)
+            except ValueError as error:
+                raise ConfigurationError("reply_configuration_invalid", "invalid group talk value") from error
+            if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
+                raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+            settings["group_talk_value"] = numeric
+        else:
+            settings["group_talk_value"] = resolve_talk_value(key, default=0.0)
+    elif isinstance(raw_talk, (int, float)):
+        numeric = float(raw_talk)
+        if not math.isfinite(numeric) or not 0.0 <= numeric <= 1.0:
+            raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+        settings["group_talk_value"] = numeric
+    else:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group talk value")
+    for bool_key in (
+        "group_natural_view_without_laya_enabled",
+        "group_zone_c_temporal_elision_enabled",
+        "group_laya_peer_framing_enabled",
+        "group_voluntary_silence_enabled",
+        "group_post_gen_freshness_gate_enabled",
+    ):
+        if type(settings[bool_key]) is not bool:
+            raise ConfigurationError("reply_configuration_invalid", f"invalid {bool_key} switch")
+    quote_policy = settings["group_auto_quote_policy"]
+    if type(quote_policy) is not str or quote_policy.strip().lower() not in GROUP_AUTO_QUOTE_POLICIES:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group auto quote policy")
+    settings["group_auto_quote_policy"] = quote_policy.strip().lower()
     return settings
 
 
@@ -256,11 +353,32 @@ def silence_settings(values):
     return settings
 
 
+def prompt_diet_settings(values):
+    settings = {key: values.get(key, default) for key, default in PROMPT_DIET_DEFAULTS.items()}
+    if any(type(value) is not bool for value in settings.values()):
+        raise ConfigurationError("reply_configuration_invalid", "prompt diet switches must be boolean")
+    return settings
+
+
+def thinking_monologue_settings(values):
+    settings = {key: values.get(key, default) for key, default in THINKING_MONOLOGUE_DEFAULTS.items()}
+    if any(type(value) is not bool for value in settings.values()):
+        raise ConfigurationError("reply_configuration_invalid", "thinking monologue switches must be boolean")
+    return settings
+
+
+def passive_cadence_settings(values):
+    """Validate and return normalized passive chat anti-monotony settings."""
+    return PassiveCadenceSettings.from_values(values)
+
+
 def group_air_settings(values):
     settings = {key: values.get(key, default) for key, default in GROUP_AIR_DEFAULTS.items()}
     if (type(settings["group_air_guard_enabled"]) is not bool
             or type(settings["group_high_intensity_enabled"]) is not bool):
         raise ConfigurationError("reply_configuration_invalid", "group air guard enabled must be boolean")
+    if type(settings["group_air_guard_mode"]) is not str or settings["group_air_guard_mode"] not in GROUP_AIR_GUARD_MODES:
+        raise ConfigurationError("reply_configuration_invalid", "invalid group air guard mode")
     for key, (minimum, maximum) in GROUP_AIR_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid", "invalid group air guard setting")
@@ -277,29 +395,65 @@ def group_continuation_settings(values):
     return settings
 
 
+def group_debounce_settings(values, *, fallback=None):
+    """Validate and return normalized per-group debounce settings."""
+    if type(values) is not dict:
+        raise ConfigurationError("reply_configuration_invalid", "group debounce settings must be a mapping")
+    try:
+        return GroupDebounceSettings.from_values(values, fallback=fallback)
+    except ValueError as error:
+        raise ConfigurationError("reply_configuration_invalid", str(error)) from error
+
+
 def private_debounce_settings(values):
     settings = {key: values.get(key, default) for key, default in PRIVATE_DEBOUNCE_DEFAULTS.items()}
-    if type(settings["private_debounce_enabled"]) is not bool:
+    if (
+        type(settings["private_debounce_enabled"]) is not bool
+        or type(settings["private_debounce_text_enabled"]) is not bool
+        or type(settings["private_debounce_image_enabled"]) is not bool
+    ):
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce enabled must be boolean")
     if type(settings["private_debounce_semantic_enabled"]) is not bool:
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce semantic switch must be boolean")
     has_mode = "private_debounce_semantic_mode" in values
+    has_legacy = "private_debounce_semantic_enabled" in values
     semantic_mode = values["private_debounce_semantic_mode"] if has_mode else None
+    semantic_enabled = values["private_debounce_semantic_enabled"] if has_legacy else _PRIVATE_DEBOUNCE_UNSET
     if has_mode and (type(semantic_mode) is not str or semantic_mode not in PRIVATE_DEBOUNCE_SEMANTIC_MODES):
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce semantic mode is invalid")
+    has_preset = "private_debounce_preset" in values
+    preset = values["private_debounce_preset"] if has_preset else None
+    if has_preset and (type(preset) is not str or preset not in PRIVATE_DEBOUNCE_PRESET_MODES):
+        raise ConfigurationError("reply_configuration_invalid",
+                                 "private debounce preset is invalid")
+    image_mode = settings["private_debounce_image_mode"]
+    if type(image_mode) is not str or image_mode not in PRIVATE_DEBOUNCE_IMAGE_MODES:
+        raise ConfigurationError("reply_configuration_invalid",
+                                 "private debounce image mode is invalid")
     for key, (minimum, maximum) in PRIVATE_DEBOUNCE_LIMITS.items():
         if type(settings[key]) is not int or not minimum <= settings[key] <= maximum:
             raise ConfigurationError("reply_configuration_invalid",
                                      "private debounce timing is out of range")
+    image_wait_ms = (
+        settings["private_debounce_image_wait_ms"]
+        if "private_debounce_image_wait_ms" in values
+        else None
+    )
     try:
         return PrivateDebounceSettings.from_milliseconds(
             settings["private_debounce_enabled"], settings["private_debounce_min_ms"],
             settings["private_debounce_max_ms"], settings["private_debounce_total_ms"],
-            semantic_enabled=settings["private_debounce_semantic_enabled"],
-            semantic_mode=semantic_mode)
+            semantic_enabled=semantic_enabled,
+            semantic_mode=semantic_mode,
+            preset=preset,
+            text_enabled=settings["private_debounce_text_enabled"],
+            image_enabled=settings["private_debounce_image_enabled"],
+            image_mode=image_mode,
+            image_wait_ms=image_wait_ms,
+            image_hold_ttl_minutes=settings["private_debounce_image_hold_ttl_minutes"])
     except ValueError as error:
         raise ConfigurationError("reply_configuration_invalid",
                                  "private debounce timing is invalid") from error
@@ -381,37 +535,74 @@ def validate(values):
         raise ConfigurationError("reply_configuration_invalid", "provide the declared reply settings")
     segmentation_defaults = asdict(SegmentationPolicy())
     expected = set(segmentation_defaults) | {"streaming", "part_gap_ms"}
-    legacy_required = expected - {"split_words", "match_width_variants", "rule_regex", "streaming_mode"}
+    legacy_required = expected - {
+        "split_words", "match_width_variants", "rule_regex", "streaming_mode",
+        "strip_trailing_bubble_comma",
+    }
     voice = set(voice_settings())
+    optional_voice_fields = {
+        "voice_conversion_scope",
+        "voice_min_speech_chars",
+        "voice_zh_fallback_provider_ids",
+        "voice_en_fallback_provider_ids",
+        "voice_asmr_enabled",
+        "voice_asmr_mode",
+        "voice_asmr_reference_id",
+        "voice_asmr_dsp_profile",
+        "voice_asmr_ear_motion",
+        "voice_asmr_qq_stereo_mode",
+        "voice_asmr_room_tone",
+        "voice_drift_bridge_mode",
+        "voice_group_ambient_max_stale_seconds",
+        "voice_stream_read_idle_timeout_seconds",
+    }
     air = set(GROUP_AIR_DEFAULTS)
+    air_core = air - GROUP_AIR_OPTIONAL_FIELDS
     continuation = set(GROUP_CONTINUATION_DEFAULTS)
+    group_debounce = set(GROUP_DEBOUNCE_DEFAULTS)
     private_closing = set(PRIVATE_CLOSING_DEFAULTS)
     private_debounce = set(PRIVATE_DEBOUNCE_DEFAULTS)
+    private_reply_decision = set(PRIVATE_REPLY_DECISION_DEFAULTS)
     private_debounce_timing = private_debounce - {
+        "private_debounce_text_enabled",
+        "private_debounce_preset",
         "private_debounce_semantic_enabled",
         "private_debounce_semantic_mode",
+        "private_debounce_image_enabled",
+        "private_debounce_image_mode",
+        "private_debounce_image_wait_ms",
+        "private_debounce_image_hold_ttl_minutes",
     }
     wakeup = set(GROUP_WAKEUP_DEFAULTS)
     safety = set(GROUP_SAFETY_DEFAULTS)
     silence = set(SILENCE_DEFAULTS)
+    prompt_diet = set(PROMPT_DIET_DEFAULTS)
+    thinking_monologue = set(THINKING_MONOLOGUE_DEFAULTS)
     outbound = set(OUTBOUND_DEFAULTS)
     forward = set(FORWARD_DEFAULTS)
     presentation = set(TEXT_DEFAULTS)
+    presentation_core = presentation - FALLBACK_COPY_FIELDS - OPTIONAL_TEXT_FIELDS
     captions = set(CONTEXT_IMAGE_DEFAULTS)
     image_narration = set(IMAGE_NARRATION_DEFAULTS)
     understanding = set(UNDERSTANDING_DEFAULTS)
     spacing = set(SPACING_DEFAULTS)
     diagnostics = set(DIAGNOSTIC_DEFAULTS)
     t2i = set(T2I_DEFAULTS)
+    private_interrupt = set(PRIVATE_INTERRUPT_DEFAULTS)
+    multimodal_gate = set(MULTIMODAL_GATE_DEFAULTS)
     tool = set(GROUP_TOOL_DEFAULTS) | set(PRIVATE_TOOL_DEFAULTS)
+    group_rhythm = set(GROUP_RHYTHM_DEFAULTS)
+    passive_cadence = set(PASSIVE_CADENCE_DEFAULTS)
     optional = set(values) - expected - {"image_position"}
     provided = set(values)
     wakeup_fields = (optional & wakeup) - {GROUP_WAKEUP_REVIEW_FIELD}
     if (not legacy_required <= provided
-            or optional - voice - air - continuation - private_closing - private_debounce - wakeup - safety - silence - presentation - outbound - forward - captions - image_narration - understanding - spacing - diagnostics - t2i - tool
-            or (optional & voice and not (voice - {"voice_conversion_scope"}) <= optional)
+            or optional - voice - air - continuation - group_debounce - private_closing - private_debounce - private_reply_decision
+            - wakeup - safety - silence - prompt_diet - thinking_monologue - presentation - outbound - forward - captions - image_narration
+            - understanding - spacing - diagnostics - t2i - private_interrupt - multimodal_gate - tool - group_rhythm - passive_cadence
+            or (optional & voice and not (voice - optional_voice_fields) <= optional)
             or any(optional & block and not block <= optional for block in
-                   (air, continuation, private_closing, private_debounce_timing, presentation))
+                   (air_core, continuation, private_closing, private_debounce_timing, presentation_core))
             or optional & spacing not in (set(), spacing)
             or optional & forward not in (set(), forward)
             or wakeup_fields not in (set(), GROUP_WAKEUP_LEGACY_FIELDS, GROUP_WAKEUP_PREVIOUS_FIELDS,
@@ -427,6 +618,13 @@ def validate(values):
         t2i_mode = values.get("t2i_segmentation_mode", T2I_DEFAULTS["t2i_segmentation_mode"])
         if t2i_mode not in T2I_SEGMENTATION_MODES:
             raise ValueError("invalid t2i segmentation mode")
+        interrupt_mode = values.get("private_interrupt_mode", PRIVATE_INTERRUPT_DEFAULTS["private_interrupt_mode"])
+        if interrupt_mode not in PRIVATE_INTERRUPT_MODES:
+            raise ValueError("invalid private interrupt mode")
+        for field, default in MULTIMODAL_GATE_DEFAULTS.items():
+            engine = values.get(field, default)
+            if type(engine) is not str or engine not in MULTIMODAL_GATE_ENGINES:
+                raise ValueError(f"invalid engine for {field}")
         policy = SegmentationPolicy(**{key: values.get(key, default)
                                        for key, default in segmentation_defaults.items()})
         if type(values["streaming"]) is not bool or type(values["part_gap_ms"]) is not int or not 0 <= values["part_gap_ms"] <= 60000:
@@ -447,11 +645,17 @@ def validate(values):
             voice_policy(values)
         group_air_settings(values)
         group_continuation_settings(values)
+        group_debounce_settings(values)
         PrivateClosingSettings.from_values(values)
+        PrivateReplyDecisionSettings.from_values(values)
         private_debounce_settings(values)
         group_wakeup_settings(values)
+        group_rhythm_settings(values)
         group_safety_settings(values)
         silence_settings(values)
+        prompt_diet_settings(values)
+        thinking_monologue_settings(values)
+        passive_cadence_settings(values)
         outbound_settings(values)
         forward_values = {**FORWARD_DEFAULTS, **{name: values[name] for name in forward if name in values}}
         if type(forward_values["forward_message_adaptation_enabled"]) is not bool:
@@ -497,8 +701,8 @@ def expression_prompt_sections():
 def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults = {**asdict(segmentation), "streaming": streaming, "part_gap_ms": round(gap * 1000),
               **SPACING_DEFAULTS, "image_position": "after_text", **voice_settings(voice), **GROUP_AIR_DEFAULTS,
-              **GROUP_CONTINUATION_DEFAULTS, **PRIVATE_CLOSING_DEFAULTS,
-              **PRIVATE_DEBOUNCE_DEFAULTS, **GROUP_WAKEUP_DEFAULTS,
+              **GROUP_CONTINUATION_DEFAULTS, **GROUP_DEBOUNCE_DEFAULTS, **PRIVATE_CLOSING_DEFAULTS,
+              **PRIVATE_DEBOUNCE_DEFAULTS, **PRIVATE_REPLY_DECISION_DEFAULTS, **GROUP_WAKEUP_DEFAULTS,
               **GROUP_SAFETY_DEFAULTS, **SILENCE_DEFAULTS, **OUTBOUND_DEFAULTS, **TEXT_DEFAULTS}
     # The field remains in the backend contract so older snapshots can still
     # be read, but it is no longer a choice: deterministic rule completion is
@@ -510,18 +714,29 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     defaults.update(UNDERSTANDING_DEFAULTS)
     defaults.update(DIAGNOSTIC_DEFAULTS)
     defaults.update(T2I_DEFAULTS)
+    defaults.update(PRIVATE_INTERRUPT_DEFAULTS)
+    defaults.update(MULTIMODAL_GATE_DEFAULTS)
     defaults.update(GROUP_TOOL_DEFAULTS)
+    defaults.update(GROUP_RHYTHM_DEFAULTS)
     defaults.update(PRIVATE_TOOL_DEFAULTS)
+    defaults.update(PASSIVE_CADENCE_DEFAULTS)
+    defaults.update(PROMPT_DIET_DEFAULTS)
+    defaults.update(THINKING_MONOLOGUE_DEFAULTS)
     validate(defaults)
     limits = {"threshold": (1, 65536), "min_segment_chars": (1, 65536), "max_segments": (1, 64),
               "part_gap_ms": (0, 60000), "voice_cooldown_seconds": (0, 86400),
               "part_gap_min_ms": (100, 60000), "part_gap_max_ms": (100, 60000),
               "part_gap_log_base": (1.1, 5.0),
+              "voice_min_speech_chars": (0, 200),
               "voice_max_speech_chars": (1, 10000), "voice_timeout_seconds": (1, 300),
+              "voice_group_ambient_max_stale_seconds": (0, 600),
+              "voice_stream_read_idle_timeout_seconds": (0, 180),
               "reply_diagnostic_limit": (10, 300),
-              **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **PRIVATE_CLOSING_LIMITS,
-              **PRIVATE_DEBOUNCE_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
-    limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1)})
+              **PRIVATE_TOOL_LIMITS,
+              **GROUP_AIR_LIMITS, **GROUP_CONTINUATION_LIMITS, **GROUP_DEBOUNCE_LIMITS, **PRIVATE_CLOSING_LIMITS,
+              **PRIVATE_DEBOUNCE_LIMITS, **PRIVATE_REPLY_DECISION_LIMITS, **GROUP_WAKEUP_LIMITS, **OUTBOUND_LIMITS}
+    limits.update({"voice_probability": (0, 1), "voice_primary_mention_probability": (0, 1),
+                   "group_talk_value": (0, 1)})
     limits["context_image_caption_max_items"] = (0, 8)
     limits.update(UNDERSTANDING_LIMITS)
     limits.update({"private_image_vision_cache_max_items": (0, 2000),
@@ -531,7 +746,7 @@ def configuration_fields(segmentation, streaming, gap, voice=None):
     return tuple(FieldDefinition(GROUP + "." + name, GROUP, GROUP,
         ValueKind.WEIGHT if name == "part_gap_log_base" else
         ValueKind.PROBABILITY if name in ("voice_probability", "voice_primary_mention_probability",
-                                          "group_wakeup_interest_probability") else
+                                          "group_wakeup_interest_probability", "group_talk_value") else
         {bool: ValueKind.BOOLEAN, int: ValueKind.INTEGER, float: ValueKind.PROBABILITY, str: ValueKind.TEXT}[type(value)], value,
         layers=CONFIGURATION_LAYERS, owner_id=OWNER,
         **(dict(zip(("minimum", "maximum"), limits[name])) if name in limits else {}),
@@ -650,9 +865,19 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                     (row["target_key"],))
         return tuple(sorted(cleared))
 
-    def __init__(self, runtime, voice=None):
+    def __init__(self, runtime, voice=None, *, group_debounce=None):
         super().__init__(runtime)
         self.voice = voice or VoiceReplyPolicy()
+        self._group_debounce = group_debounce
+
+    def _group_debounce_default(self):
+        source = self._group_debounce
+        if callable(source):
+            try:
+                source = source()
+            except Exception:
+                return None
+        return source if isinstance(source, GroupDebounceSettings) else None
 
     def read(self, target, fields):
         storage_target = self._stable_group_target(target)
@@ -669,6 +894,18 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
         if rules is not None and rules.value is not True:
             snapshot = replace(snapshot, fields={**snapshot.fields,
                 RULES_FIELD: replace(rules, value=True)})
+        gate = snapshot.fields.get(GROUP + ".multimodal_gate_engine")
+        if gate is not None:
+            media_gates = None
+            for name in MEDIA_GATE_FIELDS:
+                key = GROUP + "." + name
+                current = snapshot.fields.get(key)
+                if current is not None and current.source is None and current.value != gate.value:
+                    if media_gates is None:
+                        media_gates = dict(snapshot.fields)
+                    media_gates[key] = replace(current, value=gate.value)
+            if media_gates is not None:
+                snapshot = replace(snapshot, fields=media_gates)
         key = GROUP + ".voice_probability"
         current = snapshot.fields.get(key)
         if current is not None and current.source is None and target.scope is not None:
@@ -691,6 +928,7 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                         source_revision=legacy.source_revision)})
         debounce_legacy_key = GROUP + ".private_debounce_semantic_enabled"
         debounce_mode_key = GROUP + ".private_debounce_semantic_mode"
+        debounce_preset_key = GROUP + ".private_debounce_preset"
         debounce_legacy = snapshot.fields.get(debounce_legacy_key)
         debounce_mode = snapshot.fields.get(debounce_mode_key)
         if (debounce_legacy is not None and debounce_mode is not None
@@ -702,27 +940,152 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
                 debounce_mode_key: replace(debounce_mode, value=derived_mode,
                     source=debounce_legacy.source, explicit=debounce_legacy.explicit,
                     source_revision=debounce_legacy.source_revision)})
+            debounce_mode = snapshot.fields[debounce_mode_key]
+        elif (debounce_legacy is not None and debounce_mode is not None
+                and debounce_mode.source is not None):
+            # ``private_debounce_semantic_mode`` is the single source of truth.
+            # Keep the read view of legacy ``semantic_enabled`` aligned so v7.5.3
+            # rows storing (mode="laya", enabled=False) at the same revision never
+            # silently downgrade Laya to "off".
+            aligned_legacy = debounce_mode.value != "off"
+            if debounce_legacy.value is not aligned_legacy:
+                snapshot = replace(snapshot, fields={**snapshot.fields,
+                    debounce_legacy_key: replace(debounce_legacy, value=aligned_legacy)})
+        debounce_preset = snapshot.fields.get(debounce_preset_key)
+        if debounce_preset is not None:
+            min_f = snapshot.fields.get(GROUP + ".private_debounce_min_ms")
+            max_f = snapshot.fields.get(GROUP + ".private_debounce_max_ms")
+            total_f = snapshot.fields.get(GROUP + ".private_debounce_total_ms")
+            if min_f is not None and max_f is not None and total_f is not None and debounce_mode is not None:
+                inferred = infer_private_debounce_preset(
+                    min_f.value, max_f.value, total_f.value, debounce_mode.value
+                )
+                if debounce_preset.source is None:
+                    if inferred != debounce_preset.value:
+                        snapshot = replace(snapshot, fields={**snapshot.fields,
+                            debounce_preset_key: replace(debounce_preset, value=inferred)})
+                elif debounce_preset.value != "custom" and inferred != debounce_preset.value:
+                    snapshot = replace(snapshot, fields={**snapshot.fields,
+                        debounce_preset_key: replace(debounce_preset, value="custom")})
+        group_fallback = self._group_debounce_default()
+        if (target.scope is not None and target.scope.kind is ScopeKind.GROUP
+                and (group_fallback is None or not group_fallback.burst_enabled)):
+            wakeup = snapshot.fields.get(GROUP + ".group_wakeup_enabled")
+            question_wakeup = snapshot.fields.get(GROUP + ".group_wakeup_question_enabled")
+            if (wakeup is not None and wakeup.value and question_wakeup is not None and question_wakeup.value
+                    and not any(item.source is not None for name, item in snapshot.fields.items()
+                                if name.removeprefix(GROUP + ".") in GROUP_DEBOUNCE_DEFAULTS)):
+                group_fallback = GroupDebounceSettings.from_preset("group_burst")
+        if group_fallback is not None:
+            fallback_values = group_fallback.to_values()
+            updated_group_fields = None
+            for short_name, fallback_val in fallback_values.items():
+                field_id = GROUP + "." + short_name
+                current_field = snapshot.fields.get(field_id)
+                if current_field is not None and current_field.source is None and current_field.value != fallback_val:
+                    if updated_group_fields is None:
+                        updated_group_fields = dict(snapshot.fields)
+                    updated_group_fields[field_id] = replace(current_field, value=fallback_val)
+            if updated_group_fields is not None:
+                snapshot = replace(snapshot, fields=updated_group_fields)
+        group_preset_key = GROUP + ".group_debounce_preset"
+        group_preset = snapshot.fields.get(group_preset_key)
+        if group_preset is not None:
+            g_enabled = snapshot.fields.get(GROUP + ".group_debounce_enabled")
+            g_min = snapshot.fields.get(GROUP + ".group_debounce_min_ms")
+            g_max = snapshot.fields.get(GROUP + ".group_debounce_max_ms")
+            g_total = snapshot.fields.get(GROUP + ".group_debounce_total_ms")
+            g_burst_enabled = snapshot.fields.get(GROUP + ".group_burst_enabled")
+            g_burst_scope = snapshot.fields.get(GROUP + ".group_burst_merge_scope")
+            g_burst_window = snapshot.fields.get(GROUP + ".group_burst_window_seconds")
+            g_burst_rate = snapshot.fields.get(GROUP + ".group_burst_rate_threshold")
+            g_burst_merge = snapshot.fields.get(GROUP + ".group_burst_merge_seconds")
+            g_burst_max = snapshot.fields.get(GROUP + ".group_burst_max_messages")
+            if all(item is not None for item in (
+                g_enabled, g_min, g_max, g_total, g_burst_enabled,
+                g_burst_scope, g_burst_window, g_burst_rate, g_burst_merge, g_burst_max
+            )):
+                inferred_group = infer_group_debounce_preset(
+                    enabled=g_enabled.value,
+                    min_ms=g_min.value,
+                    max_ms=g_max.value,
+                    total_ms=g_total.value,
+                    burst_enabled=g_burst_enabled.value,
+                    burst_merge_scope=g_burst_scope.value,
+                    burst_window_seconds=g_burst_window.value,
+                    burst_rate_threshold=g_burst_rate.value,
+                    burst_merge_seconds=g_burst_merge.value,
+                    burst_max_messages=g_burst_max.value,
+                )
+                if group_preset.source is None:
+                    if inferred_group != group_preset.value:
+                        snapshot = replace(snapshot, fields={**snapshot.fields,
+                            group_preset_key: replace(group_preset, value=inferred_group)})
+                elif (group_preset.value not in ("off", "custom")
+                        and g_enabled.value is True
+                        and inferred_group != group_preset.value):
+                    snapshot = replace(snapshot, fields={**snapshot.fields,
+                        group_preset_key: replace(group_preset, value="custom")})
         from companion_v2.relationships.account_link_settings import overlay_snapshot
         return overlay_snapshot(self.runtime, target, fields, snapshot)
+
+    @staticmethod
+    def _normalize_group_debounce_changes(normalized):
+        # A named preset expands into every concrete debounce parameter it owns,
+        # including ``group_debounce_enabled``: choosing "off" must persist
+        # enabled=False so the stored switch and the preset label never disagree.
+        # Explicit keys sent alongside the preset (e.g. a lossless undo that
+        # restores custom timings) always win over the preset template.
+        group_preset_key = GROUP + ".group_debounce_preset"
+        if group_preset_key in normalized:
+            preset_value = normalized[group_preset_key]
+            preset_cfg = GROUP_DEBOUNCE_PRESET_CONFIGS.get(preset_value)
+            if isinstance(preset_cfg, dict):
+                for short_key, preset_field_value in preset_cfg.items():
+                    full_key = GROUP + "." + short_key
+                    if full_key not in normalized:
+                        normalized[full_key] = preset_field_value
+        return normalized
 
     @staticmethod
     def _normalize_semantic_debounce_changes(normalized):
         debounce_legacy_key = GROUP + ".private_debounce_semantic_enabled"
         debounce_mode_key = GROUP + ".private_debounce_semantic_mode"
+        debounce_preset_key = GROUP + ".private_debounce_preset"
+        if debounce_preset_key in normalized:
+            preset_value = normalized[debounce_preset_key]
+            preset_cfg = PRIVATE_DEBOUNCE_PRESET_CONFIGS.get(preset_value)
+            if isinstance(preset_cfg, dict):
+                for short_key, preset_field_value in preset_cfg.items():
+                    full_key = GROUP + "." + short_key
+                    if full_key not in normalized:
+                        normalized[full_key] = preset_field_value
         if debounce_mode_key in normalized:
             mode_value = normalized[debounce_mode_key]
-            if (debounce_legacy_key not in normalized
-                    and type(mode_value) is str and mode_value in PRIVATE_DEBOUNCE_SEMANTIC_MODES):
-                normalized[debounce_legacy_key] = mode_value == "onnx"
+            if type(mode_value) is str and mode_value in PRIVATE_DEBOUNCE_SEMANTIC_MODES:
+                normalized[debounce_legacy_key] = mode_value != "off"
         elif debounce_legacy_key in normalized:
             legacy_value = normalized[debounce_legacy_key]
             if type(legacy_value) is bool:
                 normalized[debounce_mode_key] = "onnx" if legacy_value else "off"
         return normalized
 
+    @staticmethod
+    def _normalize_group_rhythm_changes(normalized):
+        talk_key = GROUP + ".group_talk_value"
+        if talk_key in normalized:
+            raw = normalized[talk_key]
+            if isinstance(raw, str):
+                from .group_view_rhythm import GROUP_TALK_VALUE_PRESETS, resolve_talk_value
+                if raw.strip().lower() in GROUP_TALK_VALUE_PRESETS:
+                    normalized[talk_key] = resolve_talk_value(raw, default=0.0)
+        return normalized
+
     def preview_set(self, target, fields, *, changes):
         target = self._stable_group_target(target)
         normalized = self._normalize_semantic_debounce_changes(dict(changes))
+        normalized = self._normalize_group_debounce_changes(normalized)
+        normalized = self._normalize_group_rhythm_changes(normalized)
         if RULES_FIELD in normalized:
             normalized[RULES_FIELD] = True
         result = super().preview_set(target, fields, changes=normalized)
@@ -732,6 +1095,8 @@ class ReplyConfigurationOwner(RoleSharedSettingsOwner):
     def write(self, target, fields, *, changes, reset, expected_revision, observed_at):
         target = self._stable_group_target(target)
         normalized = self._normalize_semantic_debounce_changes(dict(changes))
+        normalized = self._normalize_group_debounce_changes(normalized)
+        normalized = self._normalize_group_rhythm_changes(normalized)
         if RULES_FIELD in normalized:
             normalized[RULES_FIELD] = True
         reset_fields = list(reset)

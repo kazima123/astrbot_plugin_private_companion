@@ -1,10 +1,12 @@
 """Small model-facing reflection format and independent candidate validation."""
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 import json
+import logging
 import re
 from itertools import count
+from zoneinfo import ZoneInfo
 
 from companion_v2.execution.models import TaskError, digest, encode, stamp
 from companion_v2.relationships import anniversaries
@@ -16,6 +18,8 @@ from .models import (DISCOURSE_BASES, MAX_SUPERSEDES_TARGETS, MIN_DURABLE_CONFID
 from .tools import PROPOSAL_PROPERTIES, decode_proposal
 
 MAX_REFLECTION_PROPOSALS = 16
+DEFAULT_REFLECTION_TIMEZONE = "Asia/Shanghai"
+logger = logging.getLogger(__name__)
 
 
 DETAIL_FIELDS = tuple(k for k in PROPOSAL_PROPERTIES if k not in (
@@ -82,9 +86,9 @@ GROUP_REFLECTION_SCHEMA = object_schema({
 
 
 class OutputProblem(ValueError):
-    def __init__(self, code, path="$"):
+    def __init__(self, code, path="$", *, detail=None):
         super().__init__(code)
-        self.code, self.path = code, path
+        self.code, self.path, self.detail = code, path, detail
 
 
 def redact_output(body):
@@ -224,7 +228,7 @@ def _coerce_soft_details(data):
     """Keep a model's soft qualifier from discarding the whole proposal.
 
     ``details`` is free-form for the model, but the written proposal validates a
-    few enums, a number and two timestamps. One stray word such as
+    few enums and a number. One stray word such as
     ``context_mode="轻松私聊…"`` used to raise and turn an otherwise valid fact into
     ``invalid_proposal``. Unknown values are dropped here (the dataclass default
     applies), while known aliases and numeric strings are folded into the value
@@ -285,22 +289,43 @@ def _coerce_soft_details(data):
         # memory contract stores text.  Normalize it instead of rejecting the
         # whole proposal as invalid_proposal.
         data["stability_estimate"] = str(value)
+    return data
+
+
+def _normalize_validity(data, zone):
     for name in ("valid_from", "valid_to"):
         value = data.get(name)
         if value is None:
             continue
-        if isinstance(value, str):
-            try:
-                from datetime import datetime
-                datetime.fromisoformat(value)
-            except ValueError:
-                data.pop(name, None)
-    return data
+        path = "details." + name
+        try:
+            raw_value = value.strip() if isinstance(value, str) else value
+            iso_value = (
+                raw_value[:-1] + "+00:00"
+                if isinstance(raw_value, str) and raw_value.endswith(("Z", "z"))
+                else raw_value
+            )
+            moment = datetime.fromisoformat(iso_value)
+            if moment.tzinfo is None:
+                if name == "valid_to" and isinstance(raw_value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", raw_value):
+                    # Validity is an exclusive upper bound, so keep the full local day.
+                    moment += timedelta(days=1)
+                local = moment.replace(tzinfo=zone)
+                if (local.utcoffset() != local.replace(fold=1).utcoffset()
+                        or local.astimezone(timezone.utc).astimezone(zone).replace(tzinfo=None) != moment):
+                    raise ValueError("ambiguous or nonexistent local time")
+                moment = local
+            data[name] = stamp(moment)
+        except (ValueError, TypeError, OverflowError):
+            raise OutputProblem("invalid_proposal", path,
+                                detail="请填写带时区的 ISO 8601 时间，例如 2026-12-06T23:59:59+08:00。") from None
+    if data.get("valid_from") and data.get("valid_to") and data["valid_from"] >= data["valid_to"]:
+        raise OutputProblem("invalid_proposal", "details.valid_to", detail="结束时间必须晚于开始时间。")
 
 
-def normalize_proposal(raw, manifest):
+def normalize_proposal(raw, manifest, *, zone=None):
     if type(raw) is not dict:
-        raise OutputProblem("invalid_proposal")
+        raise OutputProblem("invalid_proposal", "proposal", detail="每条提案必须是一个 JSON 对象。")
     data = dict(raw)
     for optional_key in ("discourse_basis", "confidence", "predicate_domain"):
         if optional_key in data and data[optional_key] is None:
@@ -347,7 +372,8 @@ def normalize_proposal(raw, manifest):
         raw_supersedes = data.pop("supersedes_targets")
         if raw_supersedes is not None and data.get("operation") in ("add", "correct"):
             if not isinstance(raw_supersedes, list) or len(raw_supersedes) > MAX_SUPERSEDES_TARGETS:
-                raise OutputProblem("invalid_proposal", "supersedes_targets")
+                raise OutputProblem("invalid_proposal", "supersedes_targets",
+                                    detail=f"请填写至多 {MAX_SUPERSEDES_TARGETS} 个要取代的事实编号，无取代时填 []。")
             resolved_supersedes = []
             seen_targets = set()
             if data.get("target_atom_id") is not None and data.get("expected_revision") is not None:
@@ -364,7 +390,8 @@ def normalize_proposal(raw, manifest):
                     ref = {"atom_id": entry["atom_id"], "revision": entry["revision"]}
                     pair = (ref["atom_id"], ref["revision"])
                 else:
-                    raise OutputProblem("invalid_proposal", "supersedes_targets")
+                    raise OutputProblem("invalid_proposal", "supersedes_targets",
+                                        detail="每个被取代的事实都要引用清单中的 f 编号。")
                 if pair not in seen_targets:
                     seen_targets.add(pair)
                     resolved_supersedes.append({"atom_id": ref["atom_id"], "revision": ref["revision"]})
@@ -373,6 +400,8 @@ def normalize_proposal(raw, manifest):
     for key in ("predicate", "object", "representation"):
         if data.get(key, "") is None:
             data.pop(key)
+    if any(data.get(key) is not None for key in ("valid_from", "valid_to")):
+        _normalize_validity(data, zone or ZoneInfo(DEFAULT_REFLECTION_TIMEZONE))
     return _coerce_soft_details(data)
 
 
@@ -384,9 +413,10 @@ def _groups(data, manifest):
     target = data.get("target_atom_id")
     if isinstance(target, str):
         target_ids.append(target)
-    for ref in data.get("supersedes_targets") or ():
-        if isinstance(ref, dict) and isinstance(ref.get("atom_id"), str):
-            target_ids.append(ref["atom_id"])
+    supersedes = data.get("supersedes_targets")
+    if isinstance(supersedes, list):
+        target_ids.extend(ref["atom_id"] for ref in supersedes
+                          if isinstance(ref, dict) and isinstance(ref.get("atom_id"), str))
     for atom_id in target_ids:
         groups.add("target:" + atom_id)
         for fact in manifest.get("fact_records", {}).values():
@@ -480,30 +510,50 @@ def validate_output(reflection, context, manifest, output):
     resolver = ManifestResolver(reflection, manifest)
     allowed = manifest.get("repair_item_ids")
     now = reflection.tasks.now()
+    zone = ZoneInfo(DEFAULT_REFLECTION_TIMEZONE)
+    try:
+        settings = reflection.memory.settings.read(context)[0] if reflection.memory.settings else {}
+        zone = ZoneInfo(settings.get("memory.reflection_timezone", DEFAULT_REFLECTION_TIMEZONE))
+    except Exception:
+        pass
     for index, entry in enumerate(output["proposals"]):
-        identifier, raw, normalized = "item-" + str(index + 1).zfill(4), entry, entry
+        identifier = entry.get("item_id") if isinstance(entry, dict) else None
+        # Repair IDs refer to existing receipts. Ignore extras before grouping
+        # so an unnumbered item can neither claim a slot nor block a valid one.
+        if allowed is not None and (type(identifier) is not str or identifier not in allowed
+                                    or identifier.startswith(("pending:", "anniversary:")) or identifier == "anniversary-1"):
+            continue
+        raw, normalized = entry, entry
         problem, proposal, skipped_reason = None, None, None
+        stage = "format"
         try:
             if type(entry) is not dict:
-                raise OutputProblem("invalid_proposal")
+                raise OutputProblem("invalid_proposal", "proposal", detail="每条提案必须是一个 JSON 对象。")
             if "proposal" in entry:
                 if set(entry) != {"item_id", "proposal"}:
-                    raise OutputProblem("invalid_proposal")
-                identifier, raw = entry["item_id"], entry["proposal"]
+                    raise OutputProblem("invalid_proposal", "proposal", detail="嵌套提案的外层只填写 item_id 和 proposal。")
+                raw = entry["proposal"]
             else:
                 raw = {k: v for k, v in entry.items() if k != "item_id"}
-                identifier = entry.get("item_id") or identifier
+                identifier = identifier or f"item-{index + 1:04d}"
             text(identifier, "item_id", 128)
             if identifier.startswith(("pending:", "anniversary:")) or identifier == "anniversary-1":
                 raise OutputProblem("invalid_item_id")
-            if allowed is not None and identifier not in allowed:
-                raise OutputProblem("unexpected_repair_item")
-            normalized = normalize_proposal(raw, manifest)
+            normalized = normalize_proposal(raw, manifest, zone=zone)
+            subject = normalized.get("subject", "self")
+            if not isinstance(subject, str) or (subject != "self" and not subject.startswith("entity:")):
+                raise OutputProblem("invalid_proposal", "details.subject",
+                                    detail="subject 使用 self 或有来源的 entity: 引用，第三方归因写在 attribution。")
             if (normalized.get("discourse_basis") == "temporary_state"
                     and normalized.get("retention") == "short"
                     and normalized.get("valid_to") is None):
                 normalized["valid_to"] = stamp(now + timedelta(days=TEMPORARY_STATE_TTL_DAYS))
+            if normalized.get("retention") == "short" and normalized.get("valid_to") is None:
+                raise OutputProblem("invalid_proposal", "details.valid_to",
+                                    detail="retention=short 时请在 details 中补充 valid_to，使用晚于 valid_from 且带时区的到期时间。")
+            stage = "decode"
             proposal = decode_proposal(resolver, context, "", normalized)
+            stage = "validate"
             proposal = reflection.memory.writer.prepare_proposal(proposal)
             proposal, skipped_reason = _apply_epistemic_guardrail(proposal, now=now)
             if skipped_reason is None:
@@ -514,10 +564,20 @@ def validate_output(reflection, context, manifest, output):
                     reflection.memory.writer._head(context, proposal.target)
         except OutputProblem as error:
             problem = {"code": error.code, "path": error.path}
-        except TaskError as error:
-            problem = {"code": error.code, "path": "proposal"}
-        except (ValueError, TypeError, KeyError):
-            problem = {"code": "invalid_proposal", "path": "proposal"}
+            if error.detail:
+                problem["detail"] = error.detail
+        except (TaskError, ValueError, TypeError, KeyError) as error:
+            code = error.code if isinstance(error, TaskError) else "invalid_proposal"
+            detail = redact_text(" ".join(str(error).split()))[:240]
+            problem = {"code": code, "path": "proposal", **({"detail": detail} if detail else {})}
+        if problem and problem["code"] == "invalid_proposal":
+            problem.setdefault("detail", {
+                "format": "核对提案结构，details 中每个 field 仅填写一次并提供对应的 value。",
+                "decode": "核对 operation、evidence_handles、事实字段和目标编号是否符合提案格式。",
+                "validate": "核对来源与目标版本，以及事实的置信度、保留方式和有效期。",
+            }[stage])
+            logger.warning("记忆反思提案校验失败 code=invalid_proposal index=%d stage=%s path=%s",
+                           index + 1, stage, problem["path"])
         if (type(identifier) is not str or not identifier.strip() or len(identifier) > 128
                 or problem and problem["code"] == "invalid_item_id"):
             identifier = "item-" + str(index + 1).zfill(4)
@@ -527,34 +587,34 @@ def validate_output(reflection, context, manifest, output):
         candidates.append(candidate)
         identifiers.setdefault(identifier, []).append(candidate)
     rejected = []
-    timezone_name = "Asia/Shanghai"
-    try:
-        settings = reflection.memory.settings.read(context)[0] if reflection.memory.settings else {}
-        timezone_name = settings.get("memory.reflection_timezone", timezone_name)
-    except Exception:
-        pass
+    anniversary_ids = {key for key in allowed or () if key == "anniversary-1" or key.startswith("anniversary:")}
     anniversary_candidates, anniversary_rejected = anniversaries.validate_candidates(
-        output.get("anniversaries", []), context=context,
+        output.get("anniversaries", []) if allowed is None or anniversary_ids else [], context=context,
         resolve_evidence=lambda handle: resolver.resolve(context, None, handle),
-        timezone_name=timezone_name, at=reflection.tasks.now())
+        timezone_name=zone.key, at=now)
+    if allowed is not None and "anniversary-1" not in anniversary_ids:
+        anniversary_candidates = [item for item in anniversary_candidates if item["item_id"] in anniversary_ids]
+        anniversary_rejected = []
     rejected.extend(anniversary_rejected)
     pending = {v["operation_id"]: v for v in manifest.get("pending", [])}
     for index, decision in enumerate(output.get("pending_decisions", [])):
-        identifier, groups, problem = "decision-" + str(index + 1), set(), None
+        operation_id = decision.get("operation_id") if isinstance(decision, dict) else None
+        identifier = "pending:" + operation_id if isinstance(operation_id, str) else None
+        if allowed is not None and identifier not in allowed:
+            continue
+        groups, problem = set(), None
         try:
             if type(decision) is not dict or set(decision) != {"operation_id", "decision"}:
                 raise OutputProblem("invalid_decision")
-            operation_id = decision["operation_id"]
             if type(operation_id) is not str or operation_id not in pending or decision["decision"] not in ("accept", "discard"):
                 raise OutputProblem("invalid_decision")
-            identifier = "pending:" + operation_id
-            if allowed is not None and identifier not in allowed:
-                raise OutputProblem("unexpected_repair_item")
             proposal = pending[operation_id]["proposal"]
             groups = {"fact:" + codec.proposal(proposal).fact_key}
             if proposal.get("target"):
                 groups.add("target:" + proposal["target"]["atom_id"])
         except (ValueError, TypeError, KeyError):
+            if allowed is None:
+                identifier = "decision-" + str(index + 1)
             problem = {"code": "invalid_decision", "path": "pending_decisions"}
         candidate = {"item_id": identifier, "raw": decision, "groups": groups,
                      "problem": problem, "kind": "decision"}
@@ -629,9 +689,14 @@ def validate_output(reflection, context, manifest, output):
             decisions.append(candidate["raw"])
     # A repair must account for every unresolved item; omission is not success.
     if allowed is not None:
-        for identifier in sorted(set(allowed) - set(identifiers)):
+        missing = set(allowed) - set(identifiers)
+        if anniversary_candidates or anniversary_rejected:
+            missing.discard("anniversary-1")
+            missing.difference_update(item["item_id"] for item in anniversary_candidates)
+        for identifier in sorted(missing):
             rejected.append({"item_id": identifier, "raw": None, "kind": "missing",
-                             "problem": {"code": "missing_repair_item", "path": "proposals"}})
+                             "problem": {"code": "missing_repair_item", "path": "proposals",
+                                         "detail": "请按待修清单逐条填写原编号，不能按位置推断编号。"}})
     atmosphere_calibration, safety_hit_verdicts = _validate_group_calibration(output, manifest)
     result = {"summary": redact_text(output["summary"]), "proposals": proposals,
               "pending_decisions": decisions, "anniversaries": anniversary_candidates,

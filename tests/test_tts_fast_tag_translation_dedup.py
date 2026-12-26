@@ -24,13 +24,14 @@ from astrbot_host.core_reply import (
 )
 from astrbot_host.core_reply_media_prompt import finalize_core_reply_media_prompt
 from astrbot_host.core_reply_native_send import SendMessageToUserTool
-from astrbot_host.core_reply_segmentation import prepare_core_reply_segmentation
+from astrbot_host.core_reply_segmentation import _StreamingVoiceProtocolFilter, prepare_core_reply_segmentation
 from astrbot_host.core_reply_voice import (
     _captured_speech,
     capture_core_voice_message,
     clean_core_voice_response_text,
     observe_core_voice_response,
     prepare_core_reply_voice_message,
+    voice_turn_note,
 )
 from astrbot_host.core_reply_voice_authoring import (
     bind_core_voice_authoring,
@@ -43,6 +44,7 @@ from companion_v2.conversation.voice_markup import visible_speech
 from companion_v2.conversation.voice_reply import (
     VoiceReplyPolicy,
     _has_chinese_translation,
+    detected_speech_language,
     planned_speech,
     separate_spoken,
 )
@@ -107,6 +109,62 @@ class FastTagTranslationDedupTests(unittest.TestCase):
     zh = VoiceReplyPolicy(
         trigger_mode="always", generation_mode="model_tag", language="zh", foreign_text_mode="translation",
     )
+
+    def test_translation_turn_asks_for_one_visible_answer(self):
+        for policy in (self.ja_tr, self.en_tr, self.zh, self.ja_bi):
+            note = voice_turn_note({"voice_reply_policy": policy})
+            self.assertEqual("同一意思只答一次" in note, policy in (self.ja_tr, self.en_tr))
+
+    def test_shortened_translation_matches_on_both_sides_of_voice_boundary(self):
+        first = "视频我这边没加载出来，可你说的“片尾”…导演大人自己也说了只是测试嘛。"
+        shorter = "视频我这边没加载出来，不过老大都说是测试了嘛。"
+        speech = "動画は見られなかったけど、テストだったんだよね。"
+        tag = f'<pc_tts lang="ja">{speech}</pc_tts>'
+        for source, expected in (
+            (first + "\n\n" + tag + shorter, first),
+            (first + tag + "\n\n" + shorter, first),
+            (tag + first + "\n\n" + shorter, first),
+            (first + tag + shorter.rstrip("。") + "！！", first),
+            (first + tag + shorter + "发张截图吧。", first + "发张截图吧。"),
+            (tag + first + "\n\n" + shorter + "\n再试试吧。", first + "\n再试试吧。"),
+            (first + tag + first, first),
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(separate_spoken(source, self.ja_tr), (expected, ((0, speech),)))
+                for step in (1, 7, len(source)):
+                    stream = _StreamingVoiceProtocolFilter(self.ja_tr)
+                    parts = [stream.feed(source[i:i + step]) for i in range(0, len(source), step)]
+                    self.assertEqual(("".join(parts) + stream.finish()).strip(), expected)
+                    self.assertEqual(stream.visible_text.strip(), expected)
+                    self.assertEqual(stream.voice_spans(), ((0, speech, "ja", False),))
+
+    def test_same_opening_preserves_corrections_separate_tags_and_other_targets(self):
+        opening = "视频我这边没加载出来，"
+        tag = '<pc_tts lang="ja">テストだよ。</pc_tts>'
+        for original, followup in (
+            ("导演说今天是第2次测试。", "导演说今天是第3次测试。"),
+            ("导演说今天是测试。", "导演说今天不是测试。"),
+            ("导演说今天是测试。", "导演说今天是测试吗？"),
+            ("导演说大家今天继续做测试。", "明天继续做测试。"),
+            ("导演说今天是测试。", "请再发一次。"),
+        ):
+            first, second = opening + original, opening + followup
+            source = first + tag + second
+            self.assertEqual(separate_spoken(source, self.ja_tr)[0], first + second)
+            stream = _StreamingVoiceProtocolFilter(self.ja_tr)
+            self.assertEqual("".join(stream.feed(c) for c in source) + stream.finish(), first + second)
+
+        line = opening + "麻烦发张截图吧。"
+        for source in (
+            tag + line + "\n\n" + tag + line,
+            f'<pc_reply slot="1">{line}</pc_reply><pc_reply slot="2">{tag}{line}</pc_reply>',
+            f'<pc_tts style="sing">テストだよ。</pc_tts>{line}\n\n{line}',
+            tag + line + f"\n\n`{line}`",
+        ):
+            self.assertEqual(separate_spoken(source, self.ja_tr)[0].count(line), 2)
+            stream = _StreamingVoiceProtocolFilter(self.ja_tr)
+            events = stream.feed_routed(source) + stream.finish_routed()
+            self.assertEqual("".join(value for kind, value in events if kind == "text").count(line), 2)
 
     def test_a1_variants_dedup_preceding_prose_and_trailing_translation(self):
         cases = (
@@ -354,6 +412,9 @@ class _RepairProvider:
     def __init__(self, *outputs):
         self.outputs, self.calls = list(outputs), []
 
+    def get_model(self):
+        return "core-reply-model"
+
     async def text_chat(self, **kwargs):
         self.calls.append({"contexts": deepcopy(kwargs["contexts"]), "func_tool": kwargs["func_tool"]})
         output = self.outputs.pop(0)
@@ -547,6 +608,131 @@ class TogetherSplitTtsPayloadTests(unittest.TestCase):
         for name, raw, expected in cases:
             with self.subTest(name=name):
                 self.assertEqual(TogetherSpeechMethods._split_tts_payload(raw), expected)
+
+
+class StreamingVoiceRestatementDedupTests(unittest.TestCase):
+    """Streaming _StreamingVoiceProtocolFilter matches batch separate_spoken() on post-tag restatements."""
+
+    ja_tr = VoiceReplyPolicy(
+        trigger_mode="always",
+        generation_mode="model_tag",
+        language="ja",
+        foreign_text_mode="translation",
+        segment_mode="whole",
+        conversion_scope="full",
+        direction_mode="fishaudio",
+    )
+    zh = VoiceReplyPolicy(
+        trigger_mode="always",
+        generation_mode="model_tag",
+        language="zh",
+        foreign_text_mode="translation",
+        segment_mode="whole",
+        conversion_scope="full",
+        direction_mode="fishaudio",
+    )
+    ja_bi = VoiceReplyPolicy(
+        trigger_mode="always",
+        generation_mode="model_tag",
+        language="ja",
+        foreign_text_mode="bilingual",
+        segment_mode="whole",
+        conversion_scope="full",
+        direction_mode="fishaudio",
+    )
+
+    @staticmethod
+    def _run_stream(policy, source, step):
+        filt = _StreamingVoiceProtocolFilter(policy)
+        out = [filt.feed(source[i:i + step]) for i in range(0, len(source), step)]
+        out.append(filt.finish())
+        return "".join(out), filt.voice_spans(), filt.visible_text
+
+    def test_incident_1348_zh_inside_ja_translation_dedups_across_chunk_sizes(self):
+        source = (
+            "<pc_tts>突然说什么呢</pc_tts>突然说什么呢\n"
+            f"{LLM_SEGMENT_MARKER}\n"
+            "<pc_tts>外面确实有人这么叫过，不过归根结底也只是每天多练了多少的差距罢了</pc_tts>"
+            "外面确实有人这么叫过，不过归根结底也只是每天多练了多少的差距罢了"
+        )
+        expected = (
+            "突然说什么呢\n"
+            f"{LLM_SEGMENT_MARKER}\n"
+            "外面确实有人这么叫过，不过归根结底也只是每天多练了多少的差距罢了"
+        )
+        batch_vis, batch_spans = separate_spoken(source, self.ja_tr)
+        self.assertEqual(batch_vis, expected)
+        self.assertEqual([detected_speech_language(sp) for _, sp in batch_spans], ["zh", "zh"])
+        for step in (1, 4, 7, len(source)):
+            with self.subTest(step=step):
+                stream_vis, stream_spans, visible_text = self._run_stream(self.ja_tr, source, step)
+                self.assertEqual(stream_vis, expected)
+                self.assertEqual(visible_text, expected)
+                self.assertEqual([detected_speech_language(sp) for _, sp, _, _ in stream_spans], ["zh", "zh"])
+
+    def test_streaming_and_batch_dedup_variants_in_ja_translation(self):
+        cases = (
+            ("cue_and_punct", "<pc_tts>[sigh] 突然说什么呢。</pc_tts>突然说什么呢", "突然说什么呢。"),
+            ("explicit_zh_lang", '<pc_tts lang="zh">突然说什么呢</pc_tts>突然说什么呢', "突然说什么呢"),
+            ("parenthesized", "<pc_tts>突然说什么呢</pc_tts>（突然说什么呢）", "突然说什么呢"),
+            ("label_prefixed", "<pc_tts>突然说什么呢</pc_tts>翻译：突然说什么呢", "突然说什么呢"),
+            ("newline_copy", "<pc_tts>突然说什么呢</pc_tts>\n突然说什么呢", "突然说什么呢"),
+            ("short_two_chars", "<pc_tts>干嘛</pc_tts>干嘛", "干嘛"),
+            (
+                "punct_before_split_marker",
+                f"<pc_tts>突然说什么呢。</pc_tts>突然说什么呢\n{LLM_SEGMENT_MARKER}\n下一句",
+                f"突然说什么呢。\n{LLM_SEGMENT_MARKER}\n下一句",
+            ),
+            ("fallback_foreign_ja_dup", "<pc_tts>何言ってるの</pc_tts>何言ってるの", "何言ってるの"),
+            ("fallback_foreign_en_dup", "<pc_tts>Hello</pc_tts>Hello", "Hello"),
+        )
+        for name, source, expected in cases:
+            with self.subTest(name=name):
+                batch_vis, _ = separate_spoken(source, self.ja_tr)
+                self.assertEqual(batch_vis.strip(), expected)
+                for step in (1, 4, len(source)):
+                    stream_vis, _, _ = self._run_stream(self.ja_tr, source, step)
+                    self.assertEqual(stream_vis, expected)
+
+    def test_non_translation_modes_dedup_post_tag_restatement(self):
+        cases = (
+            ("zh_exact", self.zh, "<pc_tts>突然说什么呢</pc_tts>突然说什么呢", "突然说什么呢"),
+            ("zh_paren_with_next", self.zh, "<pc_tts>晚安。</pc_tts>（晚安。）明天见。", "晚安。明天见。"),
+            ("ja_bilingual_dup", self.ja_bi, "<pc_tts>おやすみ</pc_tts>おやすみ", "おやすみ"),
+            ("ja_bilingual_trans", self.ja_bi, "<pc_tts>おやすみ</pc_tts>晚安", "おやすみ晚安"),
+        )
+        for name, policy, source, expected in cases:
+            with self.subTest(name=name):
+                batch_vis, _ = separate_spoken(source, policy)
+                self.assertEqual(batch_vis, expected)
+                for step in (1, 4, len(source)):
+                    stream_vis, _, _ = self._run_stream(policy, source, step)
+                    self.assertEqual(stream_vis, expected)
+
+    def test_distinct_chinese_continuation_preserved_with_fast_fail(self):
+        cases = (
+            ("diff_zh_after_zh_tag", "<pc_tts>突然说什么呢</pc_tts>不过也无所谓吧", "突然说什么呢不过也无所谓吧"),
+            ("comma_continuation_lang_zh", '<pc_tts lang="zh">突然说什么呢</pc_tts>，不过无所谓', "突然说什么呢，不过无所谓"),
+            (
+                "split_two_zh_tags",
+                f"<pc_tts>突然说什么呢</pc_tts>\n{LLM_SEGMENT_MARKER}\n<pc_tts>下一句</pc_tts>",
+                f"突然说什么呢\n{LLM_SEGMENT_MARKER}\n下一句",
+            ),
+            ("shared_prefix_diverges", "<pc_tts>今天天气真好</pc_tts>今天天气真糟糕", "今天天气真好今天天气真糟糕"),
+        )
+        for name, source, expected in cases:
+            with self.subTest(name=name):
+                batch_vis, _ = separate_spoken(source, self.ja_tr)
+                self.assertEqual(batch_vis, expected)
+                for step in (1, 4, len(source)):
+                    stream_vis, _, _ = self._run_stream(self.ja_tr, source, step)
+                    self.assertEqual(stream_vis, expected)
+
+        # Fast-fail latency check: first mismatching char flushes immediately without waiting for finish().
+        filt = _StreamingVoiceProtocolFilter(self.ja_tr)
+        self.assertEqual(filt.feed("<pc_tts>突然说什么呢</pc_tts>"), "突然说什么呢")
+        self.assertEqual(filt.feed("不"), "不")
+        self.assertEqual(filt.feed("过算了") + filt.finish(), "过算了")
 
 
 if __name__ == "__main__":

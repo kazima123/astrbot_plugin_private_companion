@@ -7,6 +7,8 @@ window.CompanionStateEditor = (() => {
   const windowFields=new Set(["typing_enabled","typing_refresh_seconds"]);
   const maintenance=window.CompanionStateMaintenance;
   const contact=window.CompanionStateContact;
+  const weekly=window.CompanionWeeklySchedule;
+  const weeklyField="planning_weekly_schedule";
   const configKinds=new Set(["settings","home","intensity","maintenance","health","hunger","cycle","planning","weather","datetime","mood","patrol"]);
   const configFields=kind=>kind==="settings"?fields:maintenance?.fields(kind)||[];
   const categoryOf=kind=>kind==="home"?"home":kind==="contact"?"contact":kind==="planning"||kind==="wording"?"planning":kind==="weather"?"weather":kind==="datetime"?"datetime":kind==="settings"?"presentation":"maintenance";
@@ -16,6 +18,7 @@ window.CompanionStateEditor = (() => {
     :isHomeCommand(command)?"home"
     :["configure","configure_role"].includes(command?.action)&&Object.keys(command.changes).length>0&&Object.keys(command.changes).every(key=>maintenance?.fields("weather").includes(key))?"weather"
       :["configure","configure_role"].includes(command?.action)&&Object.keys(command.changes).some(key=>maintenance?.fields("planning").includes(key))?"planning"
+        :["configure","configure_role"].includes(command?.action)&&Object.hasOwn(command.changes,"planning_timezone")?"datetime"
         :command?.action==="cycle.align"||["configure","configure_role"].includes(command?.action)&&Object.keys(command.changes).some(key=>!fields.includes(key))?"maintenance":"presentation";
   const cache=new Map();
   const origins=new Map();
@@ -23,9 +26,10 @@ window.CompanionStateEditor = (() => {
   const messages={configuration_revision_conflict:"配置已被更新，填写内容已保留。请读取当前版本后核对。",
     record_revision_conflict:"日程已被更新，填写内容已保留。请读取当前版本后核对。",
     role_cycle_settings_conflict:"周期配置已变化，填写内容已保留。请读取当前参数后核对校准。",
-    role_cycle_alignment:"请按当前周期长度填写校准方式和周期日。",cycle_configuration_invalid:"请核对周期模式、时区和表达偏好。",
+    role_cycle_alignment:"请按当前周期长度填写校准方式和周期日。",
     state_configuration_invalid:"请核对各项设置的类型与范围。",planning_timezone_invalid:"请填写有效的 IANA 规划时区，例如 Asia/Shanghai。",
     state_presence_priority_invalid:"展示优先策略需为自定义短状态优先或在线状态优先。",
+    state_background_gate_engine_invalid:"请选择有效的后台状态与日记智能预筛引擎（自动优先 Laya JEV / 轻量 LLM 辅助 / 仅本地规则）。",
     state_mood_settings:"请核对心情动力学：概率需在 0 到 1 之间，单轮幅度 1–4，半衰期 5–1440 分钟。",
     role_state_humanized:"请核对每日巡视：保留天数需在 3–180 之间，巡视时刻形如 04:00（24 小时制，不带秒与时区）。",
     planning_weather_max_age_invalid:"天气信息最长沿用时间需在 5–120 分钟之间。",
@@ -33,12 +37,14 @@ window.CompanionStateEditor = (() => {
     cycle_configuration_invalid:"请核对周期模式、时区、阶段时长与各阶段的精力偏移和表达引导。",
     planning_prompt_invalid:"规划偏好最多 4096 个字，请核对后保存。",
     planning_density_invalid:"请选择有效的日程密度（简约留白 / 均衡日常 / 充实全天）。",
+    state_cycle_hint_mode_invalid:"请选择有效的普通聊天阶段表达建议模式（保留默认 / 仅用角色阶段偏好 / 关闭额外阶段建议）。",
     invalid_contact_preference:"请核对免打扰时段、时区、暂停时间和联系偏好。",
     contact_configuration_invalid:"请核对当前对象的联系设置，刷新后再保存。",
     invalid_configuration_value:"请核对设置的类型与范围。",invalid_weight:"联系权重必须大于 0。",invalid_precision:"联系权重最多保留 6 位小数。",
     state_view_stale:"角色或权限已变化，请读取当前版本后核对。",calendar_closed:"日程已取消或不存在。",
     planning_weather_location_required:"请先在本页填写角色天气地点，再启用天气感知。",
     planning_annual_calendars_invalid:"请核对年度日历的数据格式、日期范围与年份。",
+    planning_weekly_schedule_invalid:"请核对固定课表的安排名称、起止时间和周次。同一天生效的固定安排不能重叠，使用单双周或周次时请填起始日期。",
     calendar_presence_target_invalid:"只有角色计划可以设置公开短状态。",calendar_presence_invalid:"请只填写日程公开文案。",
     calendar_text_invalid:"公开文案最多 8 个字，可留空。",core_access_required:"当前账号没有修改权限。",
     authorization_denied:"当前授权不足，请刷新核对。",dashboard_identity_required:"请重新登录 AstrBot 管理界面。",
@@ -156,9 +162,20 @@ window.CompanionStateEditor = (() => {
           if(notify){category=categoryOf(kind);say("当前角色编辑令牌尚未就绪，请先刷新状态或重新选择窗口后再试。",true);emit();}
           return false;
         }
+        const defaultFor=key=>key==="presence_priority"?"custom_first"
+          :key==="planning_density"?"sparse"
+          :key===weeklyField?""
+          :(key==="reply_state_injection_mode"||key==="proactive_state_injection_mode")?"full"
+          :key==="reply_cycle_hint_mode"?"default"
+          :key==="background_gate_engine"?"auto_jev"
+          :undefined;
+        const readSetting=key=>{
+          const val=status.settings?.[key];
+          return val===undefined?defaultFor(key):val;
+        };
         if(kind!=="settings") {
           const fields=maintenance?.fields(kind)||[];
-          const invalidKeys=fields.filter(key=>!maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]));
+          const invalidKeys=fields.filter(key=>!maintenance.validField(key,readSetting(key)));
           if(!fields.length||invalidKeys.length) {
             if(notify) {
               category=categoryOf(kind);
@@ -169,9 +186,10 @@ window.CompanionStateEditor = (() => {
             return false;
           }
         }
-        const base=Object.fromEntries(editableFields(kind).map(key=>[key,key==="presence_priority"?(status.settings?.[key]??"custom_first"):key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings[key]]));
+        const base=Object.fromEntries(editableFields(kind).map(key=>[key,readSetting(key)]));
         draft={kind,base,token,windowToken:status.edit_token,roleToken:status.role_edit_token,
           values:{...base},implicit:!notify,currentPhase:status.state?.cycle_timeline?.phase,
+          timezonePolicy:status.timezone_policy||status.sleep_schedule||null,
           ...(kind==="weather"?{weatherLocationParts:maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};
       } else if(kind==="align") {
         if(!maintenance?.canAlign(status))return;
@@ -189,6 +207,12 @@ window.CompanionStateEditor = (() => {
       if(!form)return;
       const dirty=draftDirty();
       const hint=form.querySelector("[data-state-draft-hint]");if(hint)hint.hidden=!dirty;
+      const weeklyProblem=form.querySelector("[data-weekly-problem]");
+      if(weeklyProblem&&weekly){
+        const text=dirty?weekly.problem(draft.values[weeklyField]||""):"";
+        weeklyProblem.textContent=text;
+        weeklyProblem.hidden=!text;
+      }
       const reset=form.querySelector('[data-state-edit="reset"]');if(reset)reset.disabled=busy||!!pending||!dirty;
       const homeCount=form.querySelector("[data-state-home-count]");
       if(homeCount)homeCount.textContent=Object.keys(maintenance.homeFeatures).filter(name=>draft.values[name+"_enabled"]&&draft.values["home_show_"+name]).length+" 项允许展示";
@@ -199,6 +223,43 @@ window.CompanionStateEditor = (() => {
     }
     function input(event) {
       if(!draft||busy)return;
+      if(weekly&&draft.kind==="planning"&&!pending) {
+        const control=event.target,form=control.closest?.("form");
+        weekly.rememberPanels(draft,form);
+        if(control.dataset?.weeklyImport!==undefined) {
+          if(event.type==="input")return;
+          const file=control.files?.[0],source=draft,previous=source.values[weeklyField];
+          source.weeklyImport=file;
+          const isCurrent=()=>draft===source&&source.weeklyImport===file&&source.values[weeklyField]===previous&&!pending&&!busy;
+          if(file)void weekly.importFile(file).then(value=>{
+            if(!isCurrent())return;
+            source.values[weeklyField]=value;
+            source.weeklyRaw=false;
+            source.weeklyReplacements?.clear();
+            say("已导入课表，保存后生效。");
+            emit();
+          }).catch(problem=>{
+            if(!isCurrent())return;
+            say(problem.message,true);
+            emit();
+          });
+          return;
+        }
+        if(control.dataset?.weeklyInput) {
+          try {
+            if(weekly.input(draft,control,event.type)){say("");emit();}
+            else syncDraftControls(form);
+          } catch (problem) {
+            say(problem.message,true);
+            emit();
+          }
+          return;
+        }
+        if(control.dataset?.stateField===weeklyField){
+          draft.weeklyRaw=true;
+          draft.weeklyReplacements?.clear();
+        }
+      }
       const weatherPart=event.target.dataset?.stateWeatherLocation;
       if(draft.kind==="weather"&&weatherPart&&Object.hasOwn(draft.weatherLocationParts,weatherPart)) {
         draft.weatherLocationParts[weatherPart]=event.target.value;
@@ -273,7 +334,8 @@ window.CompanionStateEditor = (() => {
         ||Object.keys(body.changes||{}).some(name=>windowFields.has(name)))){
         say("请先明确选择当前角色的私聊窗口，再保存窗口设置。",true);emit();return;
       }
-      if(!recover)body={...body,operation_key:crypto.randomUUID()};
+      if(!recover)body={...body,operation_key:crypto.randomUUID?.()??
+        Array.from(crypto.getRandomValues(new Uint8Array(16)),byte=>byte.toString(16).padStart(2,"0")).join("")};
       const original={...scope},request=structuredClone(body);
       pendingKind=recover?pendingKind:draft?.kind;
       pending=request;remember(original.storage,request,pendingKind);busy=true;say("正在保存…");emit();
@@ -311,12 +373,14 @@ window.CompanionStateEditor = (() => {
           values:{...base,...Object.fromEntries(touched.map(key=>[key,previous.values[key]]))},stale:false};
       } else if(configKinds.has(previous.kind)) {
         const names=editableFields(previous.kind),touched=names.filter(key=>String(previous.values[key])!==String(previous.base[key]));
-        const base=Object.fromEntries(names.map(key=>[key,key==="presence_priority"?(fresh.settings?.[key]??"custom_first"):fresh.settings[key]]));
+        const base=Object.fromEntries(names.map(key=>[key,key==="presence_priority"?(fresh.settings?.[key]??"custom_first")
+          :key===weeklyField?(fresh.settings?.[key]??""):fresh.settings[key]]));
         const weatherLocationChanged=previous.kind==="weather"&&JSON.stringify(previous.weatherLocationParts)
           !==JSON.stringify(maintenance.weatherLocationParts(previous.base.planning_weather_location));
         draft={kind:previous.kind,base,token:previous.kind==="settings"&&windowSelected()?fresh.edit_token:fresh.role_edit_token,
           windowToken:fresh.edit_token,roleToken:fresh.role_edit_token,
           values:{...base,...Object.fromEntries(touched.map(key=>[key,previous.values[key]]))},currentPhase:fresh.state?.cycle_timeline?.phase,
+          timezonePolicy:fresh.timezone_policy||fresh.sleep_schedule||null,
           ...(previous.kind==="weather"?{weatherLocationParts:weatherLocationChanged?{...previous.weatherLocationParts}
             :maintenance.weatherLocationParts(base.planning_weather_location)}:{}),stale:false};
       } else if(previous.kind==="align") {
@@ -343,6 +407,26 @@ window.CompanionStateEditor = (() => {
         }
         return true;
       }
+      const weeklyButton=event.target.closest("[data-weekly-action]");
+      if(weeklyButton&&weekly) {
+        if(!draft||draft.kind!=="planning"||busy||pending)return true;
+        try {
+          if(weekly.action(draft,weeklyButton)) {
+            say("");
+            emit();
+            const action=weeklyButton.dataset.weeklyAction;
+            const focusId={mode:draft.weeklyRaw?"state-weekly-json":"state-weekly-mode",
+              "remove-slot":"state-weekly-add-slot","remove-override":"state-weekly-add-override",
+              "remove-replacement":`state-weekly-add-replacement-${weeklyButton.dataset.weeklyIndex}`,
+              remove:"state-weekly-add"}[action];
+            if(focusId)document.getElementById(focusId)?.focus({preventScroll:true});
+          }
+        } catch(problem) {
+          say(problem.message,true);
+          emit();
+        }
+        return true;
+      }
       const annualActionBtn=event.target.closest("[data-state-annual-action]");
       if(annualActionBtn) {
         if(!draft||busy||pending)return true;
@@ -360,6 +444,8 @@ window.CompanionStateEditor = (() => {
       if(action==="reset"&&!busy&&draft){
         draft.values={...draft.base};
         if(draft.kind==="weather")draft.weatherLocationParts=maintenance.weatherLocationParts(draft.base.planning_weather_location);
+        draft.weeklyReplacements?.clear();
+        draft.weeklyNewDate="";
         say("已重置为上次保存的值。");emit();
       }
       if(action==="recover")send(true);
@@ -396,7 +482,7 @@ window.CompanionStateEditor = (() => {
       const title=maintenance?.titles[kind]||"QQ 展示设置";
       const tokenReady=typeof (kind==="settings"&&windowSelected()?status.edit_token:status.role_edit_token)==="string";
       const kindFields=kind==="settings"||kind==="align"?[]:(maintenance?.fields(kind)||[]);
-      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>!maintenance.validField(key,status.settings?.[key]));
+      const invalidFields=kind==="settings"||kind==="align"?[]:kindFields.filter(key=>!maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]));
       const unavailable=!tokenReady||(kind==="settings"?!editableFields(kind).every(key=>key==="typing_refresh_seconds"?Number.isInteger(status.settings?.[key])&&status.settings[key]>=1&&status.settings[key]<=10:key==="presence_priority"?(status.settings?.[key]===undefined||validPresencePriority(status.settings[key])):typeof status.settings?.[key]==="boolean")
         :kind==="align"?!maintenance.canAlign(status):!kindFields.length||invalidFields.length>0);
       const unavailableReason=!unavailable?"":!tokenReady?"角色编辑令牌尚未就绪，请先读取或刷新当前角色状态"
@@ -467,7 +553,6 @@ window.CompanionStateEditor = (() => {
       const showBody=configPanel===null||configPanel==="body";
       const showPresentation=configPanel===null||configPanel==="presentation";
       const showPlanning=configPanel===null||configPanel==="planning";
-      const items=status.calendar?.items||[],plans=items.map((item,index)=>({item,index})).filter(({item})=>item.kind==="role_plan");
       const pendingText=pending?.action==="contact.configure"?Object.entries(pending.changes).map(([key,value])=>contact.label(key,status.contact)+"："+(typeof value==="boolean"?(value?"开启":"关闭"):String(value).slice(0,100))).join("；")
         :["configure","configure_role"].includes(pending?.action)?Object.entries(pending.changes).map(([key,value])=>`${({typing_enabled:"输入提示",typing_refresh_seconds:"刷新秒数",presence_enabled:"自定义短状态",online_status_enabled:"在线状态",presence_priority:"展示优先策略"})[key]||maintenance?.label(key)}：${typeof value==="boolean"?(value?"开启":"关闭"):key==="presence_priority"?(value==="online_first"?"在线状态优先":"自定义短状态优先"):String(value).slice(0,100)}`).join("；")
         :pending?maintenance?.pendingText(pending)||`日程 ${pending.id} · 公开文案：${pending.data.presence||"留空"}`:"";
@@ -493,15 +578,16 @@ window.CompanionStateEditor = (() => {
         ${category==="presentation"?feedback:""}
         ${draft&&category==="presentation"?form():`<button type="button" class="memory-button" data-state-edit="settings" ${locked||typeof (windowSelected()?status.edit_token:status.role_edit_token)!=="string"?"disabled":""}>编辑展示设置</button>`}
         </section>`:"";
-      const calendarMarkup=showPlanning?calendarEditor?.markup({items:plans,locked,escape:e})||"":"";
+      const calendarMarkup=showPlanning?plansMarkup(locked):"";
       const planningMarkup=showPlanning&&maintenance?.planningSummary?`<section id="state-planning" class="panel state-edit-panel state-planning-panel">${maintenance.planningSummary(status,e)}${category==="planning"&&draft?.kind!=="wording"?feedback:""}
-        ${draft&&category==="planning"&&draft.kind==="planning"?form():`<button type="button" class="memory-button" data-state-edit="planning" ${locked||typeof status.role_edit_token!=="string"||!maintenance.fields("planning").every(key=>maintenance.validField(key,status.settings?.[key]))?"disabled":""}>编辑日程与规划设置</button>`}</section>`:"";
+        ${draft&&category==="planning"&&draft.kind==="planning"?form():`<button type="button" class="memory-button" data-state-edit="planning" ${locked||typeof status.role_edit_token!=="string"||!maintenance.fields("planning").every(key=>maintenance.validField(key,key==="planning_density"?(status.settings?.[key]??"sparse"):status.settings?.[key]))?"disabled":""}>编辑日程与规划设置</button>`}</section>`:"";
       const wordingMarkup=showPlanning&&draft?.kind==="wording"&&category==="planning"?`<section class="panel state-edit-panel state-wording-panel">${category==="planning"?feedback:""}${form()}</section>`:"";
       return body+presentationMarkup+planningMarkup+calendarMarkup+wordingMarkup+(pending&&category==="contact"?`<section class="panel state-edit-panel"><h3>联系安排请求待核对</h3>${feedback}</section>`:"");
     }
-    function plansMarkup() {
-      const items=status?.calendar?.items||[],plans=items.map((item,index)=>({item,index})).filter(({item})=>item.kind==="role_plan");
-      return calendarEditor?.markup({items:plans,locked:busy||loading||!!pending||draftDirty(),escape:e})||"";
+    function plansMarkup(locked=busy||loading||!!pending||draftDirty()) {
+      const items=(status?.calendar?.items||[]).map((item,index)=>({item,index}))
+        .filter(({item})=>["role_plan","commitment"].includes(item.kind));
+      return calendarEditor?.markup({items,locked,escape:e})||"";
     }
     return {setScope,setStatus,invalidate,open,markup,plansMarkup,click,input,submit,discardIfPristine,
       get requiredFeature(){
@@ -514,12 +600,13 @@ window.CompanionStateEditor = (() => {
           if(isHomeCommand(pending))return "home";
           if(keys.length&&keys.every(key=>maintenance?.fields("weather").includes(key)))return "weather";
           if(keys.some(key=>maintenance?.fields("planning").includes(key)))return "planning";
+          if(keys.includes("planning_timezone"))return "datetime";
           if(keys.some(key=>key.startsWith("cycle_")))return "cycle";
           if(keys.some(key=>key.startsWith("planning_")))return "planning";
           if(keys.some(key=>key.startsWith("mood_")))return "mood";
           if(keys.some(key=>key.startsWith("daily_state_patrol_")))return "patrol";
           if(keys.includes("humanized_state_intensity")||keys.includes("energy_expression_prompt"))return "energy";
-          if(keys.some(key=>["typing_enabled","typing_refresh_seconds","presence_enabled","online_status_enabled"].includes(key)))return "presentation";
+          if(keys.some(key=>fields.includes(key)))return "presentation";
           if(keys.some(key=>["health_enabled","health_expression_prompt"].includes(key)))return "health";
           if(keys.some(key=>["hunger_enabled","hunger_expression_prompt"].includes(key)))return "hunger";
         }

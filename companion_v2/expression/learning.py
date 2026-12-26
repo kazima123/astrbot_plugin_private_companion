@@ -10,7 +10,7 @@ import re
 import unicodedata
 from typing import Mapping
 
-from .rule_details import FORM_SCHEMA, normalize as normalize_form
+from .rule_details import FORM_SCHEMA, LIMITS as FORM_LIMITS, normalize as normalize_form
 
 logger = logging.getLogger(__name__)
 
@@ -49,99 +49,56 @@ INTENTS = frozenset({
 })
 _INTENT_SPLIT_RE = re.compile(r"[,，/|、;；]+")
 _INTENT_SPACE_RE = re.compile(r"[\s\-]+")
-_INTENT_SYNONYMS: dict[str, str] = {
-    # any
-    "all": "any", "general": "any", "default": "any", "none": "any",
-    "unspecified": "any", "unlimited": "any", "通用": "any", "不限": "any",
-    "全部": "any", "任意": "any", "无限制": "any", "默认": "any",
-    # acknowledgement
-    "ack": "acknowledgement", "acknowledge": "acknowledgement", "agree": "acknowledgement",
-    "agreement": "acknowledgement", "confirm": "acknowledgement", "confirmation": "acknowledgement",
-    "affirm": "acknowledgement", "affirmation": "acknowledgement", "response": "acknowledgement",
-    "reply": "acknowledgement", "echo": "acknowledgement",
-    "回应": "acknowledgement", "确认": "acknowledgement", "附和": "acknowledgement",
-    "赞同": "acknowledgement", "认同": "acknowledgement", "应答": "acknowledgement",
-    "接话": "acknowledgement", "认可": "acknowledgement",
-    # question
-    "ask": "question", "asking": "question", "query": "question", "inquiry": "question",
-    "inquire": "question", "curious": "question", "curiosity": "question", "qa": "question",
-    "提问": "question", "询问": "question", "发问": "question", "疑问": "question",
-    "追问": "question", "问答": "question", "好奇": "question",
-    # request
-    "ask_for": "request", "favor": "request", "favour": "request", "demand": "request",
-    "order": "request", "command": "request",
-    "请求": "request", "要求": "request", "拜托": "request", "请托": "request",
-    # help
-    "assist": "help", "assistance": "help", "advice": "help", "advise": "help",
-    "explain": "help", "explanation": "help", "guide": "help", "guidance": "help",
-    "suggest": "help", "suggestion": "help", "solve": "help", "troubleshoot": "help",
-    "answer": "help",
-    "帮助": "help", "协助": "help", "求助": "help", "解答": "help",
-    "解释": "help", "建议": "help", "指导": "help", "帮忙": "help",
-    # comfort
-    "console": "comfort", "consolation": "comfort", "soothe": "comfort",
-    "reassure": "comfort", "reassurance": "comfort", "support": "comfort",
-    "empathy": "comfort", "empathetic": "comfort", "care": "comfort", "caring": "comfort",
-    "encourage": "comfort", "encouragement": "comfort",
-    "安慰": "comfort", "安抚": "comfort", "宽慰": "comfort", "鼓励": "comfort",
-    "共情": "comfort", "体贴": "comfort", "关心": "comfort", "陪伴": "comfort",
-    # play
-    "playful": "play", "joke": "play", "joking": "play", "humor": "play",
-    "humour": "play", "humorous": "play", "fun": "play", "funny": "play",
-    "meme": "play", "wit": "play", "witty": "play",
-    "玩梗": "play", "开玩笑": "play", "玩笑": "play", "搞笑": "play",
-    "幽默": "play", "玩闹": "play", "打趣": "play", "逗乐": "play", "整活": "play",
-    # tease
-    "teasing": "tease", "banter": "tease", "roast": "tease", "roasting": "tease",
-    "mock": "tease", "mocking": "tease", "sarcasm": "tease", "sarcastic": "tease",
-    "tsukkomi": "tease", "kidding": "tease",
-    "吐槽": "tease", "调侃": "tease", "揶揄": "tease", "损友": "tease",
-    "反讽": "tease", "毒舌": "tease", "互怼": "tease",
-    # intimacy
-    "intimate": "intimacy", "affection": "intimacy", "affectionate": "intimacy",
-    "flirt": "intimacy", "flirting": "intimacy", "coquetry": "intimacy",
-    "sweet": "intimacy", "romantic": "intimacy", "clingy": "intimacy",
-    "tender": "intimacy", "warm": "intimacy",
-    "亲密": "intimacy", "亲昵": "intimacy", "撒娇": "intimacy", "暧昧": "intimacy",
-    "示好": "intimacy", "贴贴": "intimacy", "温柔": "intimacy", "甜蜜": "intimacy", "宠溺": "intimacy",
-    # boundary
-    "refuse": "boundary", "refusal": "boundary", "decline": "boundary",
-    "reject": "boundary", "rejection": "boundary", "limit": "boundary",
-    "serious": "boundary", "warning": "boundary", "warn": "boundary", "stop": "boundary",
-    "拒绝": "boundary", "婉拒": "boundary", "边界": "boundary", "底线": "boundary",
-    "严肃": "boundary", "制止": "boundary", "提醒": "boundary",
-    # emotion
-    "emotional": "emotion", "express": "emotion", "expression": "emotion",
-    "vent": "emotion", "venting": "emotion", "complain": "emotion",
-    "complaint": "emotion", "complaining": "emotion", "rant": "emotion",
-    "mood": "emotion", "feeling": "emotion", "feelings": "emotion",
-    "emoting": "emotion", "share_feeling": "emotion",
-    "情绪": "emotion", "抒情": "emotion", "情感": "emotion", "抱怨": "emotion",
-    "倾诉": "emotion", "宣泄": "emotion", "感叹": "emotion", "感慨": "emotion",
-    "表达情绪": "emotion",
-    # casual
-    "chat": "casual", "chitchat": "casual", "chit_chat": "casual",
-    "smalltalk": "casual", "small_talk": "casual", "daily": "casual",
-    "everyday": "casual", "relaxed": "casual", "informal": "casual",
-    "greeting": "casual", "greet": "casual", "farewell": "casual",
-    "goodbye": "casual", "hangout": "casual", "sharing": "casual",
-    "share": "casual", "narrative": "casual", "comment": "casual", "commentary": "casual",
-    "闲聊": "casual", "日常": "casual", "随便聊聊": "casual", "寒暄": "casual",
-    "问候": "casual", "打招呼": "casual", "道别": "casual", "晚安": "casual",
-    "早安": "casual", "分享": "casual", "聊天": "casual", "随口": "casual",
-    # proactive
-    "initiate": "proactive", "initiation": "proactive", "check_in": "proactive",
-    "checkin": "proactive", "follow_up": "proactive", "followup": "proactive",
-    "outreach": "proactive", "nudge": "proactive",
-    "主动": "proactive", "主动联系": "proactive", "开场": "proactive",
-    "找话题": "proactive", "破冰": "proactive", "回访": "proactive",
+_DIMENSION_ALIASES: Mapping[str, str] = {
+    "sentence_rhythm": "sentence_rhythm", "rhythm": "sentence_rhythm", "cadence": "sentence_rhythm",
+    "pacing": "sentence_rhythm", "sentence_length": "sentence_rhythm", "syntax": "sentence_rhythm",
+    "grammar": "sentence_rhythm", "句长": "sentence_rhythm", "节奏": "sentence_rhythm", "句式": "sentence_rhythm",
+    "emoji": "emoji", "emoticon": "emoji", "kaomoji": "emoji", "sticker": "emoji", "表情": "emoji", "颜文字": "emoji",
+    "punctuation": "punctuation", "punct": "punctuation", "symbol": "punctuation", "标点": "punctuation",
+    "directness": "directness", "tone": "directness", "bluntness": "directness", "politeness": "directness",
+    "indirectness": "directness", "直接程度": "directness", "语气": "directness",
+    "diction": "diction", "wording": "diction", "vocabulary": "diction", "phrasing": "diction",
+    "slang": "diction", "particle": "diction", "modal_particle": "diction",
+    "措辞": "diction", "用词": "diction", "口癖": "diction", "语气词": "diction",
+    "formatting": "formatting", "format": "formatting", "layout": "formatting",
+    "line_break": "formatting", "typography": "formatting", "排版": "formatting", "分段": "formatting",
+    "other": "other", "general": "other", "misc": "other", "mixed": "other", "style": "other", "其他": "other",
+}
+_RELATIONSHIP_STAGE_ALIASES: Mapping[str, str] = {
+    "stranger": "stranger", "new": "stranger", "unfamiliar": "stranger", "initial": "stranger",
+    "陌生": "stranger", "初识": "stranger",
+    "familiar": "familiar", "acquaintance": "familiar", "friend": "familiar", "friends": "familiar",
+    "friendly": "familiar", "casual": "familiar", "熟悉": "familiar", "熟人": "familiar", "朋友": "familiar",
+    "close": "close", "intimate": "close", "trusted": "close", "best_friend": "close", "partner": "close",
+    "亲密": "close", "亲近": "close", "挚友": "close",
+    "any": "any", "all": "any", "general": "any", "不限": "any", "任意": "any",
+}
+_EMOTION_GATE_ALIASES: Mapping[str, str] = {
+    "normal": "normal", "neutral": "normal", "calm": "normal", "casual": "normal",
+    "everyday": "normal", "stable": "normal", "平静": "normal", "日常": "normal", "普通": "normal", "常态": "normal",
+    "positive": "positive", "happy": "positive", "playful": "positive", "warm": "positive",
+    "cheerful": "positive", "excited": "positive", "amused": "positive", "joyful": "positive",
+    "积极": "positive", "开心": "positive", "轻松": "positive", "愉快": "positive",
+    "low": "low", "sad": "low", "down": "low", "tired": "low", "stressed": "low",
+    "anxious": "low", "upset": "low", "vulnerable": "low", "低落": "low", "难过": "low", "疲惫": "low",
+    "guarded": "guarded", "cautious": "guarded", "defensive": "guarded", "tense": "guarded",
+    "awkward": "guarded", "sensitive": "guarded", "serious": "guarded",
+    "戒备": "guarded", "谨慎": "guarded", "敏感": "guarded", "严肃": "guarded",
+    "any": "any", "all": "any", "general": "any", "不限": "any", "任意": "any",
+}
+_CHANNEL_ALIASES: Mapping[str, str] = {
+    "private": "private", "dm": "private", "私聊": "private",
+    "group": "group", "群聊": "group",
+    "proactive": "proactive", "主动": "proactive",
+    "qzone": "qzone", "空间": "qzone",
+    "tts": "tts", "voice": "tts", "语音": "tts",
 }
 APPLICABILITY_FIELDS = frozenset({
     "channels", "relationship_stages", "emotion_gates", "intent", "keywords",
 })
 MAX_KEYWORDS = 8
 MAX_KEYWORD_CHARS = 32
-MAX_SIGNALS_PER_RUN = 12
+MAX_SIGNALS_PER_RUN = 7
 MAX_SUMMARY_CHARS = 500
 MAX_OBSERVATION_CHARS = 800
 MAX_PROPOSAL_CHARS = 1200
@@ -164,7 +121,7 @@ LEARNING_SIGNAL_TOKENS = 400
 LEARNING_SUMMARY_TOKENS = 150
 LEARNING_ANSWER_SHARE = (2, 3)
 CHARS_PER_TOKEN = (9, 5)
-MODE_SIGNAL_CAPS = {"light": 3, "balanced": 6, "aggressive": 12}
+MODE_SIGNAL_CAPS = {"light": 3, "balanced": 6, "aggressive": MAX_SIGNALS_PER_RUN}
 
 
 def signal_limit(mode, max_output_tokens):
@@ -323,29 +280,55 @@ def forms_match_duplicate(left_form, right_form, *, left_handles=(), right_handl
     return False
 
 
+def _normalize_enum_token(raw_token: str, canonical, aliases: Mapping[str, str]) -> str | None:
+    """Match a trimmed token against canonical enum values and compact structural aliases."""
+    cleaned = unicodedata.normalize("NFKC", raw_token).strip().casefold()
+    if not cleaned:
+        return None
+    if cleaned in canonical:
+        return cleaned
+    if cleaned in aliases:
+        return aliases[cleaned]
+    underscored = _INTENT_SPACE_RE.sub("_", cleaned).strip("_")
+    if underscored in canonical:
+        return underscored
+    return aliases.get(underscored)
+
+
+def _normalize_dimension(raw_dimension: object, *, tolerate_minor: bool = False) -> str:
+    if not tolerate_minor:
+        if raw_dimension in DIMENSIONS:
+            return raw_dimension
+        raise ExpressionOutputParseError("invalid_signal", field_path="dimension")
+    if type(raw_dimension) is not str or not raw_dimension.strip():
+        raise ExpressionOutputParseError("invalid_signal", field_path="dimension")
+    mapped = _normalize_enum_token(raw_dimension, DIMENSIONS, _DIMENSION_ALIASES)
+    if mapped is not None:
+        return mapped
+    logger.debug("falling back unrecognized expression dimension %r to 'other'", raw_dimension)
+    return "other"
+
+
 def _normalize_intent_token(raw_token: str) -> str | None:
-    """Map one trimmed string token to a canonical ``INTENTS`` value if recognized."""
+    """Match one trimmed string token strictly against the 13-item canonical ``INTENTS`` enum."""
     cleaned = unicodedata.normalize("NFKC", raw_token).strip().casefold()
     if not cleaned:
         return None
     if cleaned in INTENTS:
         return cleaned
-    if cleaned in _INTENT_SYNONYMS:
-        return _INTENT_SYNONYMS[cleaned]
     underscored = _INTENT_SPACE_RE.sub("_", cleaned).strip("_")
     if underscored in INTENTS:
         return underscored
-    return _INTENT_SYNONYMS.get(underscored)
+    return None
 
 
 def _normalize_intent(raw_intent: object) -> str:
     """Defensively normalize LLM-produced ``applicability.intent`` into ``INTENTS``.
 
-    Handles ``None`` / blank strings / empty lists -> ``"any"``, lists (unwrapping
-    ``"any"`` or picking the first recognized canonical/synonym value), common
-    Chinese/English synonyms, delimited multi-intent strings, and safe fallback
-    to ``"any"`` for unrecognized string labels. Non-string/non-list types (such
-    as numbers, booleans, or dicts) still raise ``invalid_applicability``.
+    Accepts exact 13-item canonical enum strings (case-insensitive), ``None`` /
+    blank strings / empty lists -> ``"any"``, lists / delimited multi-intent
+    strings containing canonical values, and safely falls back to ``"any"`` for
+    unrecognized labels. Non-string/non-list types raise ``invalid_applicability``.
     """
     if raw_intent is None:
         return "any"
@@ -405,30 +388,66 @@ def normalize_applicability(raw=None, *, default_channels=None, tolerate_minor: 
                                     for value in channels_default)):
         raise ExpressionOutputParseError("invalid_applicability", field_path="applicability.channels")
 
-    def values(field, choices, fallback, *, maximum):
+    def values(field, choices, fallback, *, maximum, aliases=None):
         value = raw.get(field)
-        if value is None or value == []:
+        if value is None or value == [] or (tolerate_minor and type(value) is str and not value.strip()):
             return list(fallback)
-        if type(value) is not list or not value:
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        if any(type(item) is not str or item not in choices for item in value):
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        if tolerate_minor:
-            value = list(dict.fromkeys(value))
-        elif len(set(value)) != len(value):
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        if len(value) > maximum:
-            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
-        # ``any`` is the widest sentinel.  Models naturally write
-        # ``["close", "any"]`` to mean "close or anyone"; collapsing it to the
-        # sentinel keeps the same meaning without failing the whole extraction.
-        if "any" in value:
-            return ["any"]
-        return sorted(value, key=choices.index)
+        if not tolerate_minor:
+            if type(value) is not list or not value:
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            if any(type(item) is not str or item not in choices for item in value):
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            if len(set(value)) != len(value):
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            if len(value) > maximum:
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            # ``any`` is the widest sentinel.  Models naturally write
+            # ``["close", "any"]`` to mean "close or anyone"; collapsing it to the
+            # sentinel keeps the same meaning without failing the whole extraction.
+            if "any" in value:
+                return ["any"]
+            return sorted(value, key=choices.index)
 
-    channels = values("channels", CHANNELS, channels_default, maximum=len(CHANNELS))
-    stages = values("relationship_stages", RELATIONSHIP_STAGES, ("any",), maximum=len(RELATIONSHIP_STAGES))
-    emotions = values("emotion_gates", EMOTION_GATES, ("any",), maximum=len(EMOTION_GATES))
+        raw_tokens: list[str] = []
+        if type(value) is str:
+            raw_tokens = [part.strip() for part in _INTENT_SPLIT_RE.split(value) if part.strip()]
+        elif type(value) is list:
+            if any(item is not None and type(item) is not str for item in value):
+                raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+            for item in value:
+                if item is None:
+                    continue
+                for part in _INTENT_SPLIT_RE.split(item):
+                    cleaned = part.strip()
+                    if cleaned:
+                        raw_tokens.append(cleaned)
+        else:
+            raise ExpressionOutputParseError("invalid_applicability", field_path=f"applicability.{field}")
+
+        alias_map = aliases or {}
+        mapped: list[str] = []
+        unknown_tokens: list[str] = []
+        for token in raw_tokens:
+            resolved = _normalize_enum_token(token, choices, alias_map)
+            if resolved is not None:
+                if resolved not in mapped:
+                    mapped.append(resolved)
+            else:
+                unknown_tokens.append(token)
+        if unknown_tokens:
+            logger.debug("ignoring unrecognized applicability.%s tokens: %r", field, unknown_tokens)
+        if not mapped:
+            logger.debug("falling back applicability.%s %r to %r", field, value, list(fallback))
+            return list(fallback)
+        if "any" in mapped:
+            return ["any"]
+        return sorted(mapped, key=choices.index)[:maximum]
+
+    channels = values("channels", CHANNELS, channels_default, maximum=len(CHANNELS), aliases=_CHANNEL_ALIASES)
+    stages = values("relationship_stages", RELATIONSHIP_STAGES, ("any",),
+                    maximum=len(RELATIONSHIP_STAGES), aliases=_RELATIONSHIP_STAGE_ALIASES)
+    emotions = values("emotion_gates", EMOTION_GATES, ("any",),
+                      maximum=len(EMOTION_GATES), aliases=_EMOTION_GATE_ALIASES)
     intent = _normalize_intent(raw.get("intent", "any"))
 
     raw_keywords = raw.get("keywords", [])
@@ -498,12 +517,12 @@ def laya_intent_matches(applicability, decision):
 
 INSTRUCTION = """只观察可借鉴的表达形式：句长、节奏、标点、措辞、直接程度和排版，捕捉长期相处中自然耳濡目染的呼吸节拍、软化语气的小助词或熟稔接话方式。区分明确反馈与偶然写法，不从少量样本推断身份、性格、情绪、健康、关系或稳定偏好；证据不足就不提候选，一次说法不概括为长期习惯。
 每项引用输入中的真实 evidence_handle，写清可复用形式及使用条件；proposal 写成角色能以自身性格底色自然化用的表达习惯，而非机械复读；这里只提出待审核候选，不宣称已学习或保存。
-填写 applicability：channels 选 private/group/proactive/qzone/tts，必须包含来源频道；relationship_stages 选 stranger/familiar/close/any，emotion_gates 选 normal/positive/low/guarded/any，intent 选 acknowledgement/question/request/help/comfort/play/tease/intimacy/boundary/emotion/casual/proactive/any，keywords 最多 8 个简短情境词。any 表示“不限”，只能单独使用，不能与具体值并列。其他条件依据不足时用 any 或空关键词，不猜身份、关系或心情。条件是建议的使用范围，不是事实声明，应用时缺失不等于匹配。
+填写 applicability：channels 选 private/group/proactive/qzone/tts，必须包含来源频道；relationship_stages 选 stranger/familiar/close/any，emotion_gates 选 normal/positive/low/guarded/any，intent 严格从以下 13 个英文枚举值中选一个（勿填中文或近义词）：acknowledgement/question/request/help/comfort/play/tease/intimacy/boundary/emotion/casual/proactive/any，keywords 最多 8 个简短情境词。any 表示“不限”，只能单独使用，不能与具体值并列。其他条件依据不足时用 any 或空关键词，不猜身份、关系或心情。条件是建议的使用范围，不是事实声明，应用时缺失不等于匹配。
 每条候选都必须填写 expression：kind=style 时 pattern 是能被自然改写的具体说法；kind=grammar 时 pattern 是可复用的句法结构。observation 和 expression.situation 说明证据发生的情境，不要用“口语化、自然、简短”代替实际模板；语法习惯不要伪装成口头禅。实在没有具体形式时返回空 signals，不要省略 expression 字段凑候选。
 仅输出符合给定 JSON Schema 的 JSON，不附推理过程。"""
 
 FORM_INSTRUCTION = """每条候选填写 expression：kind=style 是具体情境表达，pattern 保留有辨识度的短说法或带占位的说法，例如在彼此已有共识、不需解释时用“懂的都懂”；kind=grammar 是可复用句法，pattern 写出结构，例如“先用两三个字确认，再省略主语接一句补充”。situation 说明何时合适，avoid 说明何时别用，proposal 说明角色怎样自然化用。
-不要把“更自然、简短口语化、温柔一些”这样的泛泛评价当作学到的表达。短而有辨识度的原话可以保留，长句、私人经历和身份信息不照搬；一次出现可成为局部情境候选，但不要宣称是长期习惯。样本、情境、说法、用法须对应，不能编造证据。对照 existing_rules 与 existing_pattern_index 的情境与模板：同一说法、同一用法即使 observation 或 proposal 有新措辞也不要另提候选；已拒绝或已停用的规则也不要擅自复活。同一情境下不同的说法，以及相同说法在真正不同情境中的用法可以共存。"""
+不要把“更自然、简短口语化、温柔一些”这样的泛泛评价当作学到的表达。短而有辨识度的原话可以保留，长句、私人经历和身份信息不照搬；优先提炼短促自然的接话节奏、口癖与态度，不要将用中文逗号拼接多个分句的书面长句（尤其是 18 字以上多逗号例句）沉淀为长期复用的表达规则；一次出现可成为局部情境候选，但不要宣称是长期习惯。样本、情境、说法、用法须对应，不能编造证据。对照 existing_rules 与 existing_pattern_index 的情境与模板：同一说法、同一用法即使 observation 或 proposal 有新措辞也不要另提候选；已拒绝或已停用的规则也不要擅自复活。同一情境下不同的说法，以及相同说法在真正不同情境中的用法可以共存。"""
 
 MODE_GUIDANCE = {
     "light": "轻量学习：只提炼跨情境通用的句长、停顿呼吸感、标点和排版习惯，最多提出{limit}条。不要提取场景短语或口头禅。",
@@ -600,6 +619,7 @@ class ExpressionLearningOutput:
     summary: str
     signals: tuple[StyleSignal, ...]
     rejected_signals: tuple[RejectedStyleSignal, ...] = ()
+    truncated_signals: int = 0
 
 
 def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | frozenset[str],
@@ -618,11 +638,12 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
         # ``dimension_note``) when relay APIs do not enforce ``additionalProperties: false``.
         # Ignore unknown keys via whitelist extraction instead of discarding valid rules.
         logger.debug("ignoring unknown signal keys at %s: %s", prefix, sorted(extra))
-    dimension = item["dimension"]
+    try:
+        dimension = _normalize_dimension(item["dimension"], tolerate_minor=tolerate_invalid_signals)
+    except ExpressionOutputParseError:
+        raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.dimension") from None
     observation, proposal = item["observation"], item["proposal"]
     confidence, references = item["confidence"], item["evidence_handles"]
-    if dimension not in DIMENSIONS:
-        raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.dimension")
     if type(observation) is not str or not observation.strip():
         raise ExpressionOutputParseError("invalid_signal", field_path=f"{prefix}.observation")
     if len(observation) > MAX_OBSERVATION_CHARS:
@@ -652,6 +673,8 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
                                            key=CHANNELS.index)
     if type(confidence) not in (int, float) or not math.isfinite(confidence) or not 0 <= confidence <= 1:
         raise ExpressionOutputParseError("invalid_confidence", field_path=f"{prefix}.confidence")
+    if tolerate_invalid_signals and isinstance(references, list):
+        references = [ref.strip() if type(ref) is str else ref for ref in references]
     if (not isinstance(references, list) or not references or
             any(type(reference) is not str or reference not in allowed_evidence for reference in references)):
         raise ExpressionOutputParseError("invalid_evidence", field_path=f"{prefix}.evidence_handles")
@@ -659,12 +682,60 @@ def _validate_signal(item: object, index: int, *, allowed_evidence: set[str] | f
         references = list(dict.fromkeys(references))
     elif len(set(references)) != len(references):
         raise ExpressionOutputParseError("invalid_evidence", field_path=f"{prefix}.evidence_handles")
+    raw_expression = item["expression"]
+    if tolerate_invalid_signals and isinstance(raw_expression, Mapping):
+        coerced_expr = {}
+        raw_kind = raw_expression.get("kind")
+        coerced_expr["kind"] = raw_kind.strip().lower() if type(raw_kind) is str else raw_kind
+        for field_name, max_len in FORM_LIMITS.items():
+            raw_val = raw_expression.get(field_name)
+            if raw_val is None and field_name == "avoid":
+                raw_val = ""
+            if type(raw_val) is str and len(raw_val) > max_len:
+                raw_val = raw_val.strip()[:max_len].strip()
+            coerced_expr[field_name] = raw_val
+        raw_expression = coerced_expr
     try:
-        expression = normalize_form(item["expression"])
+        expression = normalize_form(raw_expression)
     except (TypeError, ValueError):
         raise ExpressionOutputParseError("invalid_expression_form", field_path=f"{prefix}.expression") from None
     return StyleSignal(dimension, observation.strip(), proposal.strip(), applicability, float(confidence),
                        tuple(references), expression)
+
+
+def _recover_truncated_learning_json(raw_text: str) -> dict[str, object] | None:
+    """Salvage complete ``signals`` items from a truncated expression-learning JSON response."""
+    decoder = json.JSONDecoder()
+    summary = ""
+    summary_match = re.search(r'"summary"\s*:\s*', raw_text)
+    if summary_match is not None:
+        try:
+            parsed_summary, _ = decoder.raw_decode(raw_text, summary_match.end())
+            if isinstance(parsed_summary, str):
+                summary = parsed_summary
+        except json.JSONDecodeError:
+            pass
+    signals_match = re.search(r'"signals"\s*:\s*\[', raw_text)
+    if signals_match is None:
+        return None
+    pos = signals_match.end()
+    length = len(raw_text)
+    recovered: list[object] = []
+    while pos < length:
+        while pos < length and raw_text[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= length or raw_text[pos] == "]":
+            break
+        try:
+            item, end_pos = decoder.raw_decode(raw_text, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(item, Mapping):
+            recovered.append(dict(item))
+        pos = end_pos
+    if not recovered:
+        return None
+    return {"summary": summary, "signals": recovered}
 
 
 def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], default_channels=None,
@@ -683,10 +754,10 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     runs), each candidate is validated independently so valid signals in the
     same batch are preserved while invalid ones are recorded in
     ``rejected_signals`` (and minor formatting overshoots such as extra
-    advisory keys, overlong summaries, or duplicated valid evidence handles are
-    normalized rather than discarding the entire paid completion); if a
-    non-empty batch produces zero valid signals, the first concrete parse
-    failure is raised with its exact field path.
+    advisory keys, overlong summaries, duplicated valid evidence handles, or
+    tail-truncated JSON arrays are recovered rather than discarding the entire
+    paid completion); if a non-empty batch produces zero valid signals, the
+    first concrete parse failure is raised with its exact field path.
     """
     if type(raw) is str:
         value = raw.strip()
@@ -697,7 +768,11 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
         try:
             raw = json.loads(value)
         except json.JSONDecodeError as error:
-            raise ExpressionOutputParseError("invalid_json", field_path="$") from error
+            recovered = _recover_truncated_learning_json(value) if tolerate_invalid_signals else None
+            if recovered is None:
+                raise ExpressionOutputParseError("invalid_json", field_path="$") from error
+            logger.info("[CompanionV2] 表达学习 JSON 截断容错恢复 salvaged_signals=%d", len(recovered["signals"]))
+            raw = recovered
     if not isinstance(raw, Mapping):
         raise ExpressionOutputParseError("invalid_shape", field_path="$")
     if tolerate_invalid_signals:
@@ -706,18 +781,25 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
     elif set(raw) != {"summary", "signals"}:
         raise ExpressionOutputParseError("invalid_shape", field_path="$")
     summary, signals = raw["summary"], raw["signals"]
-    ceiling = MAX_SIGNALS_PER_RUN if type(limit) is not int else min(limit, MAX_SIGNALS_PER_RUN)
+    ceiling = MAX_SIGNALS_PER_RUN if type(limit) is not int else max(0, min(limit, MAX_SIGNALS_PER_RUN))
     if type(summary) is not str:
         raise ExpressionOutputParseError("invalid_shape", field_path="summary")
     if len(summary) > MAX_SUMMARY_CHARS:
         if not tolerate_invalid_signals:
             raise ExpressionOutputParseError("invalid_shape", field_path="summary")
         summary = summary.strip()[:MAX_SUMMARY_CHARS]
-    if not isinstance(signals, list) or len(signals) > ceiling:
+    if not isinstance(signals, list):
+        raise ExpressionOutputParseError("invalid_shape", field_path="signals")
+    over_limit = len(signals) > ceiling
+    if over_limit and not tolerate_invalid_signals:
         raise ExpressionOutputParseError("invalid_shape", field_path="signals")
     accepted = []
     rejected = []
+    truncated_signals = 0
     for index, item in enumerate(signals):
+        if len(accepted) >= ceiling:
+            truncated_signals = len(signals) - index
+            break
         try:
             accepted.append(_validate_signal(item, index, allowed_evidence=allowed_evidence,
                                              default_channels=default_channels,
@@ -726,7 +808,42 @@ def parse_output(raw: object, *, allowed_evidence: set[str] | frozenset[str], de
             if not tolerate_invalid_signals:
                 raise
             rejected.append(RejectedStyleSignal(index, error.reason, error.field_path))
+    if over_limit:
+        if truncated_signals > 0:
+            logger.warning(
+                "[CompanionV2] 表达学习返回信号条数超出单轮上限，已截断保留前 %d 条有效信号 "
+                "received=%d limit=%d kept=%d rejected=%d truncated=%d",
+                len(accepted),
+                len(signals),
+                ceiling,
+                len(accepted),
+                len(rejected),
+                truncated_signals,
+            )
+        elif not accepted:
+            logger.warning(
+                "[CompanionV2] 表达学习返回信号条数超出单轮上限，且全部候选校验失败即将拒收 "
+                "received=%d limit=%d kept=0 rejected=%d truncated=0",
+                len(signals),
+                ceiling,
+                len(rejected),
+            )
+        else:
+            logger.warning(
+                "[CompanionV2] 表达学习返回信号条数超出单轮上限，过滤无效项后保留 %d 条有效信号（未发生截断） "
+                "received=%d limit=%d kept=%d rejected=%d truncated=0",
+                len(accepted),
+                len(signals),
+                ceiling,
+                len(accepted),
+                len(rejected),
+            )
     if signals and not accepted and rejected:
         first = rejected[0]
         raise ExpressionOutputParseError(first.reason, field_path=first.field_path, rejected_count=len(rejected))
-    return ExpressionLearningOutput(summary.strip(), tuple(accepted), rejected_signals=tuple(rejected))
+    return ExpressionLearningOutput(
+        summary.strip(),
+        tuple(accepted),
+        rejected_signals=tuple(rejected),
+        truncated_signals=truncated_signals,
+    )

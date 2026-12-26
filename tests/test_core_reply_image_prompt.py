@@ -7,17 +7,26 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import astrbot_data_root
-from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+try:
+    from astrbot.core.agent.message import Message, TextPart, dump_messages_with_checkpoints
+except ImportError:
+    from astrbot.core.agent.message import Message, TextPart, dump_messages as dump_messages_with_checkpoints
 from astrbot.core.provider.entities import ProviderRequest
 
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA
 from astrbot_host.core_reply_image_prompt import (core_image_tool_contract, core_image_tools,
                                                   inject_core_image_prompt)
+from astrbot_host.core_reply_image_prompt import (append_image_scene_context,
+                                                  image_scene_context_requested,
+                                                  prepare_image_scene_context,
+                                                  scene_weather_constraint,
+                                                  should_attach_image_scene_context)
 from astrbot_host.core_reply_perception import inject_core_reply_perception_context
 from astrbot_host.core_reply_tools import native_tool_name
 from astrbot_host.native_extensions.host_events import prepare_native_host_request
 from companion_v2.conversation.media.output_settings import DEFAULTS
 from companion_v2.execution.models import TaskError
+from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, SubjectKind
 
 
@@ -192,7 +201,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(values)
 
     def test_native_tool_names_and_actual_delivery_step_are_explained(self):
-        self.inject(values={**DEFAULTS, "prompt_format": "natural"})
+        self.inject(values={**DEFAULTS, "prompt_format": "natural", "image_delivery_mode": "model_review"})
         prompt = self.request.system_prompt
         self.assertIn(native_tool_name("image.generate"), prompt)
         self.assertIn(native_tool_name("image.edit"), prompt)
@@ -200,7 +209,7 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("来张自拍看看", prompt)
         self.assertIn("连贯的自然语言", prompt)
         self.assertIn("send_message_to_user", prompt)
-        self.assertIn('"type":"image"', prompt)
+        self.assertIn("messages 仅含图片项", prompt)
         self.assertIn("session 留空", prompt)
         self.assertIn('reference_indices=[]', prompt)
         self.assertIn("host_image_limit", prompt)
@@ -318,6 +327,111 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(native_tool_name("image.generate"), self.request.system_prompt)
         self.assertNotIn("_image_reference_material", self.state)
 
+    async def test_scene_guidance_uses_one_verified_weather_snapshot_and_user_overrides(self):
+        at = datetime(2026, 10, 20, 16, 5, 12, 456789, tzinfo=timezone.utc)
+        weather = {"basis": "external_current_observation", "role_location": "杭州",
+                   "condition": "小雨", "temperature_c": 10,
+                   "observed_at": "2026-10-20T16:00:00Z",
+                   "valid_until": "2026-10-20T17:05:00Z"}
+        async def read_weather(*_args, **_kwargs):
+            return {"state": "succeeded", "payload": weather}
+        tasks = NS(now=Mock(return_value=at), check_context_access=Mock(return_value=Outcome.success(True)))
+        application = NS(tasks=tasks, messages=NS(timezone_name="Asia/Shanghai"),
+                         perception_settings=None, tools=NS(weather=NS(execute=read_weather)))
+        state = {}
+        session = NS(application=application, context=self.session.context, state=state,
+                     assert_current=lambda: None)
+        guidance = await prepare_image_scene_context(session)
+        self.assertIn("当前拍摄时段", guidance)
+        self.assertIn("2026-10-21T00:05:12+08:00", guidance)
+        self.assertNotIn("456789", guidance)
+        self.assertIn("小雨", guidance)
+        self.assertIn("temperature_c", guidance)
+        self.assertIn("约10°C", guidance)
+        self.assertIn("不要因室外低温强制穿厚外套", guidance)
+        self.assertIn("指定服装优先于温度建议", guidance)
+        self.assertIs(state["_image_scene_weather"], weather)
+
+        # Diffusion prompt must never receive Chinese meta-instructions or raw weather JSON.
+        arguments = {"prompt": "在窗边看书"}
+        append_image_scene_context(session, "image.generate", arguments)
+        self.assertIn("在窗边看书", arguments["prompt"])
+        self.assertIn("nighttime, ambient evening lighting", arguments["prompt"])
+        self.assertIn("soft rainy atmosphere", arguments["prompt"])
+        for forbidden in ("当前拍摄时段", "不得为了表现时间", "用户指定拍摄时间优先", "不要为展示天气", "observed_at", "valid_until", "{"):
+            self.assertNotIn(forbidden, arguments["prompt"])
+
+        # Explicit user time cue stays respected without conflicting lighting.
+        explicit_args = {"prompt": "白天海滩自拍，明确穿短袖"}
+        append_image_scene_context(session, "image.generate", explicit_args)
+        self.assertNotIn("nighttime", explicit_args["prompt"])
+        self.assertIn("明确穿短袖", explicit_args["prompt"])
+
+        # Once the chat LLM already received the full Chinese guidance in its turn note,
+        # append_image_scene_context leaves the model-authored visual prompt untouched.
+        self.state["_image_scene_context"] = guidance
+        self.state["_image_scene_clock"] = state["_image_scene_clock"]
+        self.state["_image_scene_weather"] = weather
+        self.inject()
+        self.assertIn("当前拍摄时段", self.state["_turn_notes"]["image"])
+        self.assertTrue(self.state["_image_scene_turn_note_delivered"])
+        authored_args = {"prompt": "cozy desk portrait"}
+        append_image_scene_context(self.session, "image.generate", authored_args)
+        self.assertEqual(authored_args["prompt"], "cozy desk portrait")
+
+    def test_scene_context_prefetch_requires_a_clear_permitted_image_request(self):
+        with patch("astrbot_host.core_reply_image_prompt.effective_settings", return_value=DEFAULTS):
+            with patch("astrbot_host.core_reply_image_prompt.image_request_denial", return_value=None):
+                self.assertTrue(image_scene_context_requested(self.session))
+                self.prepared["native_input"].text = "晚上好"
+                self.assertFalse(image_scene_context_requested(self.session))
+                self.prepared["native_input"].text = "给我画一张穿搭照"
+                with patch("astrbot_host.core_reply_image_prompt.image_request_denial",
+                           return_value=("image_requests_disabled", "disabled")):
+                    self.assertFalse(image_scene_context_requested(self.session))
+
+    async def test_scene_guidance_survives_weather_failure(self):
+        at = datetime(2026, 10, 20, 16, 5, tzinfo=timezone.utc)
+        async def unavailable(*_args, **_kwargs):
+            raise RuntimeError("offline")
+        application = NS(tasks=NS(now=Mock(return_value=at)), messages=NS(timezone_name="Asia/Shanghai"),
+                         perception_settings=None, tools=NS(weather=NS(execute=unavailable)))
+        session = NS(application=application, context=self.session.context, state={}, assert_current=lambda: None)
+        guidance = await prepare_image_scene_context(session)
+        self.assertIn("当前拍摄时段", guidance)
+        self.assertNotIn("当前角色地点天气", guidance)
+        arguments = {"prompt": "书桌前的自拍"}
+        append_image_scene_context(session, "image.generate", arguments)
+        self.assertIn("nighttime, ambient evening lighting", arguments["prompt"])
+        self.assertNotIn("当前拍摄时段", arguments["prompt"])
+
+    async def test_actual_artifact_edit_and_mask_edit_skip_scene_preparation_and_hints(self):
+        self.assertFalse(should_attach_image_scene_context("image.mask_edit", {"prompt": "局部微调"}))
+        self.assertFalse(should_attach_image_scene_context("image.edit", {"prompt": "保留原图", "artifact_id": "imgart_existing"}))
+        self.assertTrue(should_attach_image_scene_context("image.edit", {"prompt": "角色自拍"}))
+        self.assertTrue(should_attach_image_scene_context("image.generate", {"prompt": "角色自拍"}))
+
+        self.session.state["_image_scene_clock"] = {"period": "夜间", "night": True}
+        arguments = {"prompt": "保留原图仅微调", "artifact_id": "imgart_existing"}
+        append_image_scene_context(self.session, "image.edit", arguments)
+        self.assertEqual(arguments["prompt"], "保留原图仅微调")
+        mask_args = {"prompt": "只修背景"}
+        append_image_scene_context(self.session, "image.mask_edit", mask_args)
+        self.assertEqual(mask_args["prompt"], "只修背景")
+
+    def test_scene_weather_constraint_accepts_z_suffix_and_rejects_naive_timestamps(self):
+        at = datetime(2026, 10, 20, 16, 5, tzinfo=timezone.utc)
+        valid = {
+            "basis": "external_current_observation",
+            "role_location": "Tokyo",
+            "condition": "clear",
+            "observed_at": "2026-10-20T16:00:00Z",
+            "valid_until": "2026-10-20T17:00:00Z",
+        }
+        self.assertIn("Tokyo", scene_weather_constraint(valid, at))
+        naive = {**valid, "observed_at": "2026-10-20T16:00:00"}
+        self.assertEqual(scene_weather_constraint(naive, at), "")
+
     async def test_disabling_images_removes_only_owned_instruction_and_reference_suffix(self):
         self.inject()
         await inject_core_reply_perception_context(self.event, self.request)
@@ -326,6 +440,112 @@ class CoreReplyImagePromptTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.request.system_prompt, "当前 AstrBot 人格。")
         self.assertNotIn("image_reference_material", self.payload())
         self.assertEqual(self.request.extra_user_content_parts[0].text, "其他插件的材料")
+
+    def test_reference_driven_cosplay_edit_never_appends_room_brief_or_conflicting_lighting(self):
+        # Reference-driven image.edit (user attachment indices / pose / style / edit_source / edit_preserve)
+        # must skip ambient scene context completely.
+        self.assertFalse(should_attach_image_scene_context(
+            "image.edit",
+            {"prompt": "1girl, knight armor, castle", "reference_indices": [0], "reference_roles": ["pose", "identity"]},
+        ))
+        self.assertFalse(should_attach_image_scene_context(
+            "image.edit",
+            {"prompt": "1girl, cosplay outfit", "reference_roles": ["style", "identity"]},
+        ))
+        self.assertFalse(should_attach_image_scene_context(
+            "image.edit",
+            {"prompt": "keep background", "subject_mode": "edit_preserve"},
+        ))
+        # Saved identity + daily outfit selfie (no inbound reference_indices, no pose/edit roles) still attaches.
+        self.assertTrue(should_attach_image_scene_context(
+            "image.edit",
+            {"prompt": "角色自拍", "reference_indices": [], "reference_ids": ["base", "outfit"],
+             "reference_roles": ["identity", "outfit"]},
+        ))
+
+        self.session.state["_image_scene_clock"] = {"period": "傍晚", "night": False}
+        self.session.state["_image_scene_weather"] = {"condition": "多云"}
+        self.session.state["_image_scene_extension_visual_brief"] = (
+            "公寓客厅 / 暖桌角，有亚麻沙发、暖木矮桌、橄榄盆栽、编织地毯，未开灯·月光静谧，多云"
+        )
+
+        # Case 1: Cosplay pose transfer with user reference image
+        cosplay_args = {
+            "prompt": "1girl, black suit, heavy pouring rain, raindrops, dramatic stormy blue-grey cloudy sky, dramatic backlighting, outdoor",
+            "reference_indices": [0],
+            "reference_roles": ["pose", "identity"],
+        }
+        append_image_scene_context(self.session, "image.edit", cosplay_args)
+        self.assertNotIn("公寓客厅", cosplay_args["prompt"])
+        self.assertNotIn("亚麻沙发", cosplay_args["prompt"])
+        self.assertNotIn("golden hour", cosplay_args["prompt"])
+        self.assertNotIn("月光", cosplay_args["prompt"])
+
+        # Case 2: Prompt-only implicit attachment edit when session carries inbound image locators
+        from companion_v2.adapters.astrbot.native import NativeImageLocator
+        self.session.image_locators = (NativeImageLocator(0, "https://example.invalid/ref.jpg"),)
+        implicit_edit_args = {"prompt": "1girl, stone castle battlement, outdoor"}
+        append_image_scene_context(self.session, "image.edit", implicit_edit_args)
+        self.assertEqual(implicit_edit_args["prompt"], "1girl, stone castle battlement, outdoor")
+        self.session.image_locators = ()
+
+        # Case 3: Even image.generate never splices raw room/apartment ext_brief onto backend prompt,
+        # and skips conflicting golden-hour/overcast cues when an explicit outdoor/studio/lighting scene is set.
+        outdoor_gen = {
+            "prompt": "1girl, stone castle battlement, stone tower, dramatic cloudy sky, outdoor",
+        }
+        append_image_scene_context(self.session, "image.generate", outdoor_gen)
+        self.assertEqual(
+            outdoor_gen["prompt"],
+            "1girl, stone castle battlement, stone tower, dramatic cloudy sky, outdoor",
+        )
+
+        studio_gen = {"prompt": "1girl, standing portrait, simple white background"}
+        append_image_scene_context(self.session, "image.generate", studio_gen)
+        self.assertEqual(studio_gen["prompt"], "1girl, standing portrait, simple white background")
+
+        # Ordinary selfie prompt without explicit scene/lighting still receives clean time/weather cues
+        # while keeping raw Chinese apartment ext_brief out of the backend diffusion prompt.
+        selfie_gen = {"prompt": "书桌前的自拍"}
+        append_image_scene_context(self.session, "image.generate", selfie_gen)
+        self.assertIn("late afternoon, golden hour lighting", selfie_gen["prompt"])
+        self.assertNotIn("公寓客厅", selfie_gen["prompt"])
+        self.assertNotIn("亚麻沙发", selfie_gen["prompt"])
+
+    async def test_prepare_image_scene_context_avoids_contradictory_lighting_in_visual_hint(self):
+        at = datetime(2026, 10, 20, 10, 0, 0, tzinfo=timezone.utc)  # 18:00 Asia/Shanghai -> 傍晚 (golden hour)
+        ext_bus = NS(
+            context_providers=NS(
+                has_providers=lambda: True,
+                collect_visual_brief=lambda *_a, **_kw: _async_val("公寓客厅，未开灯·月光静谧，多云"),
+            )
+        )
+        application = NS(
+            tasks=NS(now=Mock(return_value=at)),
+            messages=NS(timezone_name="Asia/Shanghai"),
+            perception_settings=None,
+            tools=NS(weather=None),
+            _companion_extension_bus=ext_bus,
+        )
+        state = {}
+        session = NS(
+            application=application,
+            context=NS(scope=NS(kind=ScopeKind.PRIVATE, platform="qq"), role_binding=NS(role=NS(subject_id="role-1"))),
+            native_context=None,
+            state=state,
+            assert_current=lambda: None,
+        )
+        with patch("astrbot_host.extension_bus.extension_bus_for", return_value=ext_bus):
+            guidance = await prepare_image_scene_context(session)
+        self.assertIn("公寓客厅，未开灯·月光静谧", guidance)
+        self.assertIn("不要套用", guidance)
+        # Visual hint must not combine golden hour lighting with moonlight room brief.
+        self.assertNotIn("golden hour", state["_image_scene_visual_hint"])
+        self.assertIn("公寓客厅，未开灯·月光静谧", state["_image_scene_visual_hint"])
+
+
+async def _async_val(value):
+    return value
 
 
 if __name__ == "__main__":

@@ -76,7 +76,9 @@ test('所有已迁移页面都在判定名单内且零写死', () => {
                       'models-page.css', 'entrance.css', 'host-options.css',
                       'learning-hub.css', 'perception-subpages.css', 'state-config.css',
                       'storage-page.css', 'understanding-page.css', 'weather-source.css',
-                      'native-extension-panel.css']) {
+                      'native-extension-panel.css', 'home-loading.css', 'page-motion.css',
+                      'qzone-images.css', 'screen-observation.css', 'theme-skins.css',
+                      'tokens-bridge.css', 'ui-field-align.css']) {
     assert.ok(out.includes(name), name + ' 未出现在审计输出里');
     const line = out.split('\n').find(l => l.includes(name) && /^\s+[✓✗?]/.test(l)) || '';
     assert.match(line, /^  ✓/, name + ' 未通过：' + line.trim());
@@ -108,7 +110,7 @@ test('尺度令牌只在 tokens.css 声明一次', () => {
   const fs = require('node:fs');
   const dir = path.join(ROOT, 'pages', '陪伴小屋');
   for (const name of fs.readdirSync(dir).filter(f => f.endsWith('.css'))) {
-    if (name === 'tokens.css' || name === 'bundle.css') continue;
+    if (name === 'tokens.css' || name === 'bundle.css' || name === 'home-bundle.css' || name === 'subpages-bundle.css') continue;
     const text = fs.readFileSync(path.join(dir, name), 'utf8')
       .replace(/\/\*[\s\S]*?\*\//g, ' ');
     const defs = text.match(/--(?:r|sp|fs)-[a-z0-9]+\s*:/g) || [];

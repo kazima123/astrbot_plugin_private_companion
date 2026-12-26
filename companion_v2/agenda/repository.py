@@ -7,10 +7,19 @@ from datetime import datetime, timedelta
 import json
 import sqlite3
 
-from companion_v2.storage.runtime import StorageRuntime
+from companion_v2.storage.runtime import StorageRuntime, table_exists
 
 from .models import (AgendaError, AgendaTarget, Memo, Reminder, Schedule, encode, fingerprint,
                      open_item_expiry, restore_identity, stamp)
+
+
+OPEN_LOOP_FOLLOWUP_LEASE = timedelta(minutes=5)
+OPEN_LOOP_DELIVERY_LEASE = timedelta(minutes=30)
+_OPEN_LOOP_LEASE_PREFIX = "open-loop-followup-lease:"
+
+
+def _open_loop_lease_key(memo_id: str) -> str:
+    return _OPEN_LOOP_LEASE_PREFIX + str(memo_id)
 
 
 class AgendaRepository:
@@ -45,10 +54,32 @@ class AgendaRepository:
         if row is None:
             return None
         data = json.loads(row["record_json"])
+        raw_speaker = data.get("trigger_on_speaker_id")
+        speaker_id = str(raw_speaker).strip() if isinstance(raw_speaker, str) and raw_speaker.strip() else None
         return Reminder(reminder_id, AgendaTarget.restore(json.loads(row["target_json"])), row["revision"], row["state"],
                         row["memo_id"], data["message"], Schedule.restore(data["schedule"]),
                         restore_identity(data["requester"]), data["role_binding_revision"],
-                        data["authorization_action"], data["sequence"])
+                        data["authorization_action"], data["sequence"],
+                        trigger_on_speaker_id=speaker_id)
+
+    def list_speaker_arrival_reminders(self, target_key: str, speaker_id: str) -> tuple[Reminder, ...]:
+        """Return active reminders for ``target_key`` awaiting exact verified ``speaker_id``."""
+        cleaned = str(speaker_id or "").strip()
+        if not cleaned:
+            return ()
+        rows = self.runtime.read_all(
+            """SELECT reminder_id FROM agenda_reminders
+               WHERE target_key = ? AND state = 'active'
+                 AND json_extract(record_json, '$.trigger_on_speaker_id') = ?
+               ORDER BY created_at ASC, reminder_id ASC""",
+            (target_key, cleaned),
+        )
+        found: list[Reminder] = []
+        for row in rows:
+            item = self.reminder(row["reminder_id"])
+            if item is not None and item.state == "active" and item.trigger_on_speaker_id == cleaned:
+                found.append(item)
+        return tuple(found)
 
     def linked_reminder(self, memo_id: str) -> Reminder | None:
         row = self.runtime.read_one("SELECT reminder_id FROM agenda_reminders WHERE memo_id = ?", (memo_id,))
@@ -77,39 +108,105 @@ class AgendaRepository:
                     updated_at = excluded.updated_at""", (memo_id, timestamp, timestamp))
             return True
 
-    def claim_open_loop_followup(self, memo_id: str, *, at: datetime) -> bool:
-        timestamp = stamp(at)
+    def open_loop_followup_leased(self, memo_id: str, *, at: datetime) -> bool:
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (_open_loop_lease_key(memo_id),),
+        )
+        return row is not None and isinstance(row["value"], str) and row["value"] > stamp(at)
+
+    def claim_open_loop_followup(
+        self,
+        memo_id: str,
+        *,
+        at: datetime,
+        lease: timedelta = OPEN_LOOP_FOLLOWUP_LEASE,
+    ) -> bool:
+        now_stamp = stamp(at)
+        lease_until = stamp(at + lease)
+        lease_key = _open_loop_lease_key(memo_id)
         with self.runtime.transaction() as connection:
-            row = connection.execute("SELECT followup_count FROM agenda_open_loop_activity WHERE memo_id = ?",
-                                     (memo_id,)).fetchone()
+            row = connection.execute(
+                "SELECT followup_count FROM agenda_open_loop_activity WHERE memo_id = ?",
+                (memo_id,),
+            ).fetchone()
             if row is not None and row["followup_count"] > 0:
                 return False
-            connection.execute("""INSERT INTO agenda_open_loop_activity
-                (memo_id, last_context_at, context_count, last_followup_at, followup_count, updated_at)
-                VALUES (?, NULL, 0, ?, 1, ?)
-                ON CONFLICT(memo_id) DO UPDATE SET last_followup_at = excluded.last_followup_at,
-                    followup_count = agenda_open_loop_activity.followup_count + 1,
-                    updated_at = excluded.updated_at""", (memo_id, timestamp, timestamp))
+            existing = connection.execute(
+                "SELECT value FROM runtime_metadata WHERE key = ?",
+                (lease_key,),
+            ).fetchone()
+            if existing is not None and isinstance(existing["value"], str) and existing["value"] > now_stamp:
+                return False
+            connection.execute(
+                "INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES (?, ?)",
+                (lease_key, lease_until),
+            )
             return True
 
-    def record_open_loop_followup_delivery(self, memo_id: str, *, at: datetime) -> bool:
-        """Bind the claim to the message that actually reached the user.
+    def renew_open_loop_followup_lease(
+        self,
+        memo_id: str,
+        *,
+        at: datetime,
+        lease: timedelta = OPEN_LOOP_DELIVERY_LEASE,
+        connection=None,
+    ) -> None:
+        lease_key = _open_loop_lease_key(memo_id)
+        lease_until = stamp(at + lease)
+        if connection is not None:
+            connection.execute(
+                "INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES (?, ?)",
+                (lease_key, lease_until),
+            )
+            return
+        with self.runtime.transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO runtime_metadata (key, value) VALUES (?, ?)",
+                (lease_key, lease_until),
+            )
 
-        The scheduler claims a follow-up while selecting a candidate.  That
-        claim prevents duplicates, but its timestamp is not evidence that the
-        message was sent.  Only a confirmed delivery may open the reply-review
-        window.  The receipt carries its original ``delivered_at``, so a replay
-        writes the same value; a segmented message may advance to its latest
-        delivered part.
+    def release_open_loop_followup(self, memo_id: str, *, connection=None) -> None:
+        lease_key = _open_loop_lease_key(memo_id)
+        if connection is not None:
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (lease_key,))
+            return
+        with self.runtime.transaction() as conn:
+            conn.execute("DELETE FROM runtime_metadata WHERE key = ?", (lease_key,))
+
+    def record_open_loop_followup_delivery(self, memo_id: str, *, at: datetime) -> bool:
+        """Finalize follow-up accounting only when the message actually reached the user.
+
+        The scheduler takes a short lease while selecting a candidate so a crash,
+        skip, or cancellation never burns ``followup_count``. Only a confirmed
+        delivery marks ``followup_count = 1`` and opens the reply-review window.
         """
         timestamp = stamp(at)
+        lease_key = _open_loop_lease_key(memo_id)
         with self.runtime.transaction() as connection:
-            result = connection.execute(
-                """UPDATE agenda_open_loop_activity
-                   SET last_followup_at = ?, updated_at = ?
-                   WHERE memo_id = ? AND followup_count > 0""",
-                (timestamp, timestamp, memo_id))
-            return result.rowcount == 1
+            exists = connection.execute(
+                "SELECT 1 FROM agenda_memos WHERE memo_id = ?",
+                (memo_id,),
+            ).fetchone()
+            if exists is None:
+                connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (lease_key,))
+                return False
+            connection.execute(
+                """INSERT INTO agenda_open_loop_activity
+                    (memo_id, last_context_at, context_count, last_followup_at, followup_count, updated_at)
+                   VALUES (?, NULL, 0, ?, 1, ?)
+                   ON CONFLICT(memo_id) DO UPDATE SET
+                       last_followup_at = excluded.last_followup_at,
+                       followup_count = CASE
+                           WHEN agenda_open_loop_activity.followup_count > 0
+                               THEN agenda_open_loop_activity.followup_count
+                           ELSE 1
+                       END,
+                       updated_at = excluded.updated_at""",
+                (memo_id, timestamp, timestamp),
+            )
+            connection.execute("DELETE FROM runtime_metadata WHERE key = ?", (lease_key,))
+            return True
 
     def claim_open_loop_review(self, memo_id: str, *, at: datetime) -> bool:
         """Record one model-facing review after a delivered follow-up.
@@ -185,6 +282,21 @@ class AgendaRepository:
                 """UPDATE agenda_occurrences SET state = 'cancelled', revision = revision + 1, updated_at = ?
                    WHERE reminder_id = ? AND state != 'cancelled'""", (stamp(now), reminder.reminder_id),
             )
+            if table_exists(self.runtime, "agenda_reminder_followups"):
+                connection.execute(
+                    """UPDATE agenda_reminder_followups
+                       SET state = 'cancelled_by_user', next_followup_at = NULL, updated_at = ?
+                       WHERE reminder_id = ? AND state IN ('pending_initial', 'active')""",
+                    (stamp(now), reminder.reminder_id),
+                )
+            if table_exists(self.runtime, "agenda_dispatch_attempts"):
+                connection.execute(
+                    """DELETE FROM agenda_dispatch_attempts
+                       WHERE occurrence_id IN (
+                           SELECT occurrence_id FROM agenda_occurrences WHERE reminder_id = ?
+                       )""",
+                    (reminder.reminder_id,),
+                )
             if reminder.state == "active":
                 self.schedule(reminder, sequence=reminder.sequence, now=now)
 

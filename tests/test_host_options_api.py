@@ -202,6 +202,19 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.saved), 1)
         self.assertEqual(self.refreshed, 1)
 
+    async def test_poke_repair_only_applies_to_stored_fields(self):
+        self.config["poke"] = {"back_times": 3, "replies": [], "obsolete": 1}
+        current = await self.snapshot()
+        self.assertEqual(current["poke"]["replies"], list(PokePolicy().replies))
+        self.assertEqual(self.config["poke"]["replies"], [])
+        token = current["edit_tokens"]["poke"]
+        invalid = await self.call("poke", {"edit_token": token, "changes": {"replies": []}})
+        self.assertEqual(invalid["data"]["code"], "host_options_invalid")
+        self.assertFalse(self.saved)
+        saved = await self.call("poke", {"edit_token": token, "changes": {"enabled": True}})
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(self.config["poke"], {"back_times": 3, "enabled": True})
+
     async def test_received_poke_policy_is_updated_immediately(self):
         current = await self.snapshot()
         response = await self.call("poke", {
@@ -511,6 +524,408 @@ class HostOptionsWebAPITests(unittest.IsolatedAsyncioTestCase):
             })
             self.assertEqual(response["message"], "host_options_invalid", changes)
         self.assertEqual(self.saved, [])
+
+    async def test_qq_pre_reply_reaction_picker_mode_read_save_and_validation(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8"))
+        picker_schema = schema["qq_pre_reply_reaction"]["items"]["picker_mode"]
+        self.assertEqual(picker_schema["options"], ["auto_jev", "hybrid", "embedding", "static"])
+        self.assertEqual(picker_schema["default"], "auto_jev")
+        self.assertIn("表情", picker_schema["description"])
+
+        current = await self.snapshot()
+        self.assertEqual(current["qq_pre_reply_reaction"]["picker_mode"], "auto_jev")
+        self.assertEqual(current["qq_pre_reply_reaction"]["supported_picker_modes"], picker_schema["options"])
+        self.assertEqual(current["apply_modes"]["qq_pre_reply_reaction"], "immediate")
+
+        saved_static = await self.call("qq_pre_reply_reaction", {
+            "edit_token": current["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "static"},
+        })
+        self.assertEqual(saved_static["status"], "ok", saved_static)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "static")
+        self.assertEqual(saved_static["data"]["qq_pre_reply_reaction"]["picker_mode"], "static")
+
+        # Legacy "fixed" alias normalizes cleanly to "static"
+        saved_alias = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_static["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "fixed"},
+        })
+        self.assertEqual(saved_alias["status"], "ok", saved_alias)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], "static")
+
+        # Stale token rejected
+        stale = await self.call("qq_pre_reply_reaction", {
+            "edit_token": current["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "auto_jev"},
+        })
+        self.assertEqual(stale["message"], "host_options_conflict")
+
+        # Invalid picker_mode rejected
+        bad = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_alias["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "invalid_mode"},
+        })
+        self.assertEqual(bad["message"], "host_options_invalid")
+
+        # Dual-track semantics, channel_scope, turn_note_enabled, and Unicode emoji_id
+        items = schema["qq_pre_reply_reaction"]["items"]
+        self.assertEqual(items["semantics_mode"]["options"], ["auto", "emotional_keep", "processing_ack"])
+        self.assertEqual(items["semantics_mode"]["default"], "auto")
+        self.assertEqual(items["channel_scope"]["options"], ["group_only", "all"])
+        self.assertEqual(items["channel_scope"]["default"], "group_only")
+        self.assertIs(items["turn_note_enabled"]["default"], True)
+        self.assertEqual(current["qq_pre_reply_reaction"]["semantics_mode"], "auto")
+        self.assertEqual(current["qq_pre_reply_reaction"]["channel_scope"], "group_only")
+        self.assertIs(current["qq_pre_reply_reaction"]["turn_note_enabled"], True)
+
+        saved_plan_b = await self.call("qq_pre_reply_reaction", {
+            "edit_token": saved_alias["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {
+                "semantics_mode": "processing_ack",
+                "channel_scope": "all",
+                "turn_note_enabled": False,
+                "emoji_id": 128064,
+            },
+        })
+        self.assertEqual(saved_plan_b["status"], "ok", saved_plan_b)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["semantics_mode"], "processing_ack")
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["channel_scope"], "all")
+        self.assertIs(self.config["qq_pre_reply_reaction"]["turn_note_enabled"], False)
+        self.assertEqual(self.config["qq_pre_reply_reaction"]["emoji_id"], 128064)
+
+        for invalid_changes in (
+            {"semantics_mode": "bad_track"},
+            {"channel_scope": "private_only"},
+            {"turn_note_enabled": "yes"},
+            {"emoji_id": 0x110000},
+        ):
+            rejected = await self.call("qq_pre_reply_reaction", {
+                "edit_token": saved_plan_b["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+                "changes": invalid_changes,
+            })
+            self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
+
+        latest = saved_plan_b
+        for requested, normalized in (("hybrid", "hybrid"), ("embedding", "embedding"), ("laya_only", "auto_jev")):
+            latest = await self.call("qq_pre_reply_reaction", {
+                "edit_token": latest["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+                "changes": {"picker_mode": requested},
+            })
+            self.assertEqual(latest["status"], "ok", latest)
+            self.assertEqual(latest["data"]["qq_pre_reply_reaction"]["picker_mode"], normalized)
+            self.assertEqual(self.config["qq_pre_reply_reaction"]["picker_mode"], normalized)
+
+    async def test_qq_emoji_react_read_save_and_validation(self):
+        schema = json.loads((Path(__file__).resolve().parents[1] / "_conf_schema.json").read_text(encoding="utf-8-sig"))
+        items = schema["qq_emoji_react"]["items"]
+        self.assertEqual(items["max_per_turn"]["default"], 0)
+        self.assertEqual(items["max_per_message"]["default"], 0)
+        self.assertEqual(items["max_messages_per_turn"]["default"], 0)
+        self.assertEqual(items["group_rate_limit_per_min"]["default"], 40)
+        self.assertEqual(items["pacing_min_ms"]["default"], 220)
+        self.assertEqual(items["pacing_max_ms"]["default"], 450)
+        self.assertIs(items["allow_private"]["default"], False)
+
+        current = await self.snapshot()
+        self.assertEqual(
+            current["qq_emoji_react"],
+            {
+                "max_per_turn": 0,
+                "max_per_message": 0,
+                "max_messages_per_turn": 0,
+                "group_rate_limit_per_min": 40,
+                "pacing_min_ms": 220,
+                "pacing_max_ms": 450,
+                "allow_private": False,
+            },
+        )
+        self.assertEqual(current["apply_modes"]["qq_emoji_react"], "immediate")
+
+        saved = await self.call("qq_emoji_react", {
+            "edit_token": current["edit_tokens"]["qq_emoji_react"],
+            "changes": {
+                "max_per_turn": 0,
+                "max_per_message": 20,
+                "max_messages_per_turn": 12,
+                "group_rate_limit_per_min": 0,
+                "pacing_min_ms": 180,
+                "pacing_max_ms": 380,
+                "allow_private": True,
+            },
+        })
+        self.assertEqual(saved["status"], "ok", saved)
+        self.assertEqual(self.config["qq_emoji_react"]["max_per_message"], 20)
+        self.assertEqual(self.config["qq_emoji_react"]["group_rate_limit_per_min"], 0)
+        self.assertIs(self.config["qq_emoji_react"]["allow_private"], True)
+        self.assertEqual(saved["data"]["qq_emoji_react"]["pacing_min_ms"], 180)
+        self.assertEqual(saved["data"]["qq_emoji_react"]["pacing_max_ms"], 380)
+
+        stale = await self.call("qq_emoji_react", {
+            "edit_token": current["edit_tokens"]["qq_emoji_react"],
+            "changes": {"group_rate_limit_per_min": 40},
+        })
+        self.assertEqual(stale["message"], "host_options_conflict")
+
+        for invalid_changes in (
+            {"max_per_turn": -1},
+            {"max_per_turn": 201},
+            {"max_per_message": 51},
+            {"max_messages_per_turn": 21},
+            {"group_rate_limit_per_min": 241},
+            {"pacing_min_ms": 2001},
+            {"pacing_max_ms": -5},
+            {"pacing_min_ms": 600, "pacing_max_ms": 300},
+            {"allow_private": "yes"},
+            {"max_per_turn": True},
+        ):
+            rejected = await self.call("qq_emoji_react", {
+                "edit_token": saved["data"]["edit_tokens"]["qq_emoji_react"],
+                "changes": invalid_changes,
+            })
+            self.assertEqual(rejected["message"], "host_options_invalid", invalid_changes)
+
+    async def test_reset_and_override_fields_across_all_seven_host_groups(self):
+        from astrbot_host.host_options_api import RESETTABLE_HOST_GROUPS
+
+        expected_groups = {
+            "voice",
+            "poke",
+            "group_tool_budget",
+            "qq_pre_reply_reaction",
+            "qq_emoji_react",
+            "laya_runtime",
+            "model_runtime",
+        }
+        self.assertTrue(expected_groups.issubset(RESETTABLE_HOST_GROUPS))
+        self.assertIn("group_banter_fast_path", RESETTABLE_HOST_GROUPS)
+        self.assertIn("kv_history_compaction", RESETTABLE_HOST_GROUPS)
+
+        current = await self.snapshot()
+        for group in expected_groups:
+            self.assertIn(group, current["override_fields"], group)
+            self.assertIn(group, current["edit_tokens"], group)
+            self.assertIn(group, current["apply_modes"], group)
+
+        # 1) model_runtime round-trip + reset (incl. top-level trim_historical_reasoning + model/media/runtime)
+        self.assertEqual(current["model_runtime"]["background_streaming_policy"], "inherit")
+        mr_saved = await self.call("model_runtime", {
+            "edit_token": current["edit_tokens"]["model_runtime"],
+            "changes": {
+                "background_streaming_policy": "on",
+                "background_temperature_locked": True,
+                "thinking_empty_reply_continuation_enabled": False,
+                "trim_historical_reasoning": False,
+                "layered_image_decay_enabled": False,
+                "layered_image_active_max_edge": 1024,
+                "pre_first_token_steering_enabled": False,
+                "async_subagent_research_enabled": False,
+                "async_subagent_max_concurrent": 5,
+                "async_subagent_timeout_seconds": 240,
+                "async_subagent_max_steps": 12,
+            },
+        })
+        self.assertEqual(mr_saved["status"], "ok", mr_saved)
+        self.assertEqual(self.config["model"]["background_streaming_policy"], "on")
+        self.assertIs(self.config["trim_historical_reasoning"], False)
+        self.assertEqual(self.config["media"]["layered_image_active_max_edge"], 1024)
+        self.assertEqual(self.config["runtime"]["async_subagent_max_steps"], 12)
+        self.assertIn("background_streaming_policy", mr_saved["data"]["override_fields"]["model_runtime"])
+        self.assertIn("trim_historical_reasoning", mr_saved["data"]["override_fields"]["model_runtime"])
+
+        mr_reset = await self.call("model_runtime", {
+            "edit_token": mr_saved["data"]["edit_tokens"]["model_runtime"],
+            "changes": {},
+            "reset": ["background_streaming_policy", "trim_historical_reasoning", "layered_image_active_max_edge"],
+        })
+        self.assertEqual(mr_reset["status"], "ok", mr_reset)
+        self.assertNotIn("background_streaming_policy", self.config.get("model", {}))
+        self.assertNotIn("trim_historical_reasoning", self.config)
+        self.assertEqual(mr_reset["data"]["model_runtime"]["background_streaming_policy"], "inherit")
+        self.assertIs(mr_reset["data"]["model_runtime"]["trim_historical_reasoning"], True)
+        self.assertEqual(mr_reset["data"]["model_runtime"]["layered_image_active_max_edge"], 640)
+
+        # 2) poke extended fields + allow_reset=True
+        poke_saved = await self.call("poke", {
+            "edit_token": mr_reset["data"]["edit_tokens"]["poke"],
+            "changes": {
+                "super_poke_enabled": True,
+                "super_poke_trigger_mode": "hybrid",
+                "tool_max_times": 3,
+                "tool_rate_limit_per_min": 20,
+                "poke_pacing_min_ms": 300,
+                "poke_pacing_max_ms": 600,
+            },
+        })
+        self.assertEqual(poke_saved["status"], "ok", poke_saved)
+        self.assertEqual(poke_saved["data"]["poke"]["super_poke_trigger_mode"], "hybrid")
+        self.assertEqual(poke_saved["data"]["poke"]["tool_max_times"], 3)
+        self.assertIn("super_poke_trigger_mode", poke_saved["data"]["override_fields"]["poke"])
+
+        poke_reset = await self.call("poke", {
+            "edit_token": poke_saved["data"]["edit_tokens"]["poke"],
+            "changes": {},
+            "reset": ["super_poke_trigger_mode", "tool_max_times"],
+        })
+        self.assertEqual(poke_reset["status"], "ok", poke_reset)
+        self.assertEqual(poke_reset["data"]["poke"]["super_poke_trigger_mode"], "laya_semantic")
+        self.assertEqual(poke_reset["data"]["poke"]["tool_max_times"], 5)
+        self.assertNotIn("super_poke_trigger_mode", poke_reset["data"]["override_fields"]["poke"])
+
+        # 3) voice, qq_pre_reply_reaction, qq_emoji_react allow_reset=True
+        voice_reset = await self.call("voice", {
+            "edit_token": poke_reset["data"]["edit_tokens"]["voice"],
+            "changes": {},
+            "reset": ["enabled"],
+        })
+        self.assertEqual(voice_reset["status"], "ok", voice_reset)
+        self.assertNotIn("enabled", voice_reset["data"]["override_fields"]["voice"])
+
+        qq_pre_saved = await self.call("qq_pre_reply_reaction", {
+            "edit_token": voice_reset["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {"picker_mode": "static"},
+        })
+        qq_pre_reset = await self.call("qq_pre_reply_reaction", {
+            "edit_token": qq_pre_saved["data"]["edit_tokens"]["qq_pre_reply_reaction"],
+            "changes": {},
+            "reset": ["picker_mode"],
+        })
+        self.assertEqual(qq_pre_reset["status"], "ok", qq_pre_reset)
+        self.assertEqual(qq_pre_reset["data"]["qq_pre_reply_reaction"]["picker_mode"], "auto_jev")
+        self.assertNotIn("picker_mode", qq_pre_reset["data"]["override_fields"]["qq_pre_reply_reaction"])
+
+        qq_react_saved = await self.call("qq_emoji_react", {
+            "edit_token": qq_pre_reset["data"]["edit_tokens"]["qq_emoji_react"],
+            "changes": {"max_per_message": 10},
+        })
+        qq_react_reset = await self.call("qq_emoji_react", {
+            "edit_token": qq_react_saved["data"]["edit_tokens"]["qq_emoji_react"],
+            "changes": {},
+            "reset": ["max_per_message"],
+        })
+        self.assertEqual(qq_react_reset["status"], "ok", qq_react_reset)
+        self.assertEqual(qq_react_reset["data"]["qq_emoji_react"]["max_per_message"], 0)
+        self.assertNotIn("max_per_message", qq_react_reset["data"]["override_fields"]["qq_emoji_react"])
+
+    async def test_upgrade_undo_restores_explicit_or_absent_compaction_master(self):
+        master = "kv_history_compaction_enabled"
+        group = "kv_history_compaction_group_enabled"
+        for initial in (True, False, None):
+            original = {} if initial is None else {master: initial}
+            self.config["runtime"] = dict(original)
+            snap = await self.snapshot()
+            self.assertEqual(snap["model_runtime"][master], bool(initial))
+            self.assertEqual(master in snap["override_fields"]["model_runtime"], initial is not None)
+            applied = await self.call("model_runtime", {
+                "edit_token": snap["edit_tokens"]["model_runtime"], "changes": {group: True},
+            })
+            self.assertEqual(applied["status"], "ok", applied)
+            restored = await self.call("model_runtime", {
+                "edit_token": applied["data"]["edit_tokens"]["model_runtime"],
+                "changes": original, "reset": [group, master] if initial is None else [group],
+            })
+            self.assertEqual(restored["status"], "ok", restored)
+            self.assertEqual(self.config["runtime"], original)
+
+    async def test_kv_history_compaction_master_switch_sync_and_14_key_roundtrip(self):
+        # 1) Toggling group/private scope via model_runtime (Smart Upgrade) auto-syncs legacy kv_history_compaction_enabled
+        snap = await self.snapshot()
+        self.assertFalse(snap["kv_history_compaction"]["kv_history_compaction_enabled"])
+        on_res = await self.call("model_runtime", {
+            "edit_token": snap["edit_tokens"]["model_runtime"],
+            "changes": {"kv_history_compaction_group_enabled": True},
+        })
+        self.assertEqual(on_res["status"], "ok", on_res)
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_group_enabled"])
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # Turning both scope toggles off clears legacy kv_history_compaction_enabled cleanly
+        off_res = await self.call("model_runtime", {
+            "edit_token": on_res["data"]["edit_tokens"]["model_runtime"],
+            "changes": {
+                "kv_history_compaction_group_enabled": False,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(off_res["status"], "ok", off_res)
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # 2) Direct /kv_history_compaction round-trip across primary + manual-cap + legacy fields
+        save_res = await self.call("kv_history_compaction", {
+            "edit_token": off_res["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_private_enabled": True,
+                "kv_history_compaction_group_enabled": True,
+                "kv_history_compaction_mode": "warm_llm",
+                "kv_history_compaction_trigger_ratio": 0.72,
+                "kv_history_compaction_provider_id": "fast-summary-model",
+                "kv_history_compaction_timeout_seconds": 60.0,
+                "kv_history_compaction_private_max_messages": 80,
+                "kv_history_compaction_private_max_chars": 64000,
+                "kv_history_compaction_group_max_messages": 60,
+                "kv_history_compaction_group_max_chars": 48000,
+                "kv_history_compaction_max_messages": 50,
+                "kv_history_compaction_max_chars": 30000,
+                "kv_history_compaction_step_ratio": 0.25,
+            },
+        })
+        self.assertEqual(save_res["status"], "ok", save_res)
+        kv = save_res["data"]["kv_history_compaction"]
+        self.assertTrue(kv["kv_history_compaction_enabled"])
+        self.assertTrue(kv["kv_history_compaction_private_enabled"])
+        self.assertTrue(kv["kv_history_compaction_group_enabled"])
+        self.assertEqual(kv["kv_history_compaction_trigger_ratio"], 0.72)
+        self.assertEqual(kv["kv_history_compaction_provider_id"], "fast-summary-model")
+        self.assertEqual(kv["kv_history_compaction_timeout_seconds"], 60.0)
+        self.assertEqual(kv["kv_history_compaction_private_max_messages"], 80)
+
+        reset_res = await self.call("kv_history_compaction", {
+            "edit_token": save_res["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {},
+            "reset": ["kv_history_compaction_provider_id", "kv_history_compaction_group_enabled", "kv_history_compaction_private_enabled"],
+        })
+        self.assertEqual(reset_res["status"], "ok", reset_res)
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
+        self.assertNotIn("kv_history_compaction_provider_id", self.config["runtime"])
+
+        # 3) Full-form submit (sending unchanged collapsed legacy checkbox alongside toggled scope switches)
+        # Direction A: all-False -> toggle group ON while submitting unchanged enabled=False => enabled becomes True
+        full_on = await self.call("kv_history_compaction", {
+            "edit_token": reset_res["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_enabled": False,
+                "kv_history_compaction_group_enabled": True,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(full_on["status"], "ok", full_on)
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_group_enabled"])
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # Direction B: enabled=True, group=True -> toggle both scopes OFF while submitting unchanged enabled=True => enabled becomes False
+        full_off = await self.call("kv_history_compaction", {
+            "edit_token": full_on["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_enabled": True,
+                "kv_history_compaction_group_enabled": False,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(full_off["status"], "ok", full_off)
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_group_enabled"])
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_private_enabled"])
+        self.assertFalse(self.config["runtime"]["kv_history_compaction_enabled"])
+
+        # Explicit legacy master toggle (changed from False -> True) is still honored
+        explicit_on = await self.call("kv_history_compaction", {
+            "edit_token": full_off["data"]["edit_tokens"]["kv_history_compaction"],
+            "changes": {
+                "kv_history_compaction_enabled": True,
+                "kv_history_compaction_group_enabled": False,
+                "kv_history_compaction_private_enabled": False,
+            },
+        })
+        self.assertEqual(explicit_on["status"], "ok", explicit_on)
+        self.assertTrue(self.config["runtime"]["kv_history_compaction_enabled"])
 
 
 if __name__ == "__main__":

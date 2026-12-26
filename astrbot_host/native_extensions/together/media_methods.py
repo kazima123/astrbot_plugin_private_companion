@@ -10,74 +10,101 @@ class TogetherMediaMethods:
         primary_user = _single_line(self._resolve_primary_user_id(), 80)
         return not primary_user or primary_user == _single_line(room.user_id, 80)
 
-    def _bilibili_bot_runtime(self) -> Any | None:
+    def _bilibili_cookie_providers(self) -> list[tuple[str, Any]]:
         getter = getattr(getattr(self, 'context', None), 'get_registered_star', None)
         if not callable(getter):
-            return None
-        for name in ('astrbot_plugin_bilibili_ai_bot', 'astrbot_plugin_bilibili_bot'):
+            return []
+        providers: list[tuple[str, Any]] = []
+        for name in ('astrbot_plugin_video_watch', 'astrbot_plugin_bilibili_ai_bot', 'astrbot_plugin_bilibili_bot'):
             try:
                 metadata = getter(name)
             except Exception:
                 continue
             instance = getattr(metadata, 'star_cls', None) if metadata is not None else None
-            if instance is not None and callable(getattr(instance, 'check_cookie', None)):
-                return instance
-        return None
+            if instance is not None and (callable(getattr(instance, 'get_bilibili_media_headers', None)) or callable(getattr(instance, 'check_cookie', None))):
+                providers.append((name, instance))
+        return providers
+
+    def _bilibili_bot_runtime(self) -> Any | None:
+        providers = self._bilibili_cookie_providers()
+        return providers[0][1] if providers else None
 
     @staticmethod
-    def _bilibili_bot_headers(runtime: Any) -> dict[str, str]:
-        getter = getattr(runtime, '_headers', None)
-        if not callable(getter):
-            return {}
-        raw_headers = getter()
+    def _sanitize_bilibili_headers(raw_headers: Any) -> dict[str, str]:
         if not isinstance(raw_headers, dict):
             return {}
         allowed = {'cookie', 'user-agent', 'referer', 'accept', 'accept-encoding'}
         canonical_keys = {'cookie': 'Cookie', 'user-agent': 'User-Agent', 'referer': 'Referer', 'accept': 'Accept', 'accept-encoding': 'Accept-Encoding'}
         return {canonical_keys.get(str(key).strip().lower(), str(key).strip()): re.sub('[\\r\\n]', '', str(value or '')).strip() for key, value in raw_headers.items() if str(key or '').strip().lower() in allowed and str(value or '').strip()}
 
+    @classmethod
+    def _bilibili_bot_headers(cls, runtime: Any) -> dict[str, str]:
+        getter = getattr(runtime, '_headers', None)
+        if not callable(getter):
+            return {}
+        return cls._sanitize_bilibili_headers(getter())
+
     async def _sync_bilibili_bot_cookie(self) -> dict[str, Any]:
         cache = getattr(self, '_bilibili_runtime_state', None)
         now = time.monotonic()
         if isinstance(cache, dict) and now - float(cache.get('at') or 0.0) < 120 and cache.get('linked') and ('headers' in cache):
             return dict(cache)
-        runtime = self._bilibili_bot_runtime()
-        result: dict[str, Any] = {'at': now, 'linked': runtime is not None, 'valid': None, 'refreshed': False, 'headers': {}}
-        if runtime is None:
+        providers = self._bilibili_cookie_providers()
+        result: dict[str, Any] = {'at': now, 'linked': bool(providers), 'valid': None, 'refreshed': False, 'headers': {}, 'source': ''}
+        if not providers:
             self._bilibili_runtime_state = result
             return result
-        try:
-            result['headers'] = self._bilibili_bot_headers(runtime)
-        except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取 B站 Bot 请求头失败: %s', _single_line(exc, 160))
-        checker = getattr(runtime, 'check_cookie', None)
-        refresher = getattr(runtime, 'refresh_cookie', None)
-        try:
-            checked = await asyncio.wait_for(checker(), timeout=15)
-            valid = bool(checked[0]) if isinstance(checked, tuple) and checked else bool(checked)
-        except Exception as exc:
-            logger.debug('[TogetherCompanion] B站 Bot 登录状态检查失败: %s', _single_line(exc, 160))
-            self._bilibili_runtime_state = result
-            return result
-        result['valid'] = valid
-        if valid or not callable(refresher):
-            self._bilibili_runtime_state = result
-            return result
-        try:
-            refreshed = await asyncio.wait_for(refresher(), timeout=40)
-            refresh_ok = bool(refreshed[0]) if isinstance(refreshed, tuple) and refreshed else bool(refreshed)
-            result['refreshed'] = refresh_ok
-            result['valid'] = refresh_ok
-            if refresh_ok:
-                logger.info('[TogetherCompanion] 已通过 B站 Bot 刷新登录 Cookie，将使用账号可用清晰度')
-            else:
-                logger.info('[TogetherCompanion] B站 Bot Cookie 刷新未成功，将使用未登录可用清晰度')
-        except Exception as exc:
-            logger.info('[TogetherCompanion] B站 Bot Cookie 刷新失败，将使用未登录可用清晰度: %s', _single_line(exc, 160))
-        try:
-            result['headers'] = self._bilibili_bot_headers(runtime)
-        except Exception as exc:
-            logger.debug('[TogetherCompanion] 读取刷新后的 B站 Bot 请求头失败: %s', _single_line(exc, 160))
+        fallback_headers: dict[str, str] = {}
+        fallback_source = ''
+        for source_name, runtime in providers:
+            media_headers_fn = getattr(runtime, 'get_bilibili_media_headers', None)
+            if callable(media_headers_fn):
+                try:
+                    raw = await asyncio.wait_for(media_headers_fn(auto_refresh=True), timeout=40)
+                    headers = self._sanitize_bilibili_headers(raw)
+                except Exception as exc:
+                    logger.debug('[TogetherCompanion] 读取 %s 媒体请求头失败: %s', source_name, _single_line(exc, 160))
+                    continue
+                if headers and not fallback_headers:
+                    fallback_headers, fallback_source = headers, source_name
+                if 'SESSDATA=' in headers.get('Cookie', ''):
+                    result.update({'valid': True, 'headers': headers, 'source': source_name})
+                    self._bilibili_runtime_state = result
+                    return result
+                continue
+            try:
+                headers = self._bilibili_bot_headers(runtime)
+            except Exception as exc:
+                logger.debug('[TogetherCompanion] 读取 %s 请求头失败: %s', source_name, _single_line(exc, 160))
+                headers = {}
+            if headers and not fallback_headers:
+                fallback_headers, fallback_source = headers, source_name
+            checker = getattr(runtime, 'check_cookie', None)
+            refresher = getattr(runtime, 'refresh_cookie', None)
+            try:
+                checked = await asyncio.wait_for(checker(), timeout=15)
+                valid = bool(checked[0]) if isinstance(checked, tuple) and checked else bool(checked)
+            except Exception as exc:
+                logger.debug('[TogetherCompanion] %s 登录状态检查失败: %s', source_name, _single_line(exc, 160))
+                continue
+            if valid:
+                result.update({'valid': True, 'headers': headers, 'source': source_name})
+                self._bilibili_runtime_state = result
+                return result
+            if callable(refresher):
+                try:
+                    refreshed = await asyncio.wait_for(refresher(), timeout=40)
+                    refresh_ok = bool(refreshed[0]) if isinstance(refreshed, tuple) and refreshed else bool(refreshed)
+                    if refresh_ok:
+                        logger.info('[TogetherCompanion] 已通过 %s 刷新登录 Cookie，将使用账号可用清晰度', source_name)
+                        refreshed_headers = self._bilibili_bot_headers(runtime)
+                        result.update({'valid': True, 'refreshed': True, 'headers': refreshed_headers, 'source': source_name})
+                        self._bilibili_runtime_state = result
+                        return result
+                    logger.info('[TogetherCompanion] %s Cookie 刷新未成功，将尝试后续来源或降级画质', source_name)
+                except Exception as exc:
+                    logger.info('[TogetherCompanion] %s Cookie 刷新失败，将尝试后续来源或降级画质: %s', source_name, _single_line(exc, 160))
+        result.update({'valid': False, 'headers': fallback_headers, 'source': fallback_source})
         self._bilibili_runtime_state = result
         return result
 
@@ -120,30 +147,86 @@ class TogetherMediaMethods:
                 return False
             if not (data.startswith(b'\xff\xd8\xff') or data.startswith(b'\x89PNG\r\n\x1a\n') or (data.startswith(b'RIFF') and data[8:12] == b'WEBP')):
                 return False
-            temp = target.with_suffix('.tmp')
-            await asyncio.to_thread(temp.write_bytes, data)
-            await asyncio.to_thread(temp.replace, target)
+            from ...subprocess_kit import atomic_replace_win_safe, unlink_win_safe
+
+            temp = target.with_name(f"{target.name}.{uuid.uuid4().hex}.tmp")
+            try:
+                await asyncio.to_thread(temp.write_bytes, data)
+                await asyncio.to_thread(atomic_replace_win_safe, temp, target)
+            finally:
+                unlink_win_safe(temp)
             return True
         except Exception as exc:
             logger.debug('[TogetherCompanion] QQ 头像获取失败，使用本地头像: %s', exc)
             return target.is_file()
+
+    MAX_NATIVE_NOVEL_LIBRARIES = 16
 
     def _novel_library_for(self, room: RoomSession) -> NovelLibrary:
         if room.native_v2 is None:
             return self.novel_library
         scope = room.native_v2.scope_key
         libraries = self._native_novel_libraries
-        if scope not in libraries:
-            libraries[scope] = NovelLibrary(self.data_dir / 'native_v2' / 'novel_library' / scope, max_upload_mb=self.novel_max_upload_mb)
-        return libraries[scope]
+        cached = libraries.get(scope)
+        if cached is not None:
+            # Refresh LRU recency.
+            libraries.pop(scope, None)
+            libraries[scope] = cached
+            return cached
+        library = NovelLibrary(self.data_dir / 'native_v2' / 'novel_library' / scope, max_upload_mb=self.novel_max_upload_mb)
+        libraries[scope] = library
+        limit = max(1, int(getattr(self, 'MAX_NATIVE_NOVEL_LIBRARIES', 16) or 16))
+        while len(libraries) > limit:
+            evicted = libraries.pop(next(iter(libraries)), None)
+            close_fn = getattr(evicted, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        return library
+
+    async def _novel_library_for_async(self, room: RoomSession) -> NovelLibrary:
+        if room.native_v2 is None:
+            return self.novel_library
+        scope = room.native_v2.scope_key
+        libraries = self._native_novel_libraries
+        cached = libraries.get(scope)
+        if cached is not None:
+            libraries.pop(scope, None)
+            libraries[scope] = cached
+            return cached
+        library = await asyncio.to_thread(
+            NovelLibrary,
+            self.data_dir / 'native_v2' / 'novel_library' / scope,
+            max_upload_mb=self.novel_max_upload_mb,
+        )
+        existing = libraries.get(scope)
+        if existing is not None:
+            library.close()
+            libraries.pop(scope, None)
+            libraries[scope] = existing
+            return existing
+        libraries[scope] = library
+        limit = max(1, int(getattr(self, 'MAX_NATIVE_NOVEL_LIBRARIES', 16) or 16))
+        while len(libraries) > limit:
+            oldest_key = next(iter(libraries))
+            evicted = libraries.pop(oldest_key, None)
+            close_fn = getattr(evicted, 'close', None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+        return library
 
     async def _send_novel_library(self, room: RoomSession) -> None:
-        library = self._novel_library_for(room)
+        library = await self._novel_library_for_async(room)
         books = await asyncio.to_thread(library.list_books, user_id=room.user_id) if self.novel_library_enabled else []
         await self.send_room_payload(room, {'type': 'novel_library', 'books': books})
 
     async def _send_novel_chapter(self, room: RoomSession, book_id: str, chapter_index: int, *, include_chapters: bool=True, navigation_sequence: int=0) -> None:
-        library = self._novel_library_for(room)
+        library = await self._novel_library_for_async(room)
         book = await asyncio.to_thread(library.get_book, book_id, user_id=room.user_id)
         if not book:
             await self.send_room_error(room, '书库中没有找到这本小说', code='novel_not_found')
@@ -175,18 +258,66 @@ class TogetherMediaMethods:
             room.novel_context = '用户尚未从书库选择小说。'
             return
         combined_query = '\n'.join((item for item in (selected_text[:2400], query) if item)).strip()
-        library = self._novel_library_for(room)
+        library = await self._novel_library_for_async(room)
         context = await asyncio.to_thread(library.reading_context, user_id=room.user_id, book_id=book_id, chapter_index=int(state.get('chapter_index') or 0), paragraph_index=int(state.get('paragraph_index') or 0), query=combined_query, top_k=self.novel_retrieval_top_k)
         room.novel_context = library.format_context(context)
         if selected_text:
             room.novel_context += f'\n用户本轮在阅读器中选中的原文：\n{selected_text[:2400]}'
 
+    async def _resolve_via_cep_media_resolver(
+        self, page_url: str, *, room_id: str, user_id: str = '',
+    ) -> ResolvedMedia | None:
+        from astrbot_host.extension_bus import extension_bus_for
+
+        bus = extension_bus_for(getattr(self, 'context', None))
+        if bus is None:
+            return None
+        resolved = await bus.resolve_external_media(
+            page_url, context={'session_id': str(room_id or ''), 'user_id': str(user_id or '')},
+        )
+        if not isinstance(resolved, dict):
+            return None
+        source_url = str(resolved.get('source_url') or '').strip()
+        if not source_url:
+            return None
+        duration = max(0.0, float(resolved.get('duration') or 0.0))
+        ttl = min(12 * 60 * 60, max(3 * 60 * 60, duration + 90 * 60))
+        headers = resolved.get('request_headers') if isinstance(resolved.get('request_headers'), dict) else {}
+        tags = resolved.get('tags')
+        tags = tags if isinstance(tags, (list, tuple)) else []
+        return ResolvedMedia(
+            token=secrets.token_urlsafe(24),
+            room_id=str(room_id or ''),
+            source_url=source_url,
+            title=str(resolved.get('title') or page_url).strip()[:180],
+            page_url=str(resolved.get('page_url') or page_url).strip()[:2000],
+            bvid=str(resolved.get('bvid') or '').strip()[:32],
+            uploader=str(resolved.get('uploader') or '').strip()[:100],
+            category=str(resolved.get('category') or '').strip()[:60],
+            description=str(resolved.get('description') or '').strip()[:600],
+            tags=[label for item in tags[:16] if (label := _single_line(item, 40))],
+            duration=duration,
+            quality=max(0, int(resolved.get('quality') or 0)),
+            quality_label=str(resolved.get('quality_label') or '').strip()[:40],
+            content_type=str(resolved.get('content_type') or 'video/mp4').strip()[:80],
+            playback_mode=str(resolved.get('playback_mode') or ('dash' if resolved.get('audio_source_url') else 'progressive')).strip()[:24],
+            audio_source_url=str(resolved.get('audio_source_url') or '').strip(),
+            audio_content_type=str(resolved.get('audio_content_type') or 'audio/mp4').strip()[:80],
+            request_headers={str(k): str(v) for k, v in headers.items() if k and v},
+            subtitle_cues=list(resolved.get('subtitle_cues') or [])[:12000],
+            subtitle_language=str(resolved.get('subtitle_language') or '').strip()[:40],
+            source=str(resolved.get('source') or resolved.get('platform') or 'external').strip()[:32] or 'external',
+            expires_at=time.time() + ttl,
+        )
+
     async def _resolve_media_for_room(self, room: RoomSession, page_url: str) -> None:
-        await self.send_room_payload(room, {'type': 'media_resolving', 'message': '正在解析 B 站视频'})
+        await self.send_room_payload(room, {'type': 'media_resolving', 'message': '正在解析视频链接'})
         try:
-            bilibili_state = await self._sync_bilibili_bot_cookie()
-            runtime_headers = bilibili_state.get('headers') if isinstance(bilibili_state, dict) else None
-            source = await asyncio.wait_for(self.media_resolver.resolve(page_url, room_id=room.room_id, request_headers=runtime_headers if isinstance(runtime_headers, dict) else None), timeout=40)
+            source = await self._resolve_via_cep_media_resolver(page_url, room_id=room.room_id, user_id=room.user_id)
+            if source is None:
+                bilibili_state = await self._sync_bilibili_bot_cookie()
+                runtime_headers = bilibili_state.get('headers') if isinstance(bilibili_state, dict) else None
+                source = await asyncio.wait_for(self.media_resolver.resolve(page_url, room_id=room.room_id, request_headers=runtime_headers if isinstance(runtime_headers, dict) else None), timeout=40)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -202,7 +333,7 @@ class TogetherMediaMethods:
         room.reset_watch(media_token=source.token)
         room.media_state = {}
         room.append_watch_event('media', f'开始观看《{source.title}》', media_time=0.0)
-        await self.send_room_payload(room, {'type': 'media_ready', 'url': f'/media/{source.token}', 'audio_url': f'/media/{source.token}/audio' if source.audio_source_url else '', 'playback_mode': source.playback_mode, 'title': source.title, 'duration': source.duration, 'quality': source.quality, 'quality_label': source.quality_label, 'source': 'bilibili', 'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language})
+        await self.send_room_payload(room, {'type': 'media_ready', 'url': f'/media/{source.token}', 'audio_url': f'/media/{source.token}/audio' if source.audio_source_url else '', 'playback_mode': source.playback_mode, 'title': source.title, 'duration': source.duration, 'quality': source.quality, 'quality_label': source.quality_label, 'source': getattr(source, 'source', 'bilibili') or 'bilibili', 'subtitle_available': bool(source.subtitle_cues), 'subtitle_language': source.subtitle_language})
         self._schedule_watch_knowledge(room, source)
 
     def resolve_media_source(self, token: str) -> ResolvedMedia | None:

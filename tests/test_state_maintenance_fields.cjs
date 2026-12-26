@@ -40,6 +40,57 @@ const sameList=(left,right)=>{
   left.forEach((value,index)=>assert.equal(value,right[index],`第 ${index} 项`));
 };
 
+test("QQ 展示开关保存角色级优先策略，输入提示仍属于当前私聊窗口",async()=>{
+  for(const windowSelected of [false,true]){
+    const context=vm.createContext({window:{},Intl,Date,TextEncoder,structuredClone,
+      crypto:{randomUUID:()=>"operation-1"}});
+    for(const module of ["state-maintenance.js","state-editor.js"]){
+      vm.runInContext(fs.readFileSync(path.join(pageRoot,module),"utf8"),context,{filename:module});
+    }
+    const writes=[];
+    const editor=context.window.CompanionStateEditor.create({
+      api:async(method,path,body)=>{
+        writes.push({method,path,body});
+        return {operation_id:"operation-1"};
+      },
+      changed(){},refresh:async()=>{},failed(){},
+    });
+    editor.setScope({installation_id:"install",operator_id:"operator",path:"state/target",window_selected:windowSelected});
+    editor.setStatus({
+      role_edit_token:"role-edit",edit_token:windowSelected?"window-edit":null,
+      settings:{presence_enabled:true,online_status_enabled:false,
+        ...(windowSelected?{typing_enabled:true,typing_refresh_seconds:4}:{})},
+    });
+    assert.equal(editor.open("settings"),true);
+    const html=editor.markup({feature:"presentation"});
+    assert.match(html,/data-state-field="online_status_enabled" type="checkbox"/);
+    assert.match(html,/data-state-field="presence_priority"/);
+    assert.match(html,/<option value="custom_first" selected>/);
+    assert.match(html,/<option value="online_first"/);
+    assert.equal(html.includes('data-state-field="typing_enabled"'),windowSelected);
+    assert.equal(html.includes('data-state-field="typing_refresh_seconds"'),windowSelected);
+
+    const change=(name,properties)=>editor.input({
+      target:{matches:selector=>selector==="[data-state-field]",dataset:{stateField:name},...properties},
+    });
+    change("online_status_enabled",{type:"checkbox",checked:true});
+    change("presence_priority",{type:"select-one",value:"online_first"});
+    if(windowSelected)change("typing_refresh_seconds",{type:"number",value:"6"});
+    editor.submit({target:{id:"state-edit-form"},preventDefault(){}});
+    await new Promise(setImmediate);
+    assert.equal(writes.length,1);
+    const {method,path:route,body}=writes[0];
+    assert.equal(method,"POST");
+    assert.equal(route,"state/target/command");
+    assert.equal(body.action,windowSelected?"configure":"configure_role");
+    assert.equal(body.role_edit_token,"role-edit");
+    assert.equal(body.edit_token,windowSelected?"window-edit":undefined);
+    assert.deepEqual(body.changes,{online_status_enabled:true,presence_priority:"online_first",
+      ...(windowSelected?{typing_refresh_seconds:6}:{})});
+    editor.destroy();
+  }
+});
+
 test("阶段能量接受负数，且拒绝超出 −50–30 的值",()=>{
   const m=load();
   for(const [name,value,ok] of [["cycle_menstrual_energy",-12,true],["cycle_pms_energy",-8,true],
@@ -91,9 +142,10 @@ test("cycle 分组前十二位保持开关/模式/天数/表达偏好的既有�
     "cycle_variation_enabled","cycle_discomfort_enabled"]);
   sameList(names.slice(6,12),PHASES.map(phase=>`cycle_${phase}_days`));
   assert.equal(names[12],"cycle_expression_prompt");
-  /* 第十二位之后：六阶段 × (能量 + 提示词 + 氛围词)。 */
-  assert.equal(names.length,16+PHASES.length*3);
+  /* 第十二位之后：六阶段 × (能量 + 提示词 + 氛围词) + 普通聊天阶段表达建议。 */
+  assert.equal(names.length,17+PHASES.length*3);
   sameList(names.slice(13,16),["cycle_link_intensity","cycle_discomfort_chance","cycle_discomfort_types"]);
+  assert.equal(names[names.length-1],"reply_cycle_hint_mode");
 });
 
 test("心情动力学三项有界，概率按 0–1 判定",()=>{
@@ -162,7 +214,7 @@ test("健康和饥饿分别暴露自己的配置字段",()=>{
   const m=load();
   assert.deepEqual([...m.fields("health")],["health_enabled","health_expression_prompt"]);
   assert.deepEqual([...m.fields("hunger")],["hunger_enabled","hunger_expression_prompt"]);
-  assert.deepEqual([...m.fields("intensity")],["humanized_state_intensity","energy_expression_prompt"]);
+  assert.deepEqual([...m.fields("intensity")],["humanized_state_intensity","humanized_state_max_facets","humanized_state_max_chars","energy_expression_prompt"]);
   assert.equal(m.validField("health_expression_prompt","温和表达主观感受"),true);
   assert.equal(m.validField("hunger_expression_prompt","日常自然起伏"),true);
   assert.equal(m.validField("energy_expression_prompt","结合活动表达精力"),true);
@@ -218,6 +270,12 @@ test("日程设置明确提供连续 HDSI 与日程编排两种模式",()=>{
   assert.match(form,/围绕已接受的角色计划自然回应/);
   assert.match(form,/每天规划安排，每周补充长期节点/);
   assert.match(form,/编排范围/);
+  assert.doesNotMatch(form,/data-state-field="planning_timezone"/);
+  assert.match(form,/时区在「时间与日期」设置/);
+  const datetime=m.form({kind:"datetime",values:settings},String);
+  assert.match(datetime,/data-state-field="planning_timezone"[^>]*list="state-timezone-suggestions"/);
+  assert.match(datetime,/<option value="Asia\/Tokyo">/);
+  assert.equal(m.searchEntries().find(item=>item.field==="planning_timezone").section,"datetime");
   assert.match(form,/生活偏好/);
   assert.match(form,/年度日历/);
   assert.match(form,/年度日历/);
@@ -254,8 +312,8 @@ test("日程密度支持简约留白、均衡日常与充实全天，并向后�
   const base={schedule_simulation_mode:"orchestrated",planning_timezone:"Asia/Shanghai",planning_horizon_days:90,planning_refine_minutes:15,
     planning_max_items:12,planning_outfit_prompt_enabled:false,planning_prompt:"",planning_annual_calendars:"",planning_weather_enabled:false,
     planning_weather_location:"",planning_weather_max_age_minutes:120,planning_enabled:true,calendar_enabled:true};
-  // Omitted planning_density defaults cleanly to sparse during normalization and form rendering.
-  assert.equal(m.normalized("planning",base).planning_density,"sparse");
+  // Omitted planning_density defaults to balanced; explicit legacy sparse remains selectable.
+  assert.equal(m.normalized("planning",base).planning_density,"balanced");
   assert.equal(m.normalized("planning",{...base,planning_density:"full_day"}).planning_density,"full_day");
   const form=m.form({kind:"planning",values:{...base,planning_density:"balanced"}},String);
   assert.match(form,/data-state-field="planning_density"/);
@@ -265,4 +323,135 @@ test("日程密度支持简约留白、均衡日常与充实全天，并向后�
   assert.match(form,/value="balanced" selected/);
   const summary=m.planningSummary({settings:{...base,planning_density:"full_day"},planning:{enabled:true,running:false}},String);
   assert.match(summary,/充实全天（6–10 项）/);
+});
+
+test("普通私聊与主动联系状态注入模式支持完整状态与仅带当前感受，并兼容缺省快照",()=>{
+  const m=load();
+  for(const key of ["reply_state_injection_mode","proactive_state_injection_mode"]){
+    assert.ok(m.fields("home").includes(key),key);
+    assert.equal(m.validField(key,"full"),true,key);
+    assert.equal(m.validField(key,"feeling_only"),true,key);
+    assert.equal(m.validField(key,"compact"),false,key);
+  }
+  const homeBase={enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,
+    energy_enabled:true,home_show_energy:true,health_enabled:true,home_show_health:true,home_only_special_health:false,
+    hunger_enabled:true,home_show_hunger:true,home_only_special_hunger:false,sleep_enabled:true,home_show_sleep:true,home_only_special_sleep:false,
+    cycle_enabled:false,home_show_cycle:true,home_only_special_cycle:false,mood_enabled:true,home_show_mood:true,
+    busy_enabled:true,home_show_busy:true,home_only_special_busy:false,location_enabled:true,home_show_location:true};
+  const normalizedDefault=m.normalized("home",homeBase);
+  assert.equal(normalizedDefault.reply_state_injection_mode,"full");
+  assert.equal(normalizedDefault.proactive_state_injection_mode,"full");
+  const normalizedCustom=m.normalized("home",{...homeBase,reply_state_injection_mode:"feeling_only",proactive_state_injection_mode:"feeling_only"});
+  assert.equal(normalizedCustom.reply_state_injection_mode,"feeling_only");
+  assert.equal(normalizedCustom.proactive_state_injection_mode,"feeling_only");
+  const form=m.form({kind:"home",values:{...homeBase,reply_state_injection_mode:"feeling_only",proactive_state_injection_mode:"full"}},String);
+  assert.match(form,/前台状态注入模式/);
+  assert.match(form,/data-state-field="reply_state_injection_mode"/);
+  assert.match(form,/data-state-field="proactive_state_injection_mode"/);
+  assert.match(form,/仅带当前感受/);
+  const search=m.searchEntries();
+  assert.ok(search.some(item=>item.field==="reply_state_injection_mode"&&item.aliases.includes("仅带当前感受")));
+  assert.ok(search.some(item=>item.field==="proactive_state_injection_mode"&&item.aliases.includes("主动联系仅带当前感受")));
+});
+
+test("普通私聊状态投影样式支持结构化与自然体感描写并保留结构化缺省",()=>{
+  const m=load();
+  assert.ok(m.fields("home").includes("state_projection_style"));
+  assert.equal(m.validField("state_projection_style","structured"),true);
+  assert.equal(m.validField("state_projection_style","embodied_prose"),true);
+  assert.equal(m.validField("state_projection_style","other"),false);
+  const values={enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,
+    energy_enabled:true,home_show_energy:true,health_enabled:true,home_show_health:true,home_only_special_health:false,
+    hunger_enabled:true,home_show_hunger:true,home_only_special_hunger:false,sleep_enabled:true,home_show_sleep:true,home_only_special_sleep:false,
+    cycle_enabled:false,home_show_cycle:true,home_only_special_cycle:false,mood_enabled:true,home_show_mood:true,
+    busy_enabled:true,home_show_busy:true,home_only_special_busy:false,location_enabled:true,home_show_location:true};
+  assert.equal(m.normalized("home",values).state_projection_style,"structured");
+  const form=m.form({kind:"home",values:{...values,state_projection_style:"embodied_prose"}},String);
+  assert.match(form,/data-state-field="state_projection_style"/);
+  assert.match(form,/自然体感描写/);
+  assert.ok(m.searchEntries().some(item=>item.field==="state_projection_style"&&item.aliases.includes("embodied_prose")));
+});
+
+test("普通聊天阶段表达建议支持默认/仅角色阶段偏好/关闭，且兼容缺省快照",()=>{
+  const m=load();
+  assert.ok(m.fields("cycle").includes("reply_cycle_hint_mode"));
+  assert.equal(m.validField("reply_cycle_hint_mode","default"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","phase_preference"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","off"),true);
+  assert.equal(m.validField("reply_cycle_hint_mode","invalid"),false);
+
+  // Legacy cycle snapshot omitting reply_cycle_hint_mode defaults cleanly to "default".
+  const legacy=cycleValues();
+  assert.equal(m.normalized("cycle",legacy).reply_cycle_hint_mode,"default");
+  assert.equal(m.normalized("cycle",{...legacy,reply_cycle_hint_mode:"phase_preference"}).reply_cycle_hint_mode,"phase_preference");
+  assert.equal(m.normalized("cycle",{...legacy,reply_cycle_hint_mode:"off"}).reply_cycle_hint_mode,"off");
+
+  m.selectCycleView("expression");
+  const form=m.form({kind:"cycle",values:{...legacy,reply_cycle_hint_mode:"phase_preference"}},String);
+  assert.match(form,/普通聊天阶段表达建议（仅影响聊天）/);
+  assert.match(form,/data-state-field="reply_cycle_hint_mode"/);
+  assert.match(form,/仅用角色阶段偏好/);
+  assert.match(form,/关闭额外阶段建议/);
+  const search=m.searchEntries();
+  assert.ok(search.some(item=>item.field==="reply_cycle_hint_mode"&&item.section==="cycle"&&item.aliases.includes("仅用角色阶段偏好")));
+});
+
+test("后台状态与日记智能预筛引擎支持三模式、状态与治理维护双入口、缺省兼容与唯一全局搜索",()=>{
+  const m=load();
+  assert.equal(m.label("background_gate_engine"),"后台状态维护智能预筛引擎");
+  assert.ok(m.fields("home").includes("background_gate_engine"));
+  assert.ok(m.fields("patrol").includes("background_gate_engine"));
+  for(const mode of ["auto_jev","llm","rules_only"])assert.equal(m.validField("background_gate_engine",mode),true,mode);
+  for(const bad of ["","jev","auto",null,123])assert.equal(m.validField("background_gate_engine",bad),false,String(bad));
+
+  const patrolBase={daily_state_patrol_enabled:true,daily_state_patrol_time:"04:00",daily_state_patrol_retention_days:30};
+  assert.equal(m.normalized("patrol",patrolBase).background_gate_engine,"auto_jev");
+  assert.equal(m.normalized("patrol",{...patrolBase,background_gate_engine:"llm"}).background_gate_engine,"llm");
+
+  const homeForm=m.form({kind:"home",values:{enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30}},String);
+  assert.match(homeForm,/data-state-field="background_gate_engine"/);
+  assert.match(homeForm,/自动优先 Laya JEV/);
+  assert.match(homeForm,/轻量 LLM 辅助/);
+  assert.match(homeForm,/仅本地规则/);
+  assert.match(homeForm,/value="auto_jev" selected/);
+
+  const patrolForm=m.form({kind:"patrol",values:{...patrolBase,background_gate_engine:"rules_only"}},String);
+  assert.match(patrolForm,/后台智能预筛/);
+  assert.match(patrolForm,/data-state-field="background_gate_engine"/);
+  assert.match(patrolForm,/value="rules_only" selected/);
+
+  const matches=m.searchEntries().filter(item=>item.field==="background_gate_engine");
+  assert.equal(matches.length,1,"background_gate_engine 在全局搜索中应仅保留唯一入口");
+  assert.equal(matches[0].label,"后台状态维护智能预筛引擎");
+  assert.equal(matches[0].section,"home");
+  assert.ok(matches[0].aliases.includes("Laya JEV"));
+  assert.ok(matches[0].aliases.includes("后台预筛"));
+});
+
+test("后台状态对话预算与状态表达预算支持边界校验、缺省兼容与安全上限展示",()=>{
+  const m=load();
+  for(const [name,okVal,badVal] of [
+    ["maintenance_dialogue_lookback_days",14,15],
+    ["maintenance_dialogue_limit",0,65],
+    ["maintenance_dialogue_max_chars",20000,20001],
+    ["humanized_state_max_facets",0,9],
+    ["humanized_state_max_chars",1200,1201],
+  ]){
+    assert.equal(m.validField(name,okVal),true,`${name}=${okVal}`);
+    assert.equal(m.validField(name,badVal),false,`${name}=${badVal}`);
+  }
+  const legacyIntensity=m.normalized("intensity",{humanized_state_intensity:50,energy_expression_prompt:""});
+  assert.equal(legacyIntensity.humanized_state_max_facets,0);
+  assert.equal(legacyIntensity.humanized_state_max_chars,0);
+
+  const intensityForm=m.form({kind:"intensity",values:{humanized_state_intensity:50,humanized_state_max_facets:3,humanized_state_max_chars:480,energy_expression_prompt:""}},String);
+  assert.match(intensityForm,/状态表达预算/);
+  assert.match(intensityForm,/你的设置 3 项 · 安全上限 8 项 · 实际生效 3 项/);
+  assert.match(intensityForm,/你的设置 480 字 · 安全上限 1200 字 · 实际生效 480 字/);
+
+  const homeForm=m.form({kind:"home",values:{enabled:true,maintenance_grant_scope:"role",maintenance_minutes:30,maintenance_dialogue_lookback_days:5,maintenance_dialogue_limit:20,maintenance_dialogue_max_chars:6000}},String);
+  assert.match(homeForm,/后台维护对话预算/);
+  assert.match(homeForm,/你的设置 5 天 · 安全上限 14 天 · 实际生效 5 天/);
+  assert.match(homeForm,/你的设置 20 条 · 安全上限 64 条 · 实际生效 20 条/);
+  assert.match(homeForm,/你的设置 6000 字 · 安全上限 20000 字 · 实际生效 6000 字/);
 });

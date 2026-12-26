@@ -122,7 +122,8 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
                               instruction="维护角色数据，只输出 JSON。")
             wire = build_wire(replace(envelope, original=request))
             self.assertTrue(wire.messages[0]["content"].startswith(envelope.original.role_instruction))
-            self.assertIn("不写聊天回复", wire.messages[0]["content"])
+            self.assertTrue(wire.messages[0]["content"].endswith(
+                "仅输出合法 JSON 对象，不添加 Markdown 围栏、解释或聊天回复。"))
             self.assertNotIn("claims", wire.messages[0]["content"])
             async def respond(*_):
                 return completion('{"items":[]}')
@@ -131,6 +132,58 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.status, "generated")
             payload, _ = self.native.provider.client.state.calls[-1]
             self.assertEqual(payload["response_format"], {"type": "json_object"})
+
+    async def test_background_tasks_write_no_temperature_by_default(self):
+        envelope = await self.envelope()
+        request = replace(envelope.original, output_format="memory_reflection")
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(replace(envelope, original=request))
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertNotIn("temperature", payload)
+
+    async def test_the_background_temperature_lock_writes_zero_when_enabled(self):
+        self.native_model = self.make_model(background_temperature_locked=True)
+        envelope = await self.envelope()
+        request = replace(envelope.original, output_format="memory_reflection")
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(replace(envelope, original=request))
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertEqual(payload["temperature"], 0.0)
+
+    async def test_conversation_inherits_the_provider_default_temperature(self):
+        envelope = await self.envelope()
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(envelope)
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertNotIn("temperature", payload)
+
+    async def test_a_configured_conversation_temperature_reaches_the_payload(self):
+        self.native_model = self.make_model(conversation_temperature=0.75)
+        envelope = await self.envelope()
+
+        async def respond(*_):
+            return completion(final_text())
+
+        self.native.provider.client.state.behavior = respond
+        result = await self.native_model.generate(envelope)
+        self.assertEqual(result.status, "generated")
+        payload, _ = self.native.provider.client.state.calls[-1]
+        self.assertEqual(payload["temperature"], 0.75)
 
     async def test_anthropic_protocol_omits_response_format(self):
         self.native.provider.provider_config["type"] = "anthropic"
@@ -283,13 +336,42 @@ class NativeModelTests(NativeFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(calls, ())
                 self.assertEqual(draft.claims[0].statement, draft.text)
 
-    async def test_prose_outside_the_fence_is_still_rejected(self):
+    async def test_prose_outside_the_fence_is_salvaged_only_when_unique_and_bounded(self):
         wire = build_wire(await self.envelope())
         for text in ("好的：\n```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```",
                      "```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```\n以上是结果。"):
-            with self.subTest(text=text[:24]), self.assertRaises(ValueError):
-                decode_response(NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
-                    completion_text=text, tools_call_ids=[], tools_call_name=[], tools_call_args=[]), wire)
+            with self.subTest(salvaged=text[:24]):
+                with self.assertLogs("companion_v2.adapters.astrbot.model_wire", level="WARNING") as captured:
+                    draft, calls = decode_response(
+                        NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
+                           completion_text=text, tools_call_ids=[], tools_call_name=[], tools_call_args=[]),
+                        wire,
+                    )
+                self.assertEqual(calls, ())
+                self.assertEqual(draft.claims[0].statement, draft.text)
+                self.assertIn("parse_state=salvaged", "\n".join(captured.output))
+
+        # Multiple top-level JSON objects or oversized surrounding prose stay rejected.
+        for bad in (
+            "```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```\n" + '{"extra": 1}',
+            "说明" * 1200 + "\n```json\n" + REPLY_CONTRACT_EXAMPLE + "\n```",
+        ):
+            with self.subTest(rejected=bad[:24]), self.assertRaises(ValueError):
+                decode_response(
+                    NS(raw_completion=NS(choices=[NS(finish_reason="stop", message=NS(tool_calls=None))]),
+                       completion_text=bad, tools_call_ids=[], tools_call_name=[], tools_call_args=[]),
+                    wire,
+                )
+
+    async def test_proactive_compose_recovers_one_complete_object_surrounded_by_prose(self):
+        wire = ModelWire([], (), {}, {}, output_format="proactive_contact")
+        document = '{"decision":"skip","text":"","decision_confidence":0.9,"skip_reason":"no_natural_opening"}'
+        draft, calls = decode_text_response(f"好的。\n```json\n{document}\n```\n以上是结果。", wire)
+        self.assertEqual(draft.text, document)
+        self.assertEqual(calls, ())
+        for raw in ("好的。", f"{document} {document}", f"[{document}]", '好的。{"text":"","text":"x"}'):
+            with self.subTest(raw=raw), self.assertRaises(ValueError):
+                decode_text_response(raw, wire)
 
     async def test_responses_api_shape_is_decoded_from_host_parsed_text(self):
         wire = build_wire(await self.envelope())

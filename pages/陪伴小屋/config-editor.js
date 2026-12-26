@@ -55,7 +55,10 @@ window.CompanionConfigEditors = (() => {
   /* 一段里的顺序是「一个契机的三个控件挨在一起」，不是按控件类型分组：
      调「饭点话题」的人不该在三个段落之间来回找。 */
   const purposeFields = bucket => CONTACT_PURPOSES.filter(([group]) => group === bucket)
-    .flatMap(([, name]) => [name + ".enabled", name + ".weight", name + ".pause_until"]);
+    .flatMap(([, name]) => [
+      name + ".enabled", name + ".weight", name + ".pause_until",
+      name + ".guidance_mode", name + ".guidance_prompt",
+    ]);
   const purposeLabels = (suffix, text) => Object.fromEntries(CONTACT_PURPOSES
     .map(([, name, label]) => [name + "." + suffix, label + " · " + text]));
   const CONTACT_PAUSE_FIELDS = ["pause_until",
@@ -87,9 +90,10 @@ window.CompanionConfigEditors = (() => {
      fields: ["dedup_enabled", "dedup_last_message_enabled", "dedup_last_message_window_minutes",
               "dedup_sent_window_minutes", "dedup_min_shared_tokens",
               "dedup_min_overlap_ratio", "dedup_policies"]},
-    {id: "judgement", title: "开口判定与人格复核",
-     help: "两道判定都在草稿写好之后：先看置信度门槛，再由模型复核是否符合人格；任何一道不通过都只丢弃这条草稿，不产生消息。",
-     fields: ["silence_min_confidence", "silence_feedback_penalty",
+    {id: "judgement", title: "开口判定、人格复核与缓存共享",
+     help: "缓存共享默认关闭；开启后主动起草与人格复核共享纯净稳定角色前缀及规范化的近期多轮对话，同时完整保留全部上下文素材。人格复核仍在草稿发出前执行。",
+     fields: ["cache_sharing_proactive", "cache_sharing_history_turns",
+              "silence_min_confidence", "silence_feedback_penalty",
               "enable_llm_proactive_persona_judge", "proactive_persona_judge_threshold",
               "proactive_persona_judge_cache_minutes",
               "proactive_persona_judge_exempt_purposes"]},
@@ -124,11 +128,11 @@ window.CompanionConfigEditors = (() => {
               "meal_care_followup_minutes"]},
     {id: "date", title: "生日与纪念日",
      help: "角色生日从人物设定读取，当前私聊对象的生日或纪念日从关系与权限资料读取；每日反思还会从双方有明确原话证据的重要互动中自动记下互动纪念日，可在聊天中用「陪伴 日期列表」查看或删除。固定公历节日由系统提供，这里不再需要填写日期清单，提前天数只决定多早开始留意。",
-     fields: ["date_checkin_enabled", "date_checkin_time",
+     fields: ["date_checkin_enabled", "date_checkin_time", "date_event_window_minutes",
               "important_date_lookahead_days"]},
     {id: "weather", title: "天气与预警",
      help: "定时问候与突变联系是两条独立链路；天气问候、突变与官方预警共用天气去重窗口。数据源与和风凭据在感知页配置。",
-     fields: ["weather_checkin_enabled", "weather_checkin_time", "weather_change_enabled",
+     fields: ["weather_checkin_enabled", "weather_checkin_time", "weather_event_window_minutes", "weather_change_enabled",
               "weather_sample_minutes", "dedup_weather_window_minutes", "official_weather_alert_enabled",
               "official_alert_poll_minutes", "official_alert_min_severity"]},
     {id: "news", title: "外部资讯源",
@@ -161,13 +165,19 @@ window.CompanionConfigEditors = (() => {
      help: "语音与戳一戳是两种平台动作，都需要对应能力可用；这里限制的是「主动做」的次数，不影响回复里的表达。",
      fields: ["voice_action_enabled", "voice_action_max_chars", "voice_action_cooldown_minutes",
               "poke_action_enabled", "poke_action_daily_limit", "poke_action_cooldown_minutes"]},
-    {id: "appointment", title: "约定执行时机",
-     help: "约定来自日程里对方已接受、尚未开始的条目；提前量决定何时开口，滞后量决定迟到多久仍可补说，静默期避免约定前被打扰。",
+    {id: "appointment", title: "约定与提醒时机",
+     help: "约定来自日程里对方已接受、尚未开始的条目；开启自然人格开口提醒后，私聊定时提醒会按角色人格自然开口，并可按设定间隔与次数对未回复提醒温和追催。",
      fields: ["appointment_lead_minutes", "appointment_lag_minutes",
-              "appointment_pre_silence_minutes"]},
+              "appointment_pre_silence_minutes",
+              "reminder_persona_voice_enabled", "reminder_followup_enabled",
+              "reminder_followup_interval_minutes", "reminder_followup_max_count"]},
     {id: "context", title: "生成上下文",
-     help: "只影响起草时能看到多少历史与多长的材料，以及说话风格的补充；不改动权限、频率或投递规则。",
-     fields: ["generation_history_limit", "history_max_chars", "style_prompt"]},
+     help: "影响主动消息的表达风格、防单调节奏辅助、单/两阶段生成方式、起草时能看到多少历史与说话风格补充；不改动权限、频率或投递规则。",
+     fields: ["proactive_expression_style", "proactive_cadence_engine",
+              "generation_mode",
+              "generation_history_limit", "history_max_chars",
+              "planning_history_material_limit", "writing_history_material_limit",
+              "style_prompt"]},
     {id: "prompts", title: "主动表达模板",
      fields: ["expression_prompt", "news_sharing_prompt", "length_prompt", "news_length_prompt"]},
   ];
@@ -210,15 +220,18 @@ window.CompanionConfigEditors = (() => {
     {id: "switches", title: "状态与动作",
      help: "关闭总闸时下面所有项都不起作用：不再发任何空间请求，也不再为它花模型额度。",
      fields: ["enabled", "like_enabled", "comment_enabled", "publish_enabled",
+              "qzone_gate_engine", "auto_feed_enabled", "auto_feed_interval_minutes",
               "feed_recent_posts", "comment_recent_posts", "owner_uin"]},
     {id: "throttle", title: "发布节流",
      help: "总闸与「允许在空间发说说」都打开后才生效。这几项限制的是频率与条数，不放宽任何一项能力开关。",
      fields: ["action_min_interval_minutes", "max_actions_per_tick", "daily_limits_enabled", "publish_max_daily"]},
     {id: "life", title: "生活说说",
-     help: "低频把角色自己的生活发到空间。检查到点时先记一次尝试，再写草稿、走和手动发说说完全相同的发布链路与审计；失败或结果未知都不会立刻重来。",
+     help: "角色从日记和实际活动中挑选可以公开的生活片段。素材通过判断后才起草，发布时还会检查授权、间隔和每日上限。",
      fields: ["life_publish_enabled", "life_publish_active_hours", "life_publish_probability",
               "life_publish_min_interval_hours", "life_publish_max_daily", "life_publish_retry_minutes",
-              "life_publish_style_prompt"]},
+              "life_publish_review_enabled", "life_publish_respect_sleep", "life_publish_diary_lookback_days",
+              "life_publish_style_preset", "life_publish_length_rhythm",
+              "life_publish_allow_photo_only", "life_publish_style_prompt"]},
     {id: "topics", title: "主题判定",
      help: "一条说说在写出正文之前必须先定主题与场景：这里决定谁来定、要不要人工确认，以及给模型的补充指引。",
      fields: ["topic_auto_enabled", "topic_require_confirmation", "topic_prompt_guidance"]},
@@ -289,6 +302,11 @@ window.CompanionConfigEditors = (() => {
     const title = document.querySelector("[data-profile-name]");
     if (title) title.textContent = name || title.dataset.profileFallback || "当前角色";
     const avatarUrl = String(settings.avatar_data_url || "");
+    if (typeof window.dispatchEvent === "function" && typeof window.CustomEvent === "function") {
+      window.dispatchEvent(new window.CustomEvent("companion:role-avatar-sync", {
+        detail: {avatar_data_url: avatarUrl, name},
+      }));
+    }
     document.querySelectorAll("[data-profile-portrait]").forEach(portrait => {
       portrait.classList.toggle("has-avatar", Boolean(avatarUrl));
     });
@@ -303,6 +321,9 @@ window.CompanionConfigEditors = (() => {
     });
     document.querySelectorAll("[data-profile-avatar-remove]").forEach(button => {
       button.hidden = !avatarUrl;
+    });
+    document.querySelectorAll("[data-profile-avatar-label]").forEach(label => {
+      label.textContent = avatarUrl ? "更换头像" : "上传头像";
     });
     const first = (...keys) => keys.map(key => String(settings[key] || "").trim()).find(Boolean) || "待补充";
     const identity = document.querySelector('[data-profile-signal="identity"]');
@@ -381,54 +402,92 @@ window.CompanionConfigEditors = (() => {
       title: "生图偏好",
       note: "主动生图使用角色的文生图服务，并计入「生图每日额度」。图库表情包在「表情配图」中设置。",
       scopeNote: "按角色生效",
-      labels: {trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
+      labels: {chat_image_enabled:"对话生图总开关",
+        trigger_mode:"非指令生图", allow_user_requests:"允许用户请求生图",
         group_enabled:"允许群聊生图", request_permission:"生图权限",
         max_calls_per_turn:"单轮最多生图次数",
+        image_delivery_mode:"成图投递方式",
+        inspect_generated_image:"生图后自动看图复核",
+        pending_image_auto_fallback:"私聊已生图漏发自动补发",
         proactive_enabled:"允许主动生图", proactive_probability:"主动生图概率", proactive_max_daily:"主动生图每日上限",
         prompt_format:"表达方式", style:"画面风格",
-        style_prompt:"自定义风格", negative_mode:"负面策略", negative_prompt:"自定义负面提示词",
+        style_prompt:"自定义风格（第 1 层 · 全局）",
+        apply_style_prompt_to_nai:"NAI 路线也叠加自定义风格词",
+        translated_prompt_cache_json:"提示词英译缓存（自动维护）",
+        negative_mode:"负面策略", negative_prompt:"自定义负面提示词",
+        fixed_prompt_mode:"固定提示词注入方式（第 2 层 · 角色/镜头）",
         apply_fixed_prompt_only_for_character:"仅角色入镜时注入固定提示词",
+        enrichment_enabled:"启用独立画面补全模型", enrichment_provider_id:"补全文本模型 ID",
+        enrichment_timeout_seconds:"补全超时（秒）", enrichment_max_tokens:"补全输出 Token 上限",
         text2img_fixed_prompt:"文生图 · 固定提示词", text2img_negative_prompt:"文生图 · 负面提示词",
         selfie_fixed_prompt:"自拍 / 人像 · 固定提示词", selfie_negative_prompt:"自拍 / 人像 · 负面提示词",
         edit_fixed_prompt:"改图 · 固定提示词", edit_negative_prompt:"改图 · 负面提示词",
         scene_presets_json:"场景预设（JSON）"},
       helps:{
+        chat_image_enabled:"控制该角色在私聊和群聊中的生图及改图。关闭后会跳过对话中的生图工具和参考图准备；主动联系生图有单独开关。",
+        enrichment_enabled:"默认关闭。生图前额外调用一次选定的文本模型补充画面细节，可能产生费用；失败或超时沿用原提示词。原图微调和蒙版编辑不补全。",
+        enrichment_provider_id:"填写 AstrBot 已配置的文本模型服务商 ID；该模型只收到本轮原话、画面描述、有效场景和必要角色资料，不收到参考图。",
+        enrichment_timeout_seconds:"允许 1–120 秒；还受本次生图任务剩余时限约束。",
+        enrichment_max_tokens:"允许 256–4096；截断的结果会丢弃并保留原提示词。",
         allow_user_requests:"控制是否允许用户在对话中请求生图或改图（需与「非指令生图」非关闭同时生效）；关闭后只拦截对话中的用户请求，不影响主动生图。",
+        proactive_enabled:"允许角色在后台主动联系时生成图片，仍受主动生图额度和当前联系策略限制。",
         group_enabled:"关闭后群聊不再向模型提供生图与改图工具；私聊请求和主动生成不受影响。",
         request_permission:"仅核心管理员：只有安装核心管理员可以请求生图或改图；所有人：当前会话中可正常回复的成员都可以请求。群聊请求还要开启「允许群聊生图」。",
         max_calls_per_turn:"限制同一轮对话内原生生图/改图工具最多执行的次数（填 -1 表示不限，允许 1–20，默认 3），防止模型重复触发循环生图。",
+        image_delivery_mode:"自动发送：成图后立即投递给用户，速度最快；模型复核：先返回给对话模型确认后再发。",
+        inspect_generated_image:"开启后，生成图片后会把图片交给支持视觉的模型自动检查画面构图与人物一致性；会增加一次视觉调用耗时与费用，默认关闭。",
+        pending_image_auto_fallback:"仅私聊生效。开启后，若模型画完图却本轮忘了主动发送，收尾时自动补发缓存图片，避免白白消耗生图额度。",
+        fixed_prompt_mode:"前置拼接：生图时由系统直接拼入提示词开头；工具引导：不硬性拼接，改为写入生图工具说明供模型结合镜头视角与构图按需选用（适合背影、局部特写或多角色同框）。",
         apply_fixed_prompt_only_for_character:"开启后，各类固定提示词仅在角色本人入镜/自拍或携带身份参考图时注入；纯风景/纯物件（scene_only）以及无身份参考的改图（edit_preserve）会自动跳过角色固定词。",
-        style_prompt:"可填写画风或画师串等自定义风格词；当主路线为 NAI 直连时，画师串与默认负面提示词由 NAI 生图插件接管，不叠加此处风格。",
+        style_prompt:"第 1 层全局风格词（画风、光影、质感等）。非 NAI 路线默认生效；主路线为 NAI 时默认由 NAI 插件画风槽接管，如需叠加请开启下方「NAI 路线也叠加自定义风格词」。",
+        apply_style_prompt_to_nai:"默认关闭，避免与 NAI 插件画师串重复叠加。开启后，即使走 NAI 路线也会把上方「自定义风格」并入最终提示词。",
         negative_mode:"控制默认负面提示词的组合方式；当主路线为 NAI 直连时，默认负面提示词由 NAI 生图插件接管。",
         negative_prompt:"填写通用负面提示词；当主路线为 NAI 直连时，画师串与负面提示词由 NAI 生图插件接管。",
       },
       choices:{trigger_mode:{tool:"工具优先",rules:"规则快判",off:"关闭"},
         request_permission:{core_only:"仅核心管理员",everyone:"所有人"},
+        image_delivery_mode:{auto_send:"自动发送",model_review:"模型复核"},
         prompt_format:{traditional:"传统标签",natural:"自然语言",nai:"NAI 联动"},
         style:{realistic:"真实",anime:"二次元",custom:"其他"},
-        negative_mode:{safe_default:"安全默认",merge:"合并自定义",replace:"完全替换"}},
-      segmentedChoices:["trigger_mode","request_permission","prompt_format","style","negative_mode"],
+        negative_mode:{safe_default:"安全默认",merge:"合并自定义",replace:"完全替换"},
+        fixed_prompt_mode:{prepend:"前置拼接",guide:"工具引导"}},
+      segmentedChoices:["trigger_mode","request_permission","image_delivery_mode","prompt_format","style","negative_mode","fixed_prompt_mode"],
+      searchAliases:{
+        chat_image_enabled:["关闭画图","关闭生图","对话画图","聊天生图","发图总开关"],
+        image_delivery_mode:["成图发送","出图直发","模型复核发图"],
+        inspect_generated_image:["成图质检","回看成图","生图复查"],
+        pending_image_auto_fallback:[
+          "私聊已生图漏发自动补发","已生图自动补发","生图漏发补发","缓存图片自动补发",
+          "pending自动补发","pending_image_auto_fallback","auto fallback",
+        ],
+      },
       rows:{style_prompt:2,negative_prompt:2,text2img_fixed_prompt:2,text2img_negative_prompt:2,
         selfie_fixed_prompt:2,selfie_negative_prompt:2,edit_fixed_prompt:2,edit_negative_prompt:2,
         scene_presets_json:7},
-      order:["trigger_mode","allow_user_requests","group_enabled","request_permission","max_calls_per_turn",
+      order:["chat_image_enabled","trigger_mode","allow_user_requests","group_enabled","request_permission","max_calls_per_turn",
+        "image_delivery_mode","inspect_generated_image","pending_image_auto_fallback",
         "proactive_enabled","proactive_probability","proactive_max_daily",
-        "prompt_format","style","style_prompt","negative_mode","negative_prompt",
-        "apply_fixed_prompt_only_for_character",
+        "enrichment_enabled","enrichment_provider_id","enrichment_timeout_seconds","enrichment_max_tokens",
+        "prompt_format","style","style_prompt","apply_style_prompt_to_nai","negative_mode","negative_prompt",
+        "fixed_prompt_mode","apply_fixed_prompt_only_for_character",
         "text2img_fixed_prompt","text2img_negative_prompt","selfie_fixed_prompt","selfie_negative_prompt",
         "edit_fixed_prompt","edit_negative_prompt","scene_presets_json"],
-      sections:[{id:"triggers",title:"对话生图",fields:["trigger_mode","allow_user_requests",
-        "group_enabled","request_permission","max_calls_per_turn"]},
-        {id:"proactive",title:"主动生图",fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
-        {id:"style",title:"风格与策略",fields:["prompt_format","style","style_prompt","negative_mode","negative_prompt"]},
-        {id:"prompts",title:"各类画面提示词",fields:["apply_fixed_prompt_only_for_character",
+      sections:[{id:"triggers",title:"对话生图",fields:["chat_image_enabled","trigger_mode","allow_user_requests",
+        "group_enabled","request_permission","max_calls_per_turn","image_delivery_mode",
+        "inspect_generated_image","pending_image_auto_fallback"]},
+        {id:"proactive",title:"主动生图",
+          help:"主动生图共享「表达 → 语音朗读 → 语音/表情包/配图智能触发门控」：缺乏视觉画面感的抽象想法会在扣减每日额度前自动跳过。",
+          fields:["proactive_enabled","proactive_probability","proactive_max_daily"]},
+        {id:"enrichment",title:"独立画面补全",fields:["enrichment_enabled","enrichment_provider_id","enrichment_timeout_seconds","enrichment_max_tokens"]},
+        {id:"style",title:"风格与策略",fields:["prompt_format","style","style_prompt","apply_style_prompt_to_nai","negative_mode","negative_prompt"]},
+        {id:"prompts",title:"各类画面提示词",fields:["fixed_prompt_mode","apply_fixed_prompt_only_for_character",
           "text2img_fixed_prompt","text2img_negative_prompt",
           "selfie_fixed_prompt","selfie_negative_prompt","edit_fixed_prompt","edit_negative_prompt"]},
         {id:"scenes",title:"场景预设",fields:["scene_presets_json"]}],
     },
     reaction: {
       title: "表情检索",
-      note: "表情回复会先从素材库按文字与向量检索候选，再按下面设置决定复核与发送；这里只改检索口径，不动素材本身。",
+      note: "表情回复会先经「表达 → 语音朗读 → 语音/表情包/配图智能触发门控」过滤代码、报错与严肃语境，再从素材库按文字与向量检索候选并按下面设置决定复核与发送；这里只改检索口径，不动素材本身。",
       scopeNote: "插件安装全局",
       labels: {
         low_latency_enabled: "低延迟模式",
@@ -460,7 +519,7 @@ window.CompanionConfigEditors = (() => {
     },
     busy_gate: {
       title: "忙碌时的回复与联系",
-      note: "识别到角色正忙时，私聊回复会短暂顺延，普通主动联系会暂停到忙碌结束并经过缓冲；紧急关键词不等待。",
+      note: "管理忙碌时的私聊回复与主动联系。群聊静默可在下方单独设置。",
       labels: {
         busy_reply_gate_enabled: "启用忙碌处理",
         busy_reply_min_delay_seconds: "私聊回复最短顺延（秒）",
@@ -499,6 +558,10 @@ window.CompanionConfigEditors = (() => {
       },
       helps: {enable_daily_token_soft_limit: "全局关闭后，角色开关不能重新开启限额。",
               daily_token_soft_limit: "达到后暂缓新的可选后台任务，已开始的会走完。"},
+      searchAliases: {
+        enable_daily_token_soft_limit: ["每日 Token 软限额", "软限额开关", "后台任务预算开关", "model.budget.enable_daily_token_soft_limit"],
+        daily_token_soft_limit: ["每日 Token 软限额", "软限额阈值", "后台预算上限", "model.budget.daily_token_soft_limit"],
+      },
       order: ["enable_daily_token_soft_limit", "daily_token_soft_limit"],
     },
     recall: {
@@ -557,18 +620,34 @@ window.CompanionConfigEditors = (() => {
               "member_relay_max_text_chars", "member_relay_allowed_senders"],
     },
     screen: {
-      title: "屏幕解读与日记素材",
-      note: "决定截到的画面能否被解读、以及能否作为日记素材；两项都默认关闭。",
+      title: "屏幕解读、桌面在场、入站看屏与日记素材",
+      note: "决定截到的画面能否被解读、是否开启低开销桌面在场感知、是否在私聊入站回复时自动附带临时实时截屏，以及能否作为日记素材；各项默认关闭。",
       labels: {
         interpretation_enabled: "解读屏幕画面",
         journal_material_enabled: "允许作为日记素材",
         journal_material_max_chars: "单条素材最长字数",
+        background_presence_enabled: "后台电脑在场感知",
+        background_poll_interval_seconds: "在场状态轮询间隔（秒）",
+        reply_auto_capture_enabled: "入站回复自动附带实时截屏",
+        reply_auto_capture_cooldown_seconds: "入站截屏最小冷却时长（秒）",
       },
       helps: {
-        interpretation_enabled: "关闭时截图仍会保存，但不做模型解读。",
+        interpretation_enabled: "主动识屏需要开启解读。关闭后，聊天中按需采集的截图仍可保存。",
         journal_material_enabled: "仍受日记本身的授权约束；关闭时不会绕过日记权限。",
+        background_presence_enabled: "仅轮询电脑活跃、观影、空闲、挂机、锁屏与熄屏状态及脱敏应用、媒体、电源与近期活动轨迹（不传截图、零视觉模型消耗），仅存内存并在私聊回复时参考。",
+        background_poll_interval_seconds: "轮询采集端在场状态的间隔，范围 30 至 600 秒；仅在开启后台电脑在场感知后生效。",
+        reply_auto_capture_enabled: "本人私聊发来消息时，直接抓取一张仅存内存的临时实时截屏附给支持图像的前台回复模型（零额外视觉模型消耗，不落盘、不写入历史记录）；锁屏、熄屏、挂机或私密应用时自动跳过，可单独开启，也可与后台电脑在场感知配合使用。",
+        reply_auto_capture_cooldown_seconds: "同一私聊窗口两次入站自动截屏之间的最短冷却时长，范围 0 至 600 秒（0 表示不限冷却、每轮入站均尝试附带）；仅在开启入站回复自动附带实时截屏后生效。",
       },
-      order: ["interpretation_enabled", "journal_material_enabled", "journal_material_max_chars"],
+      order: [
+        "interpretation_enabled",
+        "journal_material_enabled",
+        "journal_material_max_chars",
+        "background_presence_enabled",
+        "background_poll_interval_seconds",
+        "reply_auto_capture_enabled",
+        "reply_auto_capture_cooldown_seconds",
+      ],
     },
     web_understanding: {
       title: "网页理解",
@@ -626,7 +705,7 @@ window.CompanionConfigEditors = (() => {
         cross_window_group_identity_enabled: "群聊中仅告诉角色“这个成员也和你私聊过”，不暴露私聊内容。",
         cross_window_peer_minutes: "统计“群里还有几个人在说话”的短窗口。",
         cross_window_peer_reply_minutes: "统计“有人接你之前的话”的回看窗口。",
-        private_group_context_mode: "只对当前群发言人本人生效；基础档只给熟人卡摘要，私聊摘要/通透档才读取该用户私聊历史。",
+        private_group_context_mode: "基础档使用熟人卡摘要。私聊摘要档仅提示是否有近期私聊互动。通透档会向群聊模型提供当前发言者已核验会话中的脱敏片段。",
         private_group_context_minutes: "只读取这段时间内的私聊；超出部分不进入群聊上下文。",
         private_group_context_chars: "摘要总字数上限；越长越占上下文，也越容易暴露私密细节。",
       },
@@ -697,7 +776,11 @@ window.CompanionConfigEditors = (() => {
         group_min_samples: "群聊样本门槛",
         sample_chars: "单条样本长度上限",
         minimum_confidence: "候选最低置信度",
+        auto_adopt_enabled: "自动采纳表达规则",
+        auto_adopt_min_confidence: "自动采纳最低置信度",
+        demoted_release_hours: "负反馈冷却期 / 小时",
         active_signal_limit: "待审与启用规则上限",
+        auto_eviction_enabled: "满库自动择优软归档",
         rules_per_turn: "每轮注入规则数",
         payload_chars: "注入长度上限",
         rotation_candidate_limit: "轮换候选数",
@@ -713,31 +796,53 @@ window.CompanionConfigEditors = (() => {
         style_review_enabled: "发送前表达复核",
         group_daily_batch_limit: "角色群聊每日学习批次",
         group_new_messages: "群聊新增消息门槛",
+        mmr_diversity_enabled: "表达召回 MMR 去同质化",
+        top_level_text_only: "仅采集顶层纯文本净源",
       },
       helps: {
         private_learning_enabled: "从和你的私聊里学习称呼、语气和习惯；只学表达，不记隐私。",
         group_learning_enabled: "从群聊里学习说话分寸和梗；不会把群里的私事带进私聊。",
         private_application_enabled: "把学到的表达用在私聊回复里；关闭后仍可继续学习，只是不拿来回复。",
         group_application_enabled: "把学到的表达用在群聊回复里；关闭后群聊不受学习结果影响。",
-        sample_review_enabled: "原始样本先进入待整理区，由你确认后再归纳成规则；未审核规则不会自动启用。",
+        sample_review_enabled: "原始样本先进入待整理区，由你确认后再归纳成规则。",
+        auto_adopt_enabled: "开启后，达到采纳门槛的新规则直接启用，其余候选由你审核。",
+        auto_adopt_min_confidence: "默认 0.85。候选还需达到采样策略中的最低置信度。",
+        demoted_release_hours: "被负反馈打回的规则，冷却结束后还需新的高置信度样本才能自动恢复。手动拒绝或停用的规则由你恢复。",
         minimum_confidence: "低于这个分数的单条候选不进入待审，减少一次性口癖和偶然句式；0 表示不过滤，默认 0.65。",
         style_review_enabled: "回复发出前检查是否学过头、照抄或断句不自然；只做小幅修正，不改事实和承诺。",
+        mmr_diversity_enabled: "默认开启（推荐）。按相关性与差异度联合挑选本轮表达习惯，避免多条近义尾音或同质句式扎堆挤占名额。",
+        top_level_text_only: "默认开启（推荐）。采集学习样本时自动剔除引用回复、合并转发、图片文字识别与语音转写内容，只保留本人亲手打字的顶层正文。",
+        active_signal_limit: "默认 200，可调范围 12–480。控制每个表达学习来源可同时保留的待审与启用规则总数。",
+        auto_eviction_enabled: "默认开启（推荐）。规则数达上限时自动将最久未用、低分旧规则软归档至「已停用」（可随时恢复），置顶锁与好评规则永不误删。",
       },
       choices: {learning_mode: {light: "轻量", balanced: "均衡", aggressive: "深入"}},
-      order: ["learning_mode", "private_application_enabled", "group_application_enabled",
-        "sample_review_enabled", "style_review_enabled", "window_hours", "sample_limit",
+      searchAliases: {
+        private_learning_enabled: ["私聊表达学习", "私聊学习总开关", "expression.learning.private_learning_enabled"],
+        group_learning_enabled: ["群聊表达学习", "群聊学习总开关", "expression.learning.group_learning_enabled"],
+        style_review_enabled: ["表达复核", "风格复核", "防学过头"],
+        mmr_diversity_enabled: ["MMR", "去同质化", "表达多样性", "防口癖复读", "expression.learning.mmr_diversity_enabled"],
+        top_level_text_only: ["顶层纯文本", "净源采集", "剔除引用转发", "过滤语音转写", "expression.learning.top_level_text_only"],
+        active_signal_limit: ["规则上限", "规则库容量", "表达规则上限", "expression.learning.active_signal_limit"],
+        auto_eviction_enabled: ["满库自动淘汰", "自动择优软归档", "自动软归档", "软归档", "expression.learning.auto_eviction_enabled"],
+      },
+      order: ["learning_mode", "private_learning_enabled", "group_learning_enabled",
+        "private_application_enabled", "group_application_enabled",
+        "sample_review_enabled", "style_review_enabled", "auto_adopt_enabled",
+        "auto_adopt_min_confidence", "demoted_release_hours", "top_level_text_only",
+        "window_hours", "sample_limit",
         "min_samples", "group_min_samples", "sample_chars", "minimum_confidence", "scan_interval_minutes",
         "group_scan_interval_minutes",
-        "group_daily_batch_limit", "group_new_messages", "active_signal_limit",
-        "rules_per_turn", "payload_chars", "rotation_candidate_limit", "rotation_decay_hours"],
+        "group_daily_batch_limit", "group_new_messages", "active_signal_limit", "auto_eviction_enabled",
+        "rules_per_turn", "mmr_diversity_enabled", "payload_chars", "rotation_candidate_limit", "rotation_decay_hours"],
       sections: [
-        {id: "behavior", title: "应用与复核", fields: ["learning_mode", "private_application_enabled",
-          "group_application_enabled", "sample_review_enabled", "style_review_enabled"]},
-        {id: "sampling", title: "采样策略", fields: ["window_hours", "sample_limit", "min_samples",
+        {id: "behavior", title: "应用与复核", fields: ["learning_mode", "private_learning_enabled", "group_learning_enabled",
+          "private_application_enabled", "group_application_enabled", "sample_review_enabled", "style_review_enabled"]},
+        {id: "adoption", title: "规则采纳", fields: ["auto_adopt_enabled", "auto_adopt_min_confidence", "demoted_release_hours"]},
+        {id: "sampling", title: "采样策略", fields: ["top_level_text_only", "window_hours", "sample_limit", "min_samples",
           "group_min_samples", "sample_chars", "minimum_confidence", "scan_interval_minutes", "group_scan_interval_minutes",
           "group_daily_batch_limit",
           "group_new_messages"]},
-        {id: "rotation", title: "规则容量", fields: ["active_signal_limit", "rules_per_turn",
+        {id: "rotation", title: "规则容量", fields: ["active_signal_limit", "auto_eviction_enabled", "rules_per_turn", "mmr_diversity_enabled",
           "payload_chars", "rotation_candidate_limit", "rotation_decay_hours"]},
       ],
     },
@@ -764,7 +869,7 @@ window.CompanionConfigEditors = (() => {
     },
     role_profile: {
       title: "角色稳定档案",
-      note: "按角色保存；姓名、外貌、性格与世界设定会进入新对话，并在该角色的窗口共享。",
+      note: "按角色保存；供主动联系、日记、日程、出图与复盘等后台任务参考（生日也会用于对话日期感知）。日常对话的人格设定请在 AstrBot「人格设定」中维护，此处内容不会重复注入主对话。",
       labels: {
         name: "姓名",
         avatar_data_url: "角色头像",
@@ -788,6 +893,7 @@ window.CompanionConfigEditors = (() => {
         reaction_patterns: "典型反应倾向",
         voice_examples: "口吻示例",
         signature_phrases: "标志性表达",
+        persona_inner_voice_prompt: "内心独白声线",
         daily_habits: "日常习惯",
         key_lore: "关键设定",
         character_extra: "其他角色补充",
@@ -805,6 +911,8 @@ window.CompanionConfigEditors = (() => {
         network: "世界观关系网",
         world_extra: "其他世界补充",
         world: "世界设定补充",
+        worldview_adaptation: "世界观时代适配",
+        worldview_custom_note: "自定义世界观说明",
         main_companion_subject: "主要陪伴对象",
         expression_private_source_mode: "私聊学习来源",
         expression_private_source_subject_ids: "指定学习来源",
@@ -834,6 +942,7 @@ window.CompanionConfigEditors = (() => {
         reaction_patterns: "遇到夸奖、批评、冷场、撒娇或意见不合时，角色通常如何回应。",
         voice_examples: "写几句符合角色口吻的原创示例，展示节奏和措辞；不必写完整场景。",
         signature_phrases: "角色偶尔会用的标志性说法，以及需要避免频繁重复的表达。",
+        persona_inner_voice_prompt: "专用于日记、梦境与自我复盘的内心独白口吻，可与平时聊天的说话方式分开；不影响聊天前缀缓存。",
         daily_habits: "作息、偏爱的日常活动、反复出现的小习惯。",
         key_lore: "对角色身份、关系、能力或经历有持续影响的关键事实。",
         character_extra: "无法归入上方细项、但需要长期记住的角色补充。",
@@ -851,16 +960,21 @@ window.CompanionConfigEditors = (() => {
         network: "阵营、组织或重要人物之间的关系脉络。",
         world_extra: "无法归入前面字段、但需要保持一致的背景。",
         world: "保留原来整段世界观文字；新字段不会覆盖它。",
+        worldview_adaptation: "为日程、天气与日记提供静态世界观底色，避免古风或奇幻角色冒出现代词串戏；随角色固定，不影响聊天缓存。",
+        worldview_custom_note: "仅在「世界观时代适配」选为自定义时生效，写一句简短的世界观落地说明（不超过 240 字）。",
         main_companion_subject: "对应角色的 owner 身份。只从当前角色已绑定的私聊对象中选择；AstrBot 管理员身份不会自动成为 owner。",
         expression_private_source_mode: "决定哪些私聊可作为表达学习来源；每段关系自己的学习开关、授权和素材撤回仍然有效。",
         expression_private_source_subject_ids: "仅在来源设为“指定对象”时使用。只会读取目录中属于当前角色的私聊关系。",
         expression_private_application_mode: "决定哪些私聊可以使用本角色在获准来源关系中学到的规则。群聊仍只使用本群规则。",
         expression_private_application_subject_ids: "仅在应用范围设为“指定对象”时使用。",
       },
-      choices: {expression_private_source_mode: {owner: "主要陪伴对象", selected: "指定对象", all: "所有获准私聊"},
+      choices: {
+        worldview_adaptation: {auto: "自动识别", modern: "现代日常", ancient: "古风架空", fantasy: "奇幻异世", custom: "自定义"},
+        expression_private_source_mode: {owner: "主要陪伴对象", selected: "指定对象", all: "所有获准私聊"},
         expression_private_application_mode: {owner: "主要陪伴对象", selected: "指定对象", all: "所有私聊"}},
       rows: {identity: 4, appearance: 4, personality: 5, first_person: 2, speech_style: 3, motivations: 4, boundaries: 4,
-             world: 5, image_identity_hint: 3, network: 3, world_extra: 3,
+             world: 5, image_identity_hint: 3, network: 3, world_extra: 3, worldview_custom_note: 2,
+             persona_inner_voice_prompt: 4,
              key_lore: 3, character_extra: 3, emotional_style: 3, social_distance: 3,
              reaction_patterns: 4, voice_examples: 5},
       /* 控件形态：这些字段的值全部仍是 TEXT 字符串，只是把「往 textarea 里
@@ -880,25 +994,27 @@ window.CompanionConfigEditors = (() => {
         species: {mode: "single", options: ["人类", "精灵", "仿生人", "AI", "兽人"]},
         first_person: {mode: "single", options: ["我", "人家", "吾", "本座"]},
       },
-      segmentedChoices: ["expression_private_source_mode",
+      segmentedChoices: ["worldview_adaptation", "expression_private_source_mode",
         "expression_private_application_mode"],
       order: ["name", "species", "birthday", "age", "gender", "occupation", "identity", "key_lore", "character_extra", "avatar_data_url", "appearance_points", "hair", "eyes",
         "clothing", "image_identity_hint", "appearance", "personality", "first_person", "speech_style", "emotional_style", "social_distance",
-        "reaction_patterns", "voice_examples", "signature_phrases", "daily_habits", "motivations",
-        "core_values", "desire", "hobbies", "boundaries", "taboos", "world_name", "era", "tone",
+        "reaction_patterns", "voice_examples", "signature_phrases", "persona_inner_voice_prompt", "daily_habits", "motivations",
+        "core_values", "desire", "hobbies", "boundaries", "taboos", "worldview_adaptation", "worldview_custom_note",
+        "world_name", "era", "tone",
         "rules", "scenes", "network", "world_extra", "world", "main_companion_subject",
         "expression_private_source_mode", "expression_private_source_subject_ids",
         "expression_private_application_mode", "expression_private_application_subject_ids"],
       scopeNote: "当前角色 · 所有会话共享",
+      allowPartial: true,
       onStatus: updateRoleProfileSummary,
       sections: [
         {id: "identity", title: "基础身份", help: "姓名、种族、生日、年龄感、职业、关键经历与补充。", fields: ["name", "gender", "birthday", "age", "occupation", "species", "key_lore", "identity", "character_extra", "avatar_data_url"]},
         {id: "appearance", title: "外貌与识别", help: "发型、瞳色、服饰和能稳定辨认角色的线索。", fields: ["appearance_points", "hair", "eyes", "clothing", "image_identity_hint", "appearance"]},
         {id: "personality", title: "性格与日常", help: "性格底色、日常习惯和角色做事的稳定倾向。", fields: ["personality", "daily_habits"]},
-        {id: "voice", title: "口吻与反应", help: "用自称、情绪表达、典型反应和示例台词写出角色说话的感觉。", fields: ["voice_examples", "signature_phrases", "first_person", "speech_style", "emotional_style", "social_distance", "reaction_patterns"]},
+        {id: "voice", title: "口吻与反应", help: "用自称、情绪表达、典型反应、示例台词和内心独白声线写出角色表里如一的感觉。", fields: ["voice_examples", "signature_phrases", "first_person", "speech_style", "emotional_style", "social_distance", "reaction_patterns", "persona_inner_voice_prompt"]},
         {id: "motivations", title: "价值与目标", help: "做选择的原则、长期目标与兴趣。", fields: ["core_values", "desire", "hobbies", "motivations"]},
         {id: "boundaries", title: "相处边界", help: "互动偏好、禁忌与关系资料入口。", fields: ["boundaries", "taboos"]},
-        {id: "world", title: "世界蓝图", help: "世界、时代、规则、场景与人物网络。", fields: ["world_name", "era", "tone", "rules", "scenes", "network", "world_extra", "world"]},
+        {id: "world", title: "世界蓝图", help: "世界观时代适配、世界、时代、规则、场景与人物网络。", fields: ["worldview_adaptation", "worldview_custom_note", "world_name", "era", "tone", "rules", "scenes", "network", "world_extra", "world"]},
         {id: "expression_learning", title: "表达学习范围", help: "选择角色的主要陪伴对象，以及私聊表达规则的学习来源和应用对象。", fields: ["main_companion_subject", "expression_private_source_mode", "expression_private_source_subject_ids", "expression_private_application_mode", "expression_private_application_subject_ids"]},
       ],
     },
@@ -934,6 +1050,7 @@ window.CompanionConfigEditors = (() => {
       order: ["default_nickname", "user_gender", "user_birthday", "user_occupation",
         "role_relation", "interaction", "extra"],
       scopeNote: "当前角色 × 当前私聊用户 · 跨窗口共享该关系",
+      allowPartial: true,
       sections: [
         {id: "person", title: "这位用户", help: "称呼与对方明确提供的基本资料。", fields: [
           "default_nickname", "user_gender", "user_birthday", "user_occupation"]},
@@ -962,24 +1079,28 @@ window.CompanionConfigEditors = (() => {
         member_clue_chars: "每轮成员资料字数",
       },
       helps: {
-        import_enabled: "默认关闭。启动或刷新时按安装层配置从相对路径自动导入世界书 JSON（相对 AstrBot 数据目录）；不影响下方勾选的 AstrBot 官方知识库。",
-        import_paths: "相对 AstrBot 数据目录的世界书 JSON 文件或目录路径，多项可用换行、逗号或分号分隔；仅在开启「自动导入本地世界书」时读取。",
-        inject_enabled: "在对话中检索并注入已选世界知识与官方知识库片段的总开关；关闭后不向回复上下文注入知识背景。",
-        official_in_core: "默认关闭：官方知识库交给 AstrBot 自己的检索。AstrBot 检索拿不到结果、或回复没有引用知识库时打开；V2 会用用户原话直接检索所选知识库并注入，可能与 AstrBot 的结果重复。",
-        member_recognition_enabled: "按当前发言者账号，或本轮提及的唯一名称，选取已有成员资料供回复参考。",
-        member_match_aliases: "注入成员相处资料时，是否同时按消息里提到的唯一别名或昵称匹配成员；关闭后只按当前发言者账号匹配。",
-        member_clue_chars: "本轮所有成员资料合计的字数上限。",
+        import_enabled: "开启后会在启动或刷新时自动读取下方本地世界书 JSON；默认关闭，不影响已勾选的 AstrBot 官方知识库。",
+        import_paths: "填写要自动导入的世界书 JSON 文件或目录（相对 AstrBot 数据目录，多项可用换行、逗号或分号分隔；仅在开启「自动导入本地世界书」时读取）。",
+        inject_enabled: "让角色在聊天时自动检索并参考已选的世界知识与官方知识库；关闭后回复不会注入知识背景。",
+        official_in_core: "当 AstrBot 自带检索漏掉知识库时开启，让插件直接按原话检索并注入所选知识库；默认关闭（同时开启可能与 AstrBot 原生检索结果重复）。",
+        member_recognition_enabled: "回复时自动带入已记录的成员相处资料，按当前发言者账号或本轮提及的唯一名称匹配。",
+        member_match_aliases: "聊到成员常用昵称或别名时也能命中其资料；关闭后仅按当前发言者账号匹配。",
+        member_clue_chars: "单轮注入所有成员资料的总字数上限，避免占用过多对话上下文。",
       },
       inputs: {source_ids: "source-checklist"},
       catalogs: {source_ids: (status) => status?.knowledge_sources || []},
-      order: ["source_ids", "entry_limit", "entry_char_limit", "source_limit",
+      searchAliases: {
+        import_enabled: ["本地世界书", "自动导入世界书", "世界书导入", "worldbook", "knowledge.import_enabled"],
+        import_paths: ["世界书路径", "本地世界书路径", "世界书 JSON", "worldbook", "knowledge.import_paths"],
+      },
+      order: ["source_ids", "import_enabled", "import_paths", "entry_limit", "entry_char_limit", "source_limit",
               "candidate_char_budget", "inject_enabled", "official_in_core",
               "inject_max_entries",
               "inject_max_chars", "member_recognition_enabled", "member_match_aliases",
               "member_inject_limit", "member_clue_chars"],
       sections: [
-        {id: "import", title: "AstrBot 官方知识库", fields: ["source_ids", "entry_limit", "entry_char_limit",
-                  "source_limit", "candidate_char_budget"]},
+        {id: "import", title: "AstrBot 官方知识库", fields: ["source_ids", "import_enabled", "import_paths",
+                  "entry_limit", "entry_char_limit", "source_limit", "candidate_char_budget"]},
         {id: "inject", title: "在对话中引用", fields: [
           "inject_enabled", "official_in_core", "inject_max_entries", "inject_max_chars"]},
         {id: "members", title: "成员相处资料",
@@ -989,27 +1110,33 @@ window.CompanionConfigEditors = (() => {
     },
     life: {
       title: "日记、梦境与休息",
-      note: "日记与阅读日程、生活执行权限和写作偏好按配置范围生效；自动睡眠时刻与时长按角色共享。角色状态页的睡眠状态模拟是另一项设置。",
+      note: "日记与阅读日程、生活执行权限和写作偏好按配置范围生效；角色时区模式、日记时区与自动睡眠作息按角色共享。角色状态页的睡眠状态模拟是另一项设置。",
       labels: {
         enabled: "启用生活日程总开关",
         diary_enabled: "每天自动写日记",
         diary_time: "写日记的时刻（HH:MM）",
-        timezone: "生活例程时区",
+        timezone: "日记时区",
+        timezone_mode: "角色时区模式",
         sleep_enabled: "按角色作息自动入睡",
         sleep_time: "入睡时刻（HH:MM）",
-        sleep_timezone: "作息时区",
+        sleep_timezone: "作息时区（独立设置）",
         sleep_variation_minutes: "自然浮动上限（分钟）",
         sleep_window_minutes: "入睡窗口（分钟）",
         sleep_minutes: "睡眠时长（分钟）",
+        sleepy_minutes: "入睡前犯困过渡时长（分钟）",
+        wind_down_minutes: "睡前放松过渡时长（分钟）",
+        wake_recovery_minutes: "醒后缓神过渡时长（分钟）",
         reading_enabled: "启用阅读角",
         reading_share_in_group: "群聊及其他窗口可提及书目摘要",
         derive_enabled: "从日记提取衍生材料",
         diary_style_prompt: "日记风格补充",
+        dream_enabled: "生成梦境",
         dream_theme_candidates: "梦境题材参考",
         dream_mixed_themes_enabled: "允许题材混搭",
         dream_intimate_theme_enabled: "允许亲密题材",
         dream_afterglow_mode: "醒后余韵强度",
         enable_rest_reply_simulation: "启用休息时段回复判定",
+        rest_sleep_action: "睡眠时消息处理",
         rest_reply_mode: "判定方式",
         rest_reply_probability: "概率判定放行率（%）",
         rest_reply_llm_threshold: "叫醒评分阈值（0=关闭评分捷径）",
@@ -1021,22 +1148,28 @@ window.CompanionConfigEditors = (() => {
       helps: {
         enabled: "关闭后日记、自动睡眠与阅读例程都不再登记或执行。自动睡眠还需单独开启「按角色作息自动入睡」。",
         diary_enabled: "只登记一个每日写作日程；写成什么、写不写由角色按实际情况决定。",
-        diary_time: "按下面的时区解释，24 小时制，形如 23:50。",
-        timezone: "日记日程使用的 IANA 时区，如 Asia/Shanghai。",
+        diary_time: "24 小时制，形如 23:50。按当前生效的日记时区排程。",
+        timezone: "使用 IANA 时区名，例如 Asia/Shanghai。开启同频陪伴后，日记按用户时区排程。",
+        timezone_mode: "同频陪伴按用户时区计算作息、日记与问候。独立角色城市按角色设置计算，适合有异地设定的角色。",
         sleep_enabled: "角色共享的作息开关。自动入睡还需要生活日程总开关开启，并有已授权的私聊执行窗口；这与角色状态页的睡眠状态模拟是两件事。",
         sleep_time: "这是入睡时间的中心点；实际时间会在浮动上限内缓慢提前或延后，连续几天变化不会突然跳动。按作息时区解释，24 小时制。",
-        sleep_timezone: "作息可以独立于日记时区，例如角色作息按另一个城市算。",
+        sleep_timezone: "作息默认沿用日记时区。需要为异地角色单独设置作息时，再填写指定的 IANA 时区。",
         sleep_variation_minutes: "这是节律自然变化的最大范围，不是每天重新抽取一次。偏移会沿用前几天的趋势并逐步变化；同一角色、同一天在重启和窗口切换后保持一致。设为 0 即固定，最多 ±120 分钟。",
         sleep_window_minutes: "到达作息时刻后进入观察窗口；窗口内结合睡眠压力和近期负荷决定何时入睡，窗口结束仍未困倦时按计划开始。设为 0 表示到点入睡，最多 360 分钟。",
+        sleepy_minutes: "距离预计入睡还剩这么久时，角色进入「犯困」阶段（还会叠加睡眠欠债，最多额外提前 60 分钟）。默认 60 分钟，允许 10–240。",
+        wind_down_minutes: "距离预计入睡还剩这么久时，角色进入「准备睡了」的放松过渡阶段。默认 20 分钟，允许 5–120。",
+        wake_recovery_minutes: "刚睡醒后保持「刚醒缓神」过渡状态的时长，结束后切回完全清醒。默认 30 分钟，允许 5–180。",
         reading_enabled: "只登记阅读角是否可用；读了什么、读到哪由角色记录。",
         reading_share_in_group: "默认关闭。开启后，角色可在群聊或同一角色的其他私聊窗口自然提及已读书目名与阅读进度；不会透出书中原文、读后感、私聊内容、聊天对象或日记梦境。",
         derive_enabled: "从日记正文提取摘要、梦境一类衍生材料；关闭时只保存原正文。",
         diary_style_prompt: "补充日记的写法偏好；留空使用默认风格。",
+        dream_enabled: "关闭后暂停生成梦境和推送新梦境碎片。睡眠、起床、日记和日程照常运行。",
         dream_theme_candidates: "作为可选参考写进梦境提示词，最多取前 6 项；用逗号或顿号分隔。不必全部用上。",
         dream_mixed_themes_enabled: "允许梦境题材轻微混搭，仍要求叙述自然连贯。",
         dream_intimate_theme_enabled: "允许暧昧或亲密的梦境题材；仍是梦的记法，不构成现实事件。",
         dream_afterglow_mode: "决定醒后余韵写得多明显；自动按上下文决定。",
-        enable_rest_reply_simulation: "关闭时休息时段不额外判定，按正常流程回复。",
+        enable_rest_reply_simulation: "仅作用于私聊窗口；关闭时休息时段不额外判定，按正常流程回复。",
+        rest_sleep_action: "延期回复会在约 15 分钟后重试；醒后补看会先挂起消息，角色醒来后再将消息作为上下文自然回应。挂起期间不会发出回复。",
         rest_reply_mode: "概率判定按下面的百分比放行；模型判定按边界分与模型分决定。",
         rest_reply_llm_threshold: "评分达到该值就直接叫醒：100 是「快醒/起床/救命」这类明确请求，72 是「在吗/睡了吗/想你」。阈值越低越容易被叫醒；设为 0 关闭这条捷径，概率判定只按百分比放行，模型判定只看模型分。",
         rest_reply_active_windows: "形如 23:00-08:30,12:20-13:40；结束时间早于开始时间视为跨零点。留空表示全天生效。",
@@ -1044,8 +1177,51 @@ window.CompanionConfigEditors = (() => {
         enable_rest_backlog_reply: "开启后会记录休息期间收到的消息，醒来时作为补看材料；不会逐条补发。",
         rest_backlog_max_messages: "补看材料的条数上限，超出只保留最近的几条。",
       },
-      choices: {rest_reply_mode: {probability: "概率判定", llm: "模型判定"},
+      choices: {timezone_mode: {follow_user: "同频陪伴 · 跟随我的时区", role_city: "独立角色城市 · 按角色当地时区"},
+                rest_sleep_action: {defer_15m: "约 15 分钟后重试", hold_until_wake: "醒后补看并自然回应"},
+                rest_reply_mode: {probability: "概率判定", llm: "模型判定"},
                 dream_afterglow_mode: {auto: "自动", "轻": "轻", "标准": "标准", "明显": "明显"}},
+      suggestions: {timezone: ["Asia/Shanghai", "Asia/Tokyo", "Asia/Hong_Kong", "Asia/Singapore",
+        "Europe/London", "America/New_York", "America/Los_Angeles", "UTC"]},
+      fieldNotes: {
+        timezone_mode: (value, state) => {
+          const policy = state?.status?.timezone_policy || {};
+          const esc = v => String(v ?? "").replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[ch]));
+          if (value === "follow_user") {
+            const effectiveTz = policy.user_timezone || policy.effective_role_timezone || "Asia/Shanghai";
+            return `<div class="wb-tz-callout is-follow-user" role="status" data-wb-tz-callout="follow_user">`
+              + `<span class="wb-tz-callout-dot" aria-hidden="true"></span>`
+              + `<span><strong>当前有效时区：${esc(effectiveTz)}</strong>（跟随用户自动同步，下方独立城市时区暂停生效，原值已保留供切回时使用）</span>`
+              + `</div>`;
+          }
+          const cityTz = state?.draft?.sleep_timezone || state?.draft?.timezone || policy.configured_role_timezone || "Asia/Shanghai";
+          return `<div class="wb-tz-callout is-role-city" role="status" data-wb-tz-callout="role_city">`
+            + `<span class="wb-tz-callout-dot" aria-hidden="true"></span>`
+            + `<span><strong>当前有效时区：${esc(cityTz)}</strong>（独立角色城市模式 · 按角色当地时区计算作息、日记与日程）</span>`
+            + `</div>`;
+        },
+      },
+      pausedWhen: {
+        timezone: {
+          timezone_mode: "follow_user",
+          badge: "同频暂停生效",
+          note: "当前处于「同频陪伴」模式，此独立城市时区暂停生效；原值已保留，切回「独立角色城市」后自动恢复。",
+        },
+        sleep_timezone: {
+          timezone_mode: "follow_user",
+          badge: "同频暂停生效",
+          note: "当前处于「同频陪伴」模式，睡眠作息跟随用户时区；原值已保留，切回「独立角色城市」后自动恢复。",
+        },
+      },
+      searchAliases: {
+        timezone_mode: ["时区模式", "同频陪伴", "跟随用户时区", "独立角色城市", "异地时区"],
+        timezone: ["日记时区", "生活例程时区", "日记记在哪一天"],
+        sleep_timezone: ["睡眠时区", "作息独立时区", "独立睡眠时区"],
+        sleepy_minutes: ["犯困时长", "困倦过渡", "睡前犯困"],
+        wind_down_minutes: ["睡前放松", "入睡前过渡", "准备睡了"],
+        wake_recovery_minutes: ["醒后缓神", "刚醒过渡", "睡醒恢复"],
+        rest_sleep_action: ["真睡眠", "睡着不回", "睡到醒再补看", "醒后补看", "睡着后延迟回复"],
+      },
       /* 旧版曾把 llm 写成 model / 模型 / llm_judge；后端写入仍接受这些别名，
          但下拉只保留规范值。先归一草稿，才能通过 valid() 并把规范值写回。 */
       normalizeDraft: normalizeLifeDraft,
@@ -1054,27 +1230,29 @@ window.CompanionConfigEditors = (() => {
          时区也是 TEXT，但必须声明成单行——内核默认把 TEXT 画成 textarea。 */
       inputs: {diary_time: "time", sleep_time: "time", timezone: "line", sleep_timezone: "line"},
       audit: lifeAudit,
-      order: ["enabled", "diary_enabled", "diary_time", "timezone",
-              "sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+      order: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time",
+              "sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+              "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes", "sleep_timezone",
               "reading_enabled", "reading_share_in_group", "derive_enabled",
-              "diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
+              "diary_style_prompt", "dream_enabled", "dream_theme_candidates", "dream_mixed_themes_enabled",
               "dream_intimate_theme_enabled", "dream_afterglow_mode",
-              "enable_rest_reply_simulation", "rest_reply_mode", "rest_reply_probability",
+              "enable_rest_reply_simulation", "rest_sleep_action", "rest_reply_mode", "rest_reply_probability",
               "rest_reply_llm_threshold", "rest_reply_active_windows",
               "rest_reply_awake_grace_minutes", "enable_rest_backlog_reply",
               "rest_backlog_max_messages"],
       /* 例程（日记/睡眠/阅读）与写作偏好、休息判定是三条独立的链：
          总闸关着时例程不登记；写作偏好只影响文本；休息判定只管回复时机。 */
       sections: [
-        {id: "routine", title: "生活例程", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记，下面各项都不起作用。",
-         fields: ["enabled", "diary_enabled", "diary_time", "timezone", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
-        {id: "sleep", title: "睡眠作息", help: "角色共享作息；自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
-         fields: ["sleep_enabled", "sleep_time", "sleep_timezone", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes"]},
+        {id: "routine", title: "生活例程与时区", help: "关闭总闸时，日记、睡眠与阅读的日程都不再登记。",
+         fields: ["enabled", "timezone_mode", "timezone", "diary_enabled", "diary_time", "reading_enabled", "reading_share_in_group", "derive_enabled"]},
+        {id: "sleep", title: "睡眠作息", help: "自动执行需开启生活日程总开关，并选择已授权的有效窗口。睡眠状态模拟在角色状态页单独设置。",
+         fields: ["sleep_enabled", "sleep_time", "sleep_variation_minutes", "sleep_window_minutes", "sleep_minutes",
+                  "sleepy_minutes", "wind_down_minutes", "wake_recovery_minutes", "sleep_timezone"]},
         {id: "writing", title: "日记与梦境", help: "写作偏好，只影响日记与梦境的文本，不改变任何权限或事实。",
-         fields: ["diary_style_prompt", "dream_theme_candidates", "dream_mixed_themes_enabled",
+         fields: ["diary_style_prompt", "dream_enabled", "dream_theme_candidates", "dream_mixed_themes_enabled",
                   "dream_intimate_theme_enabled", "dream_afterglow_mode"]},
-        {id: "rest", title: "休息时段回复判定", help: "关闭总闸时，下面各项都不起作用，休息时段按正常流程回复。",
-         fields: ["enable_rest_reply_simulation", "rest_reply_mode", "rest_reply_probability",
+        {id: "rest", title: "私聊休息时段回复判定（仅作用于私聊）", help: "仅作用于私聊窗口：关闭总闸时，下面各项都不起作用，按正常流程回复；如需角色睡着后静默群聊，请使用上方「群聊睡眠静默」。",
+         fields: ["enable_rest_reply_simulation", "rest_sleep_action", "rest_reply_mode", "rest_reply_probability",
                   "rest_reply_llm_threshold", "rest_reply_active_windows",
                   "rest_reply_awake_grace_minutes"]},
         {id: "backlog", title: "醒来后的补看材料", help: "只记录休息期间收到的消息作为补看材料，不会逐条补发。",
@@ -1142,11 +1320,17 @@ window.CompanionConfigEditors = (() => {
       },
       helps: {
         enabled: "开启后，只有明确要求创作并留存作品时才会调用；关闭不会影响已经保存的 Content 作品。",
-        direction_prompt: "写角色创作时长期遵循的题材、语气或表达偏好；会与每次具体要求一起提供。",
+        direction_prompt: "留空则顺着角色原本的性格与近期心境自由落笔；填写后会作为长期的写作底色温和引导题材与文风。",
         /* 说明按 content/content/cover_assets.py 的实际行为写：
            关掉开关不是清空历史，而是不再接受新的封面关联；超限时新的那张不保存。 */
         cover_enabled: "封面与它所属的作品版本绑定。关闭只会停止新的封面：已经存下的封面仍可查看，也不会被删除。",
         max_covers_per_work: "同一篇作品的同一版本最多几张封面（1–8）。达到上限后新的封面不会保存，旧的照旧；作品换到新版本后，旧封面记为历史版本，不占这个名额。",
+      },
+      placeholders: {
+        direction_prompt: "写下她平时偏爱的体裁、笔触或想慢慢写下去的母题（选填）。例如：偏爱安静克制的日常随笔与带一点晚风余韵的短篇故事，少用宏大说教，多留生活里的细小光影…",
+      },
+      softMaxChars: {
+        direction_prompt: 1200,
       },
       choices: {},
       order: ["enabled", "direction_prompt", "cover_enabled", "max_covers_per_work"],
@@ -1177,6 +1361,14 @@ window.CompanionConfigEditors = (() => {
         prompt_max_items: "只限制一次写进提示词的件数，不删改已保存的条目。",
         image_max_count: "一次穿搭请求最多处理几张图，多出的图片不会被处理。",
         image_prompt: "识图入库时对衣物的额外要求，最多 800 字。",
+      },
+      placeholders: {
+        tendency: "例如：平时偏爱柔软针织衫与浅色系裙装，秋冬常备暖色调长外套，避免过于花哨的装饰…",
+        image_prompt: "例如：优先记录版型、材质与主色调，忽略背景杂物与人物姿势…",
+      },
+      softMaxChars: {
+        tendency: 800,
+        image_prompt: 800,
       },
       choices: {},
       order: ["enabled", "tendency", "prompt_enabled", "prompt_max_items",
@@ -1224,35 +1416,48 @@ window.CompanionConfigEditors = (() => {
         max_steps: "单个任务最多步数",
         unicode_input: "中文输入方式",
         ime_restore_seconds: "输入法切回延迟（秒）",
+        payment_confirmation: "付款确认方式",
         allowed_actions: "允许的动作",
         allowed_subjects: "允许使用的对象（逗号分隔）",
+        proactive_enabled: "允许角色按日程查看手机",
+        proactive_packages: "允许主动查看的应用",
       },
       helps: {
         enabled: "关闭后，角色停止新建和启动手机操作任务。",
         adb_path: "留空时依次查 ANDROID_HOME、ANDROID_SDK_ROOT、Windows 默认 SDK 目录和 PATH。",
-        serial: "同时连接多台设备时必须填；只连一台可留空。",
+        serial: "多台设备或按日程使用时，需要明确选择一台手机。",
         connect: "Android 无线调试页面显示的 IP 地址和端口。",
         max_steps: "单个任务最多走几步。步数越多越慢，也越容易在界面变化时走偏。",
         unicode_input: "关闭时只接受可打印 ASCII；中文/emoji 需要手机端安装并启用 ADBKeyboard。",
         ime_restore_seconds: "打完中文后延迟这么久再切回原输入法；立刻切回会丢字。",
+        payment_confirmation: "每次确认是默认选项。自行决定时，角色可按当前任务决定是否先问你，例如在授权范围内准备惊喜。无需确认时，订单复核通过便可提交。本单明确提出的付款前确认要求优先生效。",
         allowed_actions: "点击下方标签快捷开关；done 与 fail 为必选项。force_stop 默认关闭，仅在需要强行结束卡死应用时开启。",
         allowed_subjects: "留空表示所有能私聊这个角色的对象都可以使用；建议填写你自己的 subject id。",
+        proactive_enabled: "开启后，角色会在日程开始时唤醒空闲手机，请 Android 解除锁屏，再打开获准的应用读取页面。系统要求验证时，本次活动会跳过。",
+        proactive_packages: "填写 Android 应用包名，用逗号或换行分隔，例如 org.example.reader。安排日程时只会使用这里的应用。",
       },
       choices: {
         unicode_input: {off: "关闭（仅 ASCII）", adbkeyboard: "ADBKeyboard"},
+        payment_confirmation: {always: "每次确认", assistant_decides: "自行决定", never: "无需确认"},
       },
       segmentedChoices: ["unicode_input"],
       inputs: {adb_path: "line", serial: "line", connect: "line"},
-      rows: {allowed_actions: 2, allowed_subjects: 3},
-      order: ["enabled", "adb_path", "serial", "connect", "max_steps",
-        "unicode_input", "ime_restore_seconds", "allowed_actions", "allowed_subjects"],
+      rows: {allowed_actions: 2, allowed_subjects: 3, proactive_packages: 2},
+      order: ["enabled", "adb_path", "serial", "connect", "proactive_enabled", "proactive_packages",
+        "max_steps", "unicode_input", "ime_restore_seconds", "payment_confirmation", "allowed_actions", "allowed_subjects"],
       sections: [
         {id: "master", title: "连接与设备",
          help: "控制当前角色的手机操作总开关，并指定 ADB 程序路径、目标设备或无线调试地址。",
          fields: ["enabled", "adb_path", "serial", "connect"]},
+        {id: "proactive", title: "按日程使用",
+         help: "允许角色在日程中查看指定应用的当前页面，并把已确认的操作结果记录到手机使用页。",
+         fields: ["proactive_enabled", "proactive_packages"]},
         {id: "typing", title: "输入方式与步数上限",
          help: "控制中文输入法切换延迟，以及单次手机操作任务最多执行的步骤数。",
          fields: ["unicode_input", "ime_restore_seconds", "max_steps"]},
+        {id: "payments", title: "付款确认与风险",
+         help: "选择自行决定或无需确认，角色可能在你过目之前提交订单，产生实际支出或送错商品、地址。订单受理后可能无法取消。",
+         fields: ["payment_confirmation"]},
         {id: "scope", title: "操作授权与访问范围",
          help: "可视化勾选角色可用的手机动作，并限定哪些私聊对象可以触发手机操作。",
          fields: ["allowed_actions", "allowed_subjects"]},
@@ -1280,46 +1485,216 @@ window.CompanionConfigEditors = (() => {
         enable_group_repeat_follow: "开启复读参与（跟读／打断）",
         group_repeat_count_distinct_users_only: "只在多人重复时触发",
         group_repeat_trigger_threshold: "触发复读动作的重复次数",
+        group_repeat_decision_engine: "触发决策方式",
+        group_repeat_laya_confidence_threshold: "Laya 触发置信门槛",
+        group_repeat_interrupt_cooldown_minutes: "打断冷却间隔（分钟）",
         group_repeat_follow_probability: "跟读概率",
         group_repeat_interrupt_probability: "打断复读的初始概率",
         group_repeat_interrupt_probability_step: "未命中后概率递增",
-        group_repeat_interrupt_text: "打断复读时说的话",
-        group_repeat_interrupt_image_path: "打断复读时发的图片",
+        group_repeat_interrupt_mode: "打断复读方式",
+        group_repeat_interrupt_text: "自定义打断语池（最多 20 句）",
+        group_repeat_interrupt_provider_id: "打断专用模型",
+        group_repeat_interrupt_thinking_effort: "打断思考强度",
+        group_repeat_interrupt_timeout_seconds: "生成超时上限（秒）",
+        group_repeat_interrupt_speculative_prefetch: "第 N-1 条提前抢跑",
+        group_repeat_interrupt_prewarm_enabled: "后台预热人设打断池",
+        group_repeat_interrupt_cancel_after_other_msgs: "切话题自动取消条数",
+        group_repeat_interrupt_quote_on_interleave: "中途插话自动引用",
+        group_repeat_interrupt_images: "图形化打断图库（最多 10 张）",
+        group_repeat_interrupt_media_strategy: "有图时的出招方式",
+        group_repeat_interrupt_image_path: "打断复读时发的图片（兼容旧版路径）",
         group_repeat_window_seconds: "统计重复的时间窗（秒）",
         group_context_max_age_hours: "群聊历史回看时长（小时）",
         enable_group_behavior_learning: "学习群聊互动习惯",
         enable_group_behavior_imitation: "允许自然参与互动",
         enable_group_behavior_feedback: "学习互动对象的反馈",
         group_behavior_guidance: "互动偏好与边界",
+        sleep_mute_group_enabled: "进入睡眠时自动静默群聊",
+        sleep_mute_group_allow_wake: "睡眠静默期间允许破冰",
       },
       helps: {
-        enable_group_social_context: "关闭时下面五项氛围参考都不起作用，角色只按对话本身理解群聊。",
-        enable_group_topic_threads: "按群和角色记录近 90 分钟活跃话题、消息数及 Bot 是否已接话；参与人数只从本轮授权可见窗口估算，不保存成员身份。",
-        group_topic_thread_max: "3 到 40 条；超出时保留最近活跃的话题。话题在 90 分钟没有新消息后过期，示例只保留短句。",
-        enable_group_mood_detection: "按可见的近句估计氛围倾向；只是参考，不代表任何成员的态度或性格。",
-        enable_group_roleplay_strength: "在氛围基础上判断该玩闹还是该收敛，只影响表达幅度。",
-        enable_group_moments: "记住群里反复出现的梗，供接梗时参考；不会写成成员的性格或事实。",
-        enable_group_moment_portrait: "从当前发言者的可见表达里取一点线索，用于判断接梗的尺度。",
-        enable_group_joke_guard: "可见窗口里出现明确不适或反对时，自动降低玩笑强度。",
-        enable_group_persona_denoise: "回复前过滤掉会盖过原人格的腔调；关闭时可能更像通用助手。",
-        enable_group_interjection: "关闭时下面四项都不起作用；开启也只是允许，仍要按间隔与上限判断。",
-        group_interject_min_interval_minutes: "0 表示不限间隔；调小会让插话更频繁。",
-        group_interject_max_daily: "0 表示不在群里主动插话。",
-        enable_group_interjection_feedback: "记录群友对主动插话的回应反馈，并据此动态调整后续插话频率；关闭后按固定间隔与上限判断。",
-        group_interject_feedback_window_seconds: "统计这段时间里群友对插话的反应；调小只参考最近的反馈。",
-        enable_group_repeat_follow: "复读只会跟读原句或打断，不生成普通回答。关闭后不参与复读。",
-        group_repeat_count_distinct_users_only: "开启后同一人连发多次不算数，必须多人重复才跟读。",
-        group_repeat_trigger_threshold: "同一句话连续重复到该次数后才考虑跟读或打断；图片、语音等占位消息不计数。",
-        group_repeat_follow_probability: "0 到 1 之间；越大越容易跟一句。",
-        group_repeat_interrupt_probability: "命中时发送配置的打断图或打断语；跟读和打断共用每日自主插话额度。",
-        group_repeat_interrupt_probability_step: "达到阈值后若没有命中动作，下次两种概率都按此幅度增加。每次连续复读最多动作一次。",
-        group_repeat_interrupt_text: "打断时发送的短语，最多 80 个字，只能是一行；打断图不可用时也使用这句话。",
-        group_repeat_interrupt_image_path: "填写 AstrBot 所在机器上的本地图片完整路径。配置有效图片时只发图片；留空、文件缺失或无效时使用打断语。",
-        group_repeat_window_seconds: "在这段时间内的重复才计入次数；调大更容易触发。",
-        group_context_max_age_hours: "只把这段时间内已验证的群友发言和已送达回复纳入历史；更早内容不会参与本轮上下文。",
-        enable_group_behavior_learning: "允许从本群已认证成员的真实发言中学习或修订互动习惯笔记；只做记录与整理，不会直接对外发送消息。",
-        enable_group_behavior_imitation: "允许在群聊真实回复中选择已学互动习惯与群内认证对象自然参与互动；只辅助本轮表达，不单独发起发言。",
-        enable_group_behavior_feedback: "依据群成员在实际发送后的真实回应评估互动效果，用于修正后续互动习惯；没有回应不会记作欢迎。",
+        mention_force_reply_enabled: "有人在群里 @ 角色或叫到唤醒词时立刻回复（前提是通过基本群聊权限检查）。",
+        enable_group_social_context: "让角色读懂群里的热闹氛围、梗和扮演尺度；关闭后下方五项氛围参考全部停用，只按字面意思理解对话。",
+        enable_group_topic_threads: "记住近 90 分钟群里正在聊的话题与是否已接话，帮助自然延续上下文；仅从授权可见窗口估算参与人数，不保存成员身份。",
+        group_topic_thread_max: "同时跟踪的活跃话题数量（范围 3–40 条；超限保留最近活跃项，90 分钟无新消息自动过期）。",
+        enable_group_mood_detection: "根据近期群聊判断当前气氛偏轻松还是严肃，仅作表达参考，不代表对成员的定性。",
+        enable_group_roleplay_strength: "随群里气氛自动拿捏玩闹或收敛的尺度，只调整语气幅度。",
+        enable_group_moments: "记住群里反复出现的梗，方便自然接梗；不会写成成员个人档案。",
+        enable_group_moment_portrait: "参考当前发言者的表达习惯来拿捏接梗尺度，仅使用可见发言。",
+        enable_group_joke_guard: "察觉群里有人明显不适或反对时自动收敛玩笑力度。",
+        enable_group_persona_denoise: "开口前滤掉容易出戏的通用助手腔调，更贴近原人格。",
+        enable_group_interjection: "允许角色在合适时机自然插话（仍受下方间隔与每日上限约束；关闭后下面四项全部停用）。",
+        group_interject_min_interval_minutes: "调小会让插话更积极，调大更克制（填 0 表示不限制两次插话的间隔）。",
+        group_interject_max_daily: "限制角色每天在本群最多主动插话几次（填 0 表示完全不主动插话）。",
+        enable_group_interjection_feedback: "根据群友对插话的热情或冷场反馈自动调节插话频率；关闭后只按固定间隔与上限判断。",
+        group_interject_feedback_window_seconds: "观察插话后群友反应的时间窗（秒）；调小只看最近的几句反馈。",
+        enable_group_repeat_follow: "遇到大家刷屏复读时，复读只会跟读原句或打断，不会生成长回答；关闭后完全不参与复读。",
+        group_repeat_count_distinct_users_only: "只把多位不同群友的重复计入复读，避免同一人连刷触发跟读。",
+        group_repeat_trigger_threshold: "连续重复达到这次数后才考虑跟读或打断（图片、语音等占位消息不计数）。",
+        group_repeat_decision_engine: "「固定概率」沿用下方概率抽签（兼容旧配置）；「自动优先 Laya」优先由 Laya 语义判定并保护祝福/严肃队形，Laya 离线时平滑回退概率抽签；「仅 Laya 语义」完全由 Laya 结合语境与冷却克制触发，并自动隐藏下方概率项。",
+        group_repeat_laya_confidence_threshold: "Laya 判定的把握达到该门槛才允许跟读或打断，避免每次刷屏都机械出手（范围 0.30–0.95，默认 0.60）。",
+        group_repeat_interrupt_cooldown_minutes: "本群刚打断过一次复读后，至少间隔多少分钟才允许再次打断（0 表示不限冷却，默认 5 分钟；同时传入 Laya 语境防连刷）。",
+        group_repeat_follow_probability: "越接近 1 越容易顺手跟一句（范围 0–1）。",
+        group_repeat_interrupt_probability: "命中时发送下方打断图或打断语（范围 0–1；与跟读共用每日主动插话额度）。",
+        group_repeat_interrupt_probability_step: "达标但未触发时，下一次自动提高的触发概率（单次连续复读最多触发一次）。",
+        group_repeat_interrupt_mode: "「多句轮换」零消耗毫秒发送并自动去重不连抽；「人设即兴」结合当前刷屏原句与近几句群聊现场发挥；「混合模式」优先人设即兴，同时拿下方台词作口吻参考，并用预热池零延迟兜底。",
+        group_repeat_interrupt_text: "每句一行（最多 20 句、单句不超过 80 字）。多句轮换模式自动去重轮播；混合模式下作为口吻示例与兜底句池；打断图不可用时也会回落这里。",
+        group_repeat_interrupt_provider_id: "自由选择任意已加载的 AstrBot 聊天模型；留空默认依次跟随「群聊快聊模型 → 戳一戳模型 → 主对话模型」。",
+        group_repeat_interrupt_thinking_effort: "完全尊重你的选择：「跟随模型默认」不改写模型原有思考设置；其余档位按需显式指定思考强度。",
+        group_repeat_interrupt_timeout_seconds: "允许 1–30 秒（步长 0.5 秒），自由设定生成等待上限；超时自动无感回落到预热池或自定义打断语。",
+        group_repeat_interrupt_speculative_prefetch: "开启后，群里连续复读到第 N-1 条时静默异步起草打断语；第 N 条一到即可 0ms 瞬发，未达阈值或被打断则静默取消。",
+        group_repeat_interrupt_prewarm_enabled: "开启后，闲时无状态后台预热 12–16 句贴合原人格的打断短句（不污染主对话上下文），余量不足一半时自动补充；混合模式下超时瞬间兜底。",
+        group_repeat_interrupt_cancel_after_other_msgs: "生成期间若群里新来了达到该条数的非复读消息，动态取消发送且不扣每日插话额度；填 0 表示永不自动取消。",
+        group_repeat_interrupt_quote_on_interleave: "生成期间若群里穿插了少量其他消息（未达取消条数），自动引用最后一条复读消息发出打断语，像真人一样自然对上楼层。",
+        group_repeat_interrupt_images: "上传本地图片（PNG/JPG/WebP/GIF，单张 ≤ 12 MiB）或从当前角色表情包库一键挑选（最多 10 张）；可附简短适用备注供 Laya 同次推理挑图，内置最近 4 张不连发防重环。",
+        group_repeat_interrupt_media_strategy: "配置了打断图时的发送方式：「仅发打断图」沿用旧行为直接发图；「图文随机混发」自然交替发文字或打断图（Laya 可按梗选出招）；「先字后图连击」先发打断短句，停顿 0.8–1.4 秒再补发一张契合图。",
+        group_repeat_interrupt_image_path: "保留兼容旧版配置的本机单图路径（若已填写且不在上方图库中，运行时仍会自动纳入候选池）。",
+        group_repeat_window_seconds: "调大更容易把稍隔几秒的重复算在一起（统计窗口，单位秒）。",
+        group_context_max_age_hours: "决定角色回看多久以内的群聊记录（单位小时；更早的发言不会带入本轮上下文）。",
+        enable_group_behavior_learning: "从本群已认证成员的日常发言里默默整理互动习惯笔记，只记录不主动发言。",
+        enable_group_behavior_imitation: "回复群聊时自然融入已学到的互动习惯，只优化表达、不单独开口。",
+        enable_group_behavior_feedback: "根据发言后群友的真实回应微调互动习惯，没有回应不会误判为受欢迎。",
+        sleep_mute_group_enabled: "角色入睡期间自动在群里静音（暂停回复、复读与戳一戳），醒来后自动恢复。",
+        sleep_mute_group_allow_wake: "决定睡着时能不能叫醒：「完全屏蔽」连 @ 也不回；「仅允许 @ 我」有人 @ 才回；「仅 @ 我 且紧急」只有 @ 且说急事才醒。",
+      },
+      choices: {
+        group_repeat_decision_engine: {
+          probability: "固定概率",
+          auto_jev: "自动优先 Laya",
+          laya_only: "仅 Laya 语义",
+        },
+        group_repeat_interrupt_mode: {
+          pool: "多句轮换",
+          llm: "人设即兴",
+          hybrid: "混合模式",
+        },
+        group_repeat_interrupt_media_strategy: {
+          image_only: "仅发打断图",
+          mixed: "图文随机混发",
+          text_then_image: "先字后图连击",
+        },
+        group_repeat_interrupt_thinking_effort: {
+          follow: "跟随模型默认",
+          off: "关闭",
+          minimal: "极低",
+          low: "低",
+          medium: "中",
+          high: "高",
+        },
+        sleep_mute_group_allow_wake: {
+          none: "完全屏蔽（连 @ 也不回）",
+          mention: "仅允许 @ 我 破冰",
+          urgent_mention: "仅允许 @ 我 且紧急唤醒",
+        },
+      },
+      segmentedChoices: [
+        "group_repeat_decision_engine",
+        "group_repeat_interrupt_mode",
+        "group_repeat_interrupt_media_strategy",
+      ],
+      inputs: {
+        group_repeat_interrupt_text: "quotes",
+        group_repeat_interrupt_images: "repeat-image-gallery",
+        group_repeat_interrupt_image_path: "legacy-path-fold",
+      },
+      listFields: {
+        group_repeat_interrupt_text: {minItems: 1, maxItems: 20, lineMaxChars: 80},
+        group_repeat_interrupt_images: {maxItems: 10, labelMaxChars: 60},
+      },
+      steps: {
+        group_repeat_interrupt_timeout_seconds: 0.5,
+        group_repeat_laya_confidence_threshold: 0.05,
+      },
+      quotaUnits: {
+        group_repeat_interrupt_timeout_seconds: "秒",
+        group_repeat_interrupt_cancel_after_other_msgs: "条",
+        group_repeat_interrupt_cooldown_minutes: "分钟",
+      },
+      catalogs: {
+        group_repeat_interrupt_provider_id: status => {
+          const entries = {"": "跟随默认（快聊/主聊）"};
+          for (const item of status?.chat_providers || []) {
+            if (item && typeof item.id === "string" && item.id) {
+              entries[item.id] = item.label || item.id;
+            }
+          }
+          return entries;
+        },
+      },
+      visibility: {
+        sleep_mute_group_allow_wake: {sleep_mute_group_enabled: true},
+        group_repeat_laya_confidence_threshold: {group_repeat_decision_engine: ["auto_jev", "laya_only"]},
+        group_repeat_follow_probability: {group_repeat_decision_engine: ["probability", "auto_jev"]},
+        group_repeat_interrupt_probability: {group_repeat_decision_engine: ["probability", "auto_jev"]},
+        group_repeat_interrupt_probability_step: {group_repeat_decision_engine: ["probability", "auto_jev"]},
+        group_repeat_interrupt_media_strategy: {
+          group_repeat_interrupt_images: "__has_repeat_interrupt_image__",
+        },
+        group_repeat_interrupt_provider_id: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_thinking_effort: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_timeout_seconds: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_speculative_prefetch: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_prewarm_enabled: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_cancel_after_other_msgs: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+        group_repeat_interrupt_quote_on_interleave: {group_repeat_interrupt_mode: ["llm", "hybrid"]},
+      },
+      searchAliases: {
+        group_repeat_decision_engine: [
+          "触发决策方式", "复读决策方式", "复读 Laya 决策", "固定概率", "自动优先 Laya", "仅 Laya 语义",
+          "group_repeat_decision_engine",
+        ],
+        group_repeat_laya_confidence_threshold: [
+          "Laya 触发置信门槛", "复读置信门槛", "复读 Laya 阈值", "group_repeat_laya_confidence_threshold",
+        ],
+        group_repeat_interrupt_cooldown_minutes: [
+          "打断冷却间隔", "复读打断冷却", "防连刷冷却", "group_repeat_interrupt_cooldown_minutes",
+        ],
+        group_repeat_interrupt_images: [
+          "打断图库", "图形化打断图库", "打断复读图片", "复读表情包挑选", "上传打断图",
+          "group_repeat_interrupt_images",
+        ],
+        group_repeat_interrupt_media_strategy: [
+          "有图时的出招方式", "图文随机混发", "先字后图连击", "仅发打断图",
+          "group_repeat_interrupt_media_strategy",
+        ],
+        group_repeat_interrupt_mode: [
+          "打断复读方式", "智能打断复读", "多句轮换", "人设即兴打断", "混合模式打断",
+          "group_repeat_interrupt_mode",
+        ],
+        group_repeat_interrupt_text: [
+          "打断复读语", "打断语池", "多句打断", "台词气泡池", "禁止复读",
+          "group_repeat_interrupt_text",
+        ],
+        group_repeat_interrupt_provider_id: [
+          "打断专用模型", "复读打断模型", "群复读模型", "group_repeat_interrupt_provider_id",
+        ],
+        group_repeat_interrupt_thinking_effort: [
+          "打断思考强度", "复读打断思考", "思考强度", "group_repeat_interrupt_thinking_effort",
+        ],
+        group_repeat_interrupt_timeout_seconds: [
+          "打断生成超时", "复读打断超时", "生成超时上限", "group_repeat_interrupt_timeout_seconds",
+        ],
+        group_repeat_interrupt_speculative_prefetch: [
+          "提前抢跑", "N-1 预生成", "复读抢跑", "零延迟打断",
+          "group_repeat_interrupt_speculative_prefetch",
+        ],
+        group_repeat_interrupt_prewarm_enabled: [
+          "后台预热打断池", "预热人设打断池", "人设打断池", "group_repeat_interrupt_prewarm_enabled",
+        ],
+        group_repeat_interrupt_cancel_after_other_msgs: [
+          "切话题自动取消", "复读打断取消条数", "防过时打断", "group_repeat_interrupt_cancel_after_other_msgs",
+        ],
+        group_repeat_interrupt_quote_on_interleave: [
+          "中途插话自动引用", "插话引用复读", "打断自动引用", "group_repeat_interrupt_quote_on_interleave",
+        ],
+        sleep_mute_group_enabled: [
+          "群聊睡眠静默", "睡眠静默群聊", "睡眠一键静默群聊", "睡着屏蔽群聊",
+          "睡眠屏蔽群消息", "睡着不回群", "闭麦静听", "sleep_mute_group_enabled",
+        ],
+        sleep_mute_group_allow_wake: [
+          "群聊睡眠静默", "睡眠静默破冰", "睡着允许@", "睡着紧急唤醒",
+          "sleep_mute_group_allow_wake",
+        ],
       },
       order: ["mention_force_reply_enabled", "enable_group_topic_threads", "group_topic_thread_max",
               "enable_group_social_context", "enable_group_mood_detection",
@@ -1330,11 +1705,21 @@ window.CompanionConfigEditors = (() => {
               "group_interject_max_daily", "enable_group_interjection_feedback",
               "group_interject_feedback_window_seconds",
               "enable_group_repeat_follow", "group_repeat_count_distinct_users_only",
-              "group_repeat_trigger_threshold", "group_repeat_follow_probability",
+              "group_repeat_trigger_threshold", "group_repeat_decision_engine",
+              "group_repeat_laya_confidence_threshold", "group_repeat_interrupt_cooldown_minutes",
+              "group_repeat_follow_probability",
               "group_repeat_interrupt_probability", "group_repeat_interrupt_probability_step",
-              "group_repeat_interrupt_text", "group_repeat_interrupt_image_path", "group_repeat_window_seconds",
+              "group_repeat_window_seconds", "group_repeat_interrupt_mode",
+              "group_repeat_interrupt_text", "group_repeat_interrupt_provider_id",
+              "group_repeat_interrupt_thinking_effort", "group_repeat_interrupt_timeout_seconds",
+              "group_repeat_interrupt_cancel_after_other_msgs",
+              "group_repeat_interrupt_speculative_prefetch", "group_repeat_interrupt_prewarm_enabled",
+              "group_repeat_interrupt_quote_on_interleave",
+              "group_repeat_interrupt_images", "group_repeat_interrupt_media_strategy",
+              "group_repeat_interrupt_image_path",
               "group_context_max_age_hours", "enable_group_behavior_learning", "enable_group_behavior_imitation",
-              "enable_group_behavior_feedback", "group_behavior_guidance"],
+              "enable_group_behavior_feedback", "group_behavior_guidance",
+              "sleep_mute_group_enabled", "sleep_mute_group_allow_wake"],
       /* 三条链各自独立：氛围参考有一层总闸，插话与跟读各有自己的总闸与预算。
          不分组的话，关掉总闸后调下面的数字会毫无反应，看着像坏了。 */
       sections: [
@@ -1356,13 +1741,24 @@ window.CompanionConfigEditors = (() => {
          fields: ["enable_group_interjection", "group_interject_min_interval_minutes",
                   "group_interject_max_daily", "enable_group_interjection_feedback",
                   "group_interject_feedback_window_seconds"]},
-        {id: "repeat", title: "复读（跟读／打断）", help: "仅复读原句或按概率打断，与主动插话共用每日自主额度。",
+        {id: "repeat", title: "复读（跟读／打断）", help: "跟读原句或按多句轮换／人设即兴／混合模式俏皮打断，支持 Laya 语义决策、图形化打断图库与图文混发策略。",
          fields: ["enable_group_repeat_follow", "group_repeat_count_distinct_users_only",
-                  "group_repeat_trigger_threshold", "group_repeat_follow_probability",
+                  "group_repeat_trigger_threshold", "group_repeat_decision_engine",
+                  "group_repeat_laya_confidence_threshold", "group_repeat_interrupt_cooldown_minutes",
+                  "group_repeat_follow_probability",
                   "group_repeat_interrupt_probability", "group_repeat_interrupt_probability_step",
-                  "group_repeat_interrupt_text", "group_repeat_interrupt_image_path", "group_repeat_window_seconds"]},
+                  "group_repeat_window_seconds", "group_repeat_interrupt_mode",
+                  "group_repeat_interrupt_text", "group_repeat_interrupt_provider_id",
+                  "group_repeat_interrupt_thinking_effort", "group_repeat_interrupt_timeout_seconds",
+                  "group_repeat_interrupt_cancel_after_other_msgs",
+                  "group_repeat_interrupt_speculative_prefetch", "group_repeat_interrupt_prewarm_enabled",
+                  "group_repeat_interrupt_quote_on_interleave",
+                  "group_repeat_interrupt_images", "group_repeat_interrupt_media_strategy",
+                  "group_repeat_interrupt_image_path"]},
         {id: "history", title: "群聊上下文", help: "按消息到达或回复送达时间过滤历史；不改变当前消息准入。",
          fields: ["group_context_max_age_hours"]},
+        {id: "sleep_mute", title: "群聊睡眠静默", help: "入睡后暂停群聊互动，醒来后自动恢复。可为单个群聊单独设置。",
+         fields: ["sleep_mute_group_enabled", "sleep_mute_group_allow_wake"]},
       ],
     },
     /* 主动联系全局默认，也是最长的一个分区（174 项 / 24 段）。
@@ -1407,6 +1803,8 @@ window.CompanionConfigEditors = (() => {
         dedup_min_shared_tokens: "短话题最少共享词数",
         dedup_min_overlap_ratio: "长话题最低重叠比例",
         dedup_policies: "启用的去重路线",
+        cache_sharing_proactive: "主动消息复用前台纯净角色前缀",
+        cache_sharing_history_turns: "缓存共享附带的最近真实对话轮数",
         silence_min_confidence: "开口置信度门槛（0–1）",
         silence_feedback_penalty: "沉默反馈降权（0–1）",
         enable_llm_proactive_persona_judge: "草稿发出前做人格复核",
@@ -1416,6 +1814,8 @@ window.CompanionConfigEditors = (() => {
         ...purposeLabels("enabled", "允许这类联系"),
         ...purposeLabels("weight", "相对权重"),
         ...purposeLabels("pause_until", "暂缓至（ISO 时间）"),
+        ...purposeLabels("guidance_mode", "本轮指导模式"),
+        ...purposeLabels("guidance_prompt", "自定义本轮指导"),
         enable_daily_greetings: "启用每日问候",
         greeting_morning_window: "早间问候窗口",
         greeting_noon_window: "午间问候窗口",
@@ -1446,9 +1846,11 @@ window.CompanionConfigEditors = (() => {
         meal_care_followup_minutes: "饭点后可接话窗口（分钟）",
         date_checkin_enabled: "启用生日与纪念日问候",
         date_checkin_time: "重要日子问候时刻",
+        date_event_window_minutes: "重要日子问候有效窗口（分钟）",
         important_date_lookahead_days: "提前几天开始留意",
         weather_checkin_enabled: "定时天气问候",
         weather_checkin_time: "天气问候时刻",
+        weather_event_window_minutes: "定时天气问候有效窗口（分钟）",
         weather_change_enabled: "天气突变时联系",
         weather_sample_minutes: "天气采样间隔（分钟）",
         official_weather_alert_enabled: "转发官方气象预警",
@@ -1495,10 +1897,18 @@ window.CompanionConfigEditors = (() => {
         appointment_lead_minutes: "约定前多久开口（分钟）",
         appointment_lag_minutes: "约定到点后仍可补说（分钟）",
         appointment_pre_silence_minutes: "约定前的静默时长（分钟）",
+        reminder_persona_voice_enabled: "自然人格开口提醒（默认关闭）",
+        reminder_followup_enabled: "未回复温和追催（默认关闭）",
+        reminder_followup_interval_minutes: "追催间隔（分钟）",
+        reminder_followup_max_count: "最多追催次数",
         contact_followup_after_minutes: "接回旧话题前的等待时间（分钟）",
         contact_followup_cooldown_minutes: "接回旧话题的冷却时间（分钟）",
         generation_history_limit: "主动消息参考的近期对话轮数",
         generation_mode: "主动消息生成方式",
+        planning_history_material_limit: "两阶段规划历史材料上限（项）",
+        writing_history_material_limit: "两阶段写作历史材料上限（项）",
+        proactive_expression_style: "主动消息表达风格",
+        proactive_cadence_engine: "主动节奏语义辅助引擎",
         history_max_chars: "历史材料最长字数",
         important_dates: "自定义重要日期（JSON）",
         style_prompt: "主动开口的风格补充",
@@ -1543,6 +1953,8 @@ window.CompanionConfigEditors = (() => {
         dedup_min_shared_tokens: "短话题的判定门槛；共享词数不够就判为新话题。",
         dedup_min_overlap_ratio: "比较长话题时参考词面重叠比例。设为 0 时按场景和语义判断。",
         dedup_policies: "逗号分隔的路线名，只能填 semantic、content_fingerprint、life_event、event_revision、event_anchor、conversation_anchor、daily_slot；写错或重复会被拒绝。",
+        cache_sharing_proactive: "开启后，主动起草与人格复核会复用稳定角色前缀和去重后的近期对话，并保留本轮上下文素材。",
+        cache_sharing_history_turns: "缓存共享主动消息携带的最近真实消息条数（0–24），默认 8。",
         silence_min_confidence: "模型给出的把握低于这个门槛时，这次机会记为沉默而不发送；0 表示不设门槛。",
         silence_feedback_penalty: "被忽略或打断后，同类机会的权重按这个幅度下调。",
         enable_llm_proactive_persona_judge: "草稿写完后先由模型复核是否符合人格；复核不通过就丢弃这条草稿。",
@@ -1552,6 +1964,8 @@ window.CompanionConfigEditors = (() => {
         ...Object.fromEntries(CONTACT_PURPOSES.flatMap(([, name, label]) => [
           [name + ".enabled", `控制「${label}」这一类契机是否参与主动联系候选生成与调度；关闭后不再主动发起此类联系，个人偏好仍可在私聊用户页单独调整。`],
           [name + ".pause_until", "留空取消该契机的全局暂停；个人暂停仍生效。时间需带时区。"],
+          [name + ".guidance_mode", `控制「${label}」在主动联系本轮表达指导中的内置表达/提问引导：沿用内置默认、自定义或关闭；今日已发次数、对方回应状态、来源核验与 send/skip 协议始终保留。`],
+          [name + ".guidance_prompt", `当「${label}」本轮指导模式设为自定义时生效（最多 2000 字）；仅用于引导该契机的表达方向，不覆盖事实与安全边界。`],
         ])),
         enable_daily_greetings: "关闭时三个问候窗口都不再开口。",
         greeting_morning_window: "本地时间 HH:MM-HH:MM，必须当天内结束，不能跨午夜。",
@@ -1583,9 +1997,11 @@ window.CompanionConfigEditors = (() => {
         meal_care_followup_minutes: "这段窗口内角色仍可自然接一句；如果语境不合适，可以直接跳过。",
         date_checkin_enabled: "关闭时不再主动提及生日与纪念日。",
         date_checkin_time: "按免打扰时区解释，24 小时制，形如 09:00。",
+        date_event_window_minutes: "到达重要日子问候时刻后，这段窗口内允许发出问候；超出窗口则当天不再补发。默认 45 分钟，允许 5–240。",
         important_date_lookahead_days: "提前这几天开始留意；0 只在当天问候。生日与纪念日自动读取：角色生日在人物设定中维护，对方生日或纪念日在关系与权限资料中维护，重要互动纪念日由每日反思自动创建。",
         weather_checkin_enabled: "按下面的时刻取一次当前天气并问候；需要先在感知页设置角色地点。",
         weather_checkin_time: "按免打扰时区解释，24 小时制，形如 08:30。",
+        weather_event_window_minutes: "到达定时天气问候时刻后，这段窗口内允许发出天气问候；超出窗口则当天不再补发。默认 45 分钟，允许 5–240。",
         weather_change_enabled: "在两次采样之间天气变化明显时才有机会开口。",
         weather_sample_minutes: "采样越密越容易发现突变，但也会更频繁地读取天气。",
         official_weather_alert_enabled: "只转发角色地点所属区域的官方预警；需要先在感知页设置角色的预警城市与区域。",
@@ -1632,10 +2048,18 @@ window.CompanionConfigEditors = (() => {
         appointment_lead_minutes: "约定开始前多久开口；0 表示到点才说。",
         appointment_lag_minutes: "约定开始后仍可补说的时长；超出后这次机会直接作废，不会翻旧账。",
         appointment_pre_silence_minutes: "约定前的这段时间里不发别的主动消息，避免刚提醒完又被别的话题盖过；0 表示不静默。",
+        reminder_persona_voice_enabled: "开启后，私聊定时提醒会由角色按当前人格与近期语境自然开口（进入对话上下文与记忆，并由插件现有语音策略决定文字或语音）；默认关闭以保持原样发送提醒原文。",
+        reminder_followup_enabled: "需先开启「自然人格开口提醒」；提醒发出后若对方尚未回复，按间隔温和追催，收到对方任意回复后立即停止。",
+        reminder_followup_interval_minutes: "提醒发出后未收到回复时，等待多久发出下一次温和追催（3–120 分钟）。",
+        reminder_followup_max_count: "单次到期提醒未获回复时最多温和追催几次（1–5 次）；达到上限、超时或对方回复即停止。",
         contact_followup_after_minutes: "原主动消息确认送达后，至少等候多久才考虑接回；新消息到达或原话失效时不会触发。",
         contact_followup_cooldown_minutes: "两次接回旧话题之间的最短间隔；从最近一次接回记录计算。",
-        generation_history_limit: "按一轮对话计数，同一轮的分段会合并；默认 8 轮，最多 64 轮，仍受上下文字数预算约束；0 表示不带入近期对话。",
+        generation_history_limit: "按一轮对话计数，同一轮的分段会合并；默认 8 轮，安全上限 64 轮，仍受上下文字数预算约束；0 表示不带入近期对话。",
         generation_mode: "决定主动消息按单阶段直接起草（single）还是先规划切口再写作（two_stage）。",
+        planning_history_material_limit: "两阶段模式下，规划阶段最多带入的历史材料项数（安全上限 24 项，0 表示停用）；同时受上方近期对话轮数与历史字数总预算约束。",
+        writing_history_material_limit: "两阶段模式下，写作阶段最多带入的历史材料项数（安全上限 24 项，0 表示停用）；同时受上方近期对话轮数与历史字数总预算约束。",
+        proactive_expression_style: "「真人随口」允许 5–25 字独立短句、观察碎片与自然陈述收尾；「经典完整」保留原有较完整的展开写法。",
+        proactive_cadence_engine: "「自动优先 Laya JEV」检测到可用 Laya / JEV 时自动辅助选姿态与筛查 AI 味，未配置或离线时静默回退本地规则绝不消耗付费 LLM；「轻量 LLM 辅助」复用任务路由里的轻量模型；「仅本地规则」只运行零耗时本地防单调规则。",
         history_max_chars: "这些历史材料的总字数上限，防止挤占本轮上下文。",
         important_dates: "JSON 数组格式的自定义重要日期（最多 32 项）；常规生日与纪念日已自动从角色设定和关系资料读取。",
         style_prompt: "用你自己的话补充主动开口的风格；留空使用默认。",
@@ -1655,6 +2079,20 @@ window.CompanionConfigEditors = (() => {
         official_alert_min_severity: {"": "不限制（全部转发）", minor: "蓝色 · 一般",
                                       moderate: "黄色 · 较重", severe: "橙色 · 严重",
                                       extreme: "红色 · 特别严重"},
+        ...Object.fromEntries(CONTACT_PURPOSES.map(([, name]) => [
+          name + ".guidance_mode",
+          {default: "沿用内置默认", custom: "自定义本轮指导", off: "关闭内置表达/提问引导"},
+        ])),
+        generation_mode: {single: "单阶段直接起草", two_stage: "两阶段先规划再写作"},
+        proactive_expression_style: {casual_im: "真人随口（推荐）", classic_full: "经典完整"},
+        proactive_cadence_engine: {auto_jev: "自动优先 Laya JEV（推荐）",
+                                   llm: "轻量 LLM 辅助（复用任务路由）",
+                                   rules_only: "仅本地规则"},
+      },
+      searchAliases: {
+        quiet_timezone: ["免打扰独立时区", "节律盘时区", "用户时区"],
+        proactive_expression_style: ["真人随口", "经典完整", "短句", "随口", "主动表达风格", "casual_im", "classic_full"],
+        proactive_cadence_engine: ["节奏辅助", "语义辅助", "Laya JEV", "JEV", "防单调", "去AI味", "AI味", "仅本地规则", "轻量LLM", "auto_jev", "rules_only"],
       },
       /* 旧版强度档位使用 manual / standard / active / group / online 等写法；
          它们仍是后端接受的别名，但选项只列规范档位。读回时归一后再校验。 */
@@ -1674,8 +2112,8 @@ window.CompanionConfigEditors = (() => {
         wake_morning_start: "time", wake_morning_end: "time",
       },
       audit: contactAudit,
-      scopeNote: "全局默认设置",
       sections: CONTACT_SECTIONS,
+      navigationLimit: CONTACT_SECTIONS.length,
       /* order 由段落拼出来：手写一份 174 项的 order 只会与段落声明漂移，
          而漂移的表现是「字段没有控件」或「同一个字段出现两次」，都不报错。 */
       order: CONTACT_SECTIONS.flatMap(section => section.fields),
@@ -1701,6 +2139,9 @@ window.CompanionConfigEditors = (() => {
         like_enabled: "允许给空间动态点赞",
         comment_enabled: "允许回复空间评论",
         publish_enabled: "允许在空间发说说",
+        qzone_gate_engine: "空间动态与评论智能门控",
+        auto_feed_enabled: "定时浏览好友动态",
+        auto_feed_interval_minutes: "浏览好友动态间隔（分钟）",
         feed_recent_posts: "每次刷空间读取条数",
         comment_recent_posts: "回复前回看自己的说说条数",
         owner_uin: "主人 QQ 号",
@@ -1712,11 +2153,17 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "主题必须人工确认",
         topic_prompt_guidance: "补充表达指引",
         life_publish_enabled: "启用生活说说",
-        life_publish_active_hours: "自动发布时段（北京时间）",
-        life_publish_probability: "每次检查的发布概率",
+        life_publish_active_hours: "自动发布与浏览时段（角色时区）",
+        life_publish_probability: "每次检查的素材评估概率",
+        life_publish_review_enabled: "复核 Laya 跳过的生活片段",
         life_publish_min_interval_hours: "两条生活说说最短间隔（小时）",
         life_publish_max_daily: "生活说说每日上限",
         life_publish_retry_minutes: "生活说说失败重试间隔（分钟）",
+        life_publish_respect_sleep: "睡眠时暂停检查生活说说",
+        life_publish_diary_lookback_days: "生活说说回看日记天数",
+        life_publish_style_preset: "生活说说文风",
+        life_publish_length_rhythm: "生活说说篇幅",
+        life_publish_allow_photo_only: "允许只发配图",
         life_publish_style_prompt: "生活说说风格补充",
         ...Object.fromEntries(QZONE_TOPIC_SECTIONS.flatMap(({prefix, title}) => [
           [prefix + "_enabled", title + " · 启用"],
@@ -1731,6 +2178,9 @@ window.CompanionConfigEditors = (() => {
         like_enabled: "关闭时点赞按钮不可用；已经点过赞的动态不受影响。",
         comment_enabled: "关闭时空间评论回复不可用，不影响私聊或群聊。回复是公开动作，未确认的结果不会自动重发。",
         publish_enabled: "关闭时不能发说说。发布同样是公开动作，还要受下面的间隔、每日上限与主题条件约束。",
+        qzone_gate_engine: "生活说说发布前/后筛查与简短评论分流的门控引擎：自动优先 Laya JEV（未配置或不可用时静默回退 0ms 本地规则）；轻量 LLM 辅助（复用任务模型路由做简短判定与至多一次防小作文收短）；仅本地规则（只做 0ms 素材变化指纹、节奏控制与低信息评论分流）。",
+        auto_feed_enabled: "在已授权的私聊定时读取好友动态。角色休息时暂停，最近一批动态可在下方查看 30 分钟。点赞和评论需另行操作。",
+        auto_feed_interval_minutes: "默认 120 分钟。每 15 分钟检查一次，到达间隔后在角色的自动发布与浏览时段内读取。",
         feed_recent_posts: "刷空间一次最多读多少条，好友动态与我的动态都在这个范围内，1 到 30。",
         comment_recent_posts: "回复前回看自己最近几条说说，用来判断上下文，1 到 20。",
         owner_uin: "需要查看主人 QQ 空间动态时填写纯数字 QQ 号（不超过 20 位）；留空表示暂不指定。",
@@ -1742,11 +2192,17 @@ window.CompanionConfigEditors = (() => {
         topic_require_confirmation: "开启时模型提出的主题必须有人确认才能发布；默认开启，只有上面那项打开且这一项关闭，模型才可能不经过确认就发。",
         topic_prompt_guidance: "给模型的补充表达指引（例如口吻、篇幅、不要写什么）；只影响怎么写，不改主题目录、场景放行与任何授权。",
         life_publish_enabled: "开启后按下面的间隔与概率把角色自己的生活写成说说；还需要「启用 QQ 空间」和「允许在空间发说说」同时打开，发布时仍会再查一次主题门槛与额度。",
-        life_publish_active_hours: "默认 9-23，09:00 起可发，23:00 起停止。也可填 09:30-22:30、22-2（跨午夜）或 0-24（全天）。",
-        life_publish_probability: "每次到点检查时的发布概率，0 到 1 之间；0 表示永不自动发，1 表示每次到点都发。",
+        life_publish_active_hours: "生活说说和定时浏览共用，按角色时区计算。默认 9-23，也可填 09:30-22:30、22-2（跨午夜）或 0-24（全天）。",
+        life_publish_probability: "每次满足时段和间隔条件后，按这个概率评估素材。0 表示关闭自动发布，1 表示每次都评估，实际发布还取决于素材和审核结果。",
+        life_publish_review_enabled: "自动优先 Laya JEV 模式下，跳过持续到重试间隔后，若有日记或实际活动，每个角色每天最多调用一次轻量模型复核。只有明确通过才会起草。",
         life_publish_min_interval_hours: "两条成功说说的最短间隔，1 到 168 小时；只按成功发布计算，草稿或已知发布失败不会占满整个间隔。",
         life_publish_max_daily: "仅在「启用每日次数限制」开启时生效：生活说说每天最多发几条，1 到 10；与「每日说说上限」同时生效时，先撞到哪条算哪条。",
         life_publish_retry_minutes: "草稿或已知发布失败后，隔多少分钟允许再试，5 到 180；结果未知仍会按更长的间隔等待，避免重复发布。",
+        life_publish_respect_sleep: "角色睡眠或休息时跳过本次发布检查，不排队补发。",
+        life_publish_diary_lookback_days: "限制自动写生活说说时最多参考最近几天的日记，1 到 7 天（默认 1 天，仅参考最近 1 篇新鲜日记），避免翻出陈旧日记反复发过时动态。",
+        life_publish_style_preset: "选择接近日常动态的口语、简短图注，或描述较细的日记体。",
+        life_publish_length_rhythm: "指定文字篇幅，或让长度随内容变化。",
+        life_publish_allow_photo_only: "已有配图时，允许正文留空。配图失败时使用备用文字。",
         life_publish_style_prompt: "只影响生活说说的语气与写法（例如更口语、少用感叹号）；不改变主题、授权、间隔与任何事实边界。",
         ...Object.fromEntries(QZONE_TOPIC_SECTIONS.flatMap(({prefix, title, scenes}) => [
           [prefix + "_enabled", "关闭后这个主题的说说一律不发，模型提出的该主题会被拒；不影响其他主题。"],
@@ -1756,11 +2212,40 @@ window.CompanionConfigEditors = (() => {
           [prefix + "_cooldown_minutes", "这个主题两次发布之间的最短间隔，0 到 1440 分钟；0 表示不按主题单独限制间隔。"],
         ])),
       },
+      choices: {
+        qzone_gate_engine: {
+          auto_jev: "自动优先 Laya JEV",
+          llm: "轻量 LLM 辅助",
+          rules_only: "仅本地规则",
+        },
+        life_publish_style_preset: {
+          natural_feed: "日常动态",
+          minimal_photo: "极简晒图",
+          classic_diary: "日记体",
+        },
+        life_publish_length_rhythm: {
+          varied: "自然起伏",
+          short: "简短",
+          medium: "中等",
+          long: "较长",
+        },
+      },
+      searchAliases: {
+        auto_feed_enabled: ["自动刷空间", "自动浏览好友动态"],
+        life_publish_review_enabled: ["说说复核", "生活动态跳过"],
+        life_publish_diary_lookback_days: ["生活说说回看日记", "陈旧日记", "回看日记天数"],
+        qzone_gate_engine: [
+          "空间智能门控", "空间动态门控", "空间评论分流", "空间门控",
+          "说说防小作文", "反小作文", "素材变化门控", "评论点赞分流",
+          "Laya JEV", "auto_jev", "rules_only", "qzone_gate_engine",
+        ],
+      },
       order: QZONE_SECTIONS.flatMap(section => section.fields),
       /* 段落就是这条链：先看能不能公开动作，再看一轮做多少，然后看主题怎么判定，
          最后是七个主题各自的发布条件。总闸关着时后面几段调成什么都不起作用，
          所以第一段的 help 点明这一点。 */
       sections: QZONE_SECTIONS,
+      navigationLimit: QZONE_SECTIONS.length,
       /* 注册表把 {id}_scenes 当普通 TEXT，但它只能填该主题自己的场景 id。
          写错一个（例如给生活纪实类填了 free_expression）后端会拒掉整组保存，
          却只说一句「设置不合法」，所以在页面先按主题目录查一遍。 */
@@ -1778,10 +2263,18 @@ window.CompanionConfigEditors = (() => {
       if (typeof values[name]==="string" && !CLOCK.test(values[name])) return "life_clock_invalid";
     for (const name of ["timezone","sleep_timezone"])
       if (typeof values[name]==="string" && !isZone(values[name])) return "life_timezone_invalid";
+    if (values.timezone_mode != null && values.timezone_mode !== "follow_user" && values.timezone_mode !== "role_city")
+      return "life_timezone_mode_invalid";
     if (!Number.isInteger(values.sleep_variation_minutes) || values.sleep_variation_minutes < 0 || values.sleep_variation_minutes > 120)
       return "life_sleep_variation_invalid";
     if (values.sleep_window_minutes != null && (!Number.isInteger(values.sleep_window_minutes)
         || values.sleep_window_minutes < 0 || values.sleep_window_minutes > 360)) return "life_sleep_window_invalid";
+    if (values.sleepy_minutes != null && (!Number.isInteger(values.sleepy_minutes)
+        || values.sleepy_minutes < 10 || values.sleepy_minutes > 240)) return "life_sleep_rhythm_invalid";
+    if (values.wind_down_minutes != null && (!Number.isInteger(values.wind_down_minutes)
+        || values.wind_down_minutes < 5 || values.wind_down_minutes > 120)) return "life_sleep_rhythm_invalid";
+    if (values.wake_recovery_minutes != null && (!Number.isInteger(values.wake_recovery_minutes)
+        || values.wake_recovery_minutes < 5 || values.wake_recovery_minutes > 180)) return "life_sleep_rhythm_invalid";
     return null;
   }
 
@@ -1846,6 +2339,14 @@ window.CompanionConfigEditors = (() => {
       return "proactive_contact_source_invalid";
     if ((kind==="rss" || kind==="json") && !/^https:\/\/\S+$/i.test(String(values.news_source_url||"")))
       return "proactive_contact_source_invalid";
+    for (const [, name] of CONTACT_PURPOSES) {
+      const mode = values[name + ".guidance_mode"];
+      if (typeof mode === "string" && !["default", "custom", "off"].includes(mode))
+        return "proactive_contact_configuration_invalid";
+      const prompt = values[name + ".guidance_prompt"];
+      if (typeof prompt === "string" && (prompt.length > 2000 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(prompt)))
+        return "proactive_contact_configuration_invalid";
+    }
     return null;
   }
 
@@ -1885,16 +2386,123 @@ window.CompanionConfigEditors = (() => {
     return null;
   }
 
+  function sleepMuteBannerMarkup(enabled, autoSleepEnabled) {
+    if (enabled !== true) return "";
+    if (autoSleepEnabled === true) {
+      return '<div class="wb-sleep-mute-banner is-linked" role="status" data-sleep-mute-status="linked">'
+        + '<span>已关联角色的自动睡眠状态。</span></div>';
+    }
+    if (autoSleepEnabled !== false) return "";
+    return '<div class="wb-sleep-mute-banner is-warn" role="status" data-sleep-mute-status="auto-sleep-off">'
+      + '<span>当前角色的自动入睡已关闭。配置了本群休息时段时，系统会按该时段静默。可前往日记与生活开启自动入睡。</span>'
+      + '<button type="button" class="wb-sleep-mute-jump" data-go="life" data-life-target="diary" data-sleep-schedule-jump>前往睡眠作息 ›</button></div>';
+  }
+
+  function focusSleepMuteCard(scopeRoot) {
+    if (typeof document === "undefined") return false;
+    const container = scopeRoot || document;
+    const card = container.querySelector?.('[data-config-host="group_participation"] [data-wb-card="group_participation"]')
+      || document.querySelector?.('[data-config-host="group_participation"] [data-wb-group="sleep_mute"]')?.closest?.("[data-wb-card]")
+      || document.querySelector?.('[data-wb-group="sleep_mute"]')?.closest?.("[data-wb-card]");
+    if (!card) return false;
+    const reduced = Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+    card.scrollIntoView?.({behavior: reduced ? "auto" : "smooth", block: "center"});
+    card.classList?.remove?.("is-sleep-mute-pulse");
+    void card.offsetWidth;
+    card.classList?.add?.("is-sleep-mute-pulse");
+    const timer = setTimeout(() => card.classList?.remove?.("is-sleep-mute-pulse"), 1500);
+    timer?.unref?.();
+    const control = card.querySelector?.('[data-wb-field="sleep_mute_group_enabled"]');
+    control?.focus?.({preventScroll: true});
+    return true;
+  }
+
+  function sectionOfField(group, fieldName) {
+    const definition = spec[group];
+    if (!definition) return "";
+    for (const section of definition.sections || []) {
+      if (Array.isArray(section.fields) && section.fields.includes(fieldName)) return section.id || "";
+    }
+    return "";
+  }
+
+  function sectionIdsFor(group) {
+    const definition = spec[group];
+    if (!definition || !Array.isArray(definition.sections)) return Object.freeze([]);
+    return Object.freeze(definition.sections.map(section => section.id).filter(Boolean));
+  }
+
+  function collapsibleGroupIds(group = "") {
+    if (group) {
+      const definition = spec[group];
+      return Object.freeze((definition?.sections || [])
+        .filter(section => section.collapsible === true)
+        .map(section => section.id));
+    }
+    const items = [];
+    for (const [groupName, definition] of Object.entries(spec)) {
+      for (const section of definition.sections || []) {
+        if (section.collapsible === true) items.push(Object.freeze({group: groupName, section: section.id}));
+      }
+    }
+    return Object.freeze(items);
+  }
+
+  function dependencyOf(fieldName, preferredGroup = "") {
+    const orderedEntries = preferredGroup && Object.hasOwn(spec, preferredGroup)
+      ? [[preferredGroup, spec[preferredGroup]], ...Object.entries(spec).filter(([g]) => g !== preferredGroup)]
+      : Object.entries(spec);
+    for (const [groupName, definition] of orderedEntries) {
+      const rule = definition.visibility?.[fieldName];
+      if (!rule || typeof rule !== "object") continue;
+      const conditions = Object.entries(rule).map(([parentField, expected]) => ({
+        field: parentField,
+        group: groupName,
+        section: sectionOfField(groupName, parentField),
+        label: definition.labels?.[parentField] || parentField,
+        expected,
+        expectedLabel: expected === true ? "开启"
+          : expected === false ? "关闭"
+            : definition.choices?.[parentField]?.[expected] || String(expected),
+      }));
+      if (conditions.length) {
+        return {
+          group: groupName,
+          section: sectionOfField(groupName, fieldName),
+          field: fieldName,
+          label: definition.labels?.[fieldName] || fieldName,
+          conditions,
+        };
+      }
+    }
+    return null;
+  }
+
   /* 一个挂载点承载多个分区；每个分区各持一个工作台实例，
      草稿互不共享，与后端「每分区独立 edit_token」的生效范围保持一致。 */
   function create(kinds, rootProvider, views = {}, endpointOverride = "") {
     const product = window.CompanionProduct;
     const names = (kinds || []).filter(kind => Object.hasOwn(spec, kind));
-    const unavailableKinds = new Set(names.filter(kind => endpointOverride !== SETUP_ENDPOINT
-      && groupOnlyUnavailable(product, kind, endpointOverride)));
+    const kindEndpointOverride = kind => (typeof views?.[kind]?.endpoint === "string" && views[kind].endpoint
+      ? views[kind].endpoint : endpointOverride);
+    const unavailableKinds = new Set(names.filter(kind => {
+      const ov = kindEndpointOverride(kind);
+      return ov !== SETUP_ENDPOINT && groupOnlyUnavailable(product, kind, ov);
+    }));
+    const sharedNames = names.filter(kind => !unavailableKinds.has(kind) && !views?.[kind]?.endpoint);
+    const endpoint = sharedNames.length ? endpointFor(product, endpointOverride, sharedNames) : "";
+    const resolvedEndpoints = new Map();
+    for (const kind of names) {
+      if (unavailableKinds.has(kind)) {
+        resolvedEndpoints.set(kind, endpoint || endpointOverride || "");
+      } else if (views?.[kind]?.endpoint) {
+        resolvedEndpoints.set(kind, endpointFor(product, views[kind].endpoint, [kind]) || "");
+      } else {
+        resolvedEndpoints.set(kind, endpoint || "");
+      }
+    }
     const availableNames = names.filter(kind => !unavailableKinds.has(kind));
-    const endpoint = endpointFor(product, endpointOverride, availableNames);
-    if (!names.length || (!endpoint && availableNames.length)) return null;
+    if (!names.length || (availableNames.length && availableNames.every(kind => !resolvedEndpoints.get(kind)))) return null;
     if (!window.CompanionWorkbench?.create) return null;
     let rolePeople = [];
     /* One page often owns several configuration groups.  The backend accepts a
@@ -1902,12 +2510,13 @@ window.CompanionConfigEditors = (() => {
        workbench its slice instead of making one request per section.  The
        shared promise is lazy: the first mounted editor starts it, all later
        editors reuse the same response. */
-    const canBatchRead = availableNames.length > 1 && typeof product?.request === "function" && availableNames.every(kind =>
-      !spec[kind]?.query && !views?.[kind]?.query);
+    const batchableNames = sharedNames.filter(kind => resolvedEndpoints.get(kind) === endpoint
+      && !spec[kind]?.query && !views?.[kind]?.query);
+    const canBatchRead = batchableNames.length > 1 && Boolean(endpoint) && typeof product?.request === "function";
     let batchRead = null;
     let batchPrimed = false;
     if (canBatchRead) {
-      const sectionNames = availableNames.join(",");
+      const sectionNames = batchableNames.join(",");
       const configBus = endpoint === PREFIX + "config";
       batchRead = () => {
         if (!batchRead.promise) {
@@ -1917,7 +2526,10 @@ window.CompanionConfigEditors = (() => {
           const query = {sections: sectionNames,
             ...(selection.target_id ? {target_id: selection.target_id} : {}),
             ...(selection.role_id ? {role_id: selection.role_id} : {})};
-          batchRead.promise = Promise.resolve(product.request("GET", endpoint,
+          const relativeEndpoint = typeof product?.relative === "function"
+            ? product.relative(endpoint)
+            : (endpoint.startsWith(PREFIX) ? endpoint.slice(PREFIX.length) : endpoint).replace(/^\/+/, "");
+          batchRead.promise = Promise.resolve(product.request("GET", relativeEndpoint,
             query)).then(payload => {
               if (!payload || typeof payload !== "object" || typeof payload.sections !== "object") {
                 throw new Error("batch configuration response is invalid");
@@ -1958,13 +2570,15 @@ window.CompanionConfigEditors = (() => {
           sections, order:sections.flatMap(section => section.fields || [])};
       }
       if (view) {
-        for (const key of ["title", "note", "scopeNote", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft"]) {
+        for (const key of ["title", "note", "scopeNote", "scopeBadge", "restrictionAction", "navigationLimit", "segmentedChoices", "onStatus", "presentation", "embedded", "sectionTabPrefix", "initialSection", "query", "requestSection", "savePath", "resetKey", "normalizeDraft", "quotaNoZero", "quotaUnits"]) {
           if (Object.hasOwn(view, key)) current = {...current, [key]:view[key]};
         }
-        for (const key of ["labels", "helps", "rows", "inputs", "catalogs", "listFields"]) {
+        for (const key of ["labels", "helps", "rows", "placeholders", "softMaxChars", "inputs", "catalogs", "listFields", "steps", "visibility", "pausedWhen", "fieldNotes"]) {
           if (view[key]) current = {...current, [key]:{...current[key], ...view[key]}};
         }
       }
+      const kindEndpoint = resolvedEndpoints.get(kind) || endpoint;
+      const inBatch = batchRead && batchableNames.includes(kind);
       return window.CompanionWorkbench.create({
       group: kind,
       /* 配置总线复用一条 /config/configure 路由，必须在写请求中带分区名；
@@ -1977,35 +2591,54 @@ window.CompanionConfigEditors = (() => {
       /* 枚举选项必须转交内核：注册表里这些字段是 TEXT，
          取值合法性只有内核的 valid() 知道，漏传就会被当成任意文本放过。 */
       choices: current.choices || {},
+      suggestions: current.suggestions || {},
       /* 旧枚举值在进入表单前按分区归一；只改草稿、不改 base，
          因此归一后的值仍算未保存改动，会在下一次保存时写回规范值。 */
       normalizeDraft: current.normalizeDraft || null,
       order: current.order,
       /* 补充范围说明；本次保存层由内核按后端字段合同展示。 */
       scopeNote: current.scopeNote || "",
+      scopeBadge: current.scopeBadge || "",
       /* 段落声明同样必须转交：漏传时内核退回单段渲染，分组与依赖说明
          会被静默丢掉——看起来一切正常，只是少了几段。 */
       sections: current.sections || null,
       navigationLimit: current.navigationLimit ?? 8,
       presentation: current.presentation || "",
+      embedded: Boolean(current.embedded),
+      quotaNoZero: current.quotaNoZero || ["max_calls_per_turn"],
+      quotaUnits: current.quotaUnits || {
+        max_calls_per_turn: "次",
+        private_owner_max_daily: "张/天",
+        private_friend_max_daily: "张/天",
+        group_max_daily: "张/天",
+        proactive_max_daily: "张/天",
+      },
       sectionTabPrefix: current.sectionTabPrefix || "",
       initialSection: current.initialSection || null,
       /* time 控件（值仍是字符串）与跨字段校验同样要转交内核。 */
       inputs: current.inputs || {},
       catalogs: current.catalogs || {},
+      fieldNotes: current.fieldNotes || {},
+      visibility: current.visibility || {},
+      pausedWhen: current.pausedWhen || {},
       rows: current.rows || {},
+      placeholders: current.placeholders || {},
+      softMaxChars: current.softMaxChars || {},
       /* 分段条、词条限制与词条快选同样由 spec/view 声明；漏传时内核退回默认值或普通文本框。 */
       segmentedChoices: current.segmentedChoices || [],
       listFields: current.listFields || {},
+      steps: current.steps || {},
       chipOptions: current.chipOptions || {},
       audit: current.audit || null,
+      allowPartial: Boolean(current.allowPartial),
       onStatus: current.onStatus || null,
-      endpoint,
-      scopeKey: endpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
+      endpoint: kindEndpoint,
+      scopeKey: kindEndpoint === SETUP_ENDPOINT ? view?.scopeKey : null,
       unavailable: unavailableKinds.has(kind)
         ? "当前角色只有群聊入口，此设置尚无角色默认接口。请在「账号与会话」配置该角色的私聊入口后使用。" : "",
+      restrictionAction: current.restrictionAction || null,
       statusRestriction: status => {
-        if (endpoint === SETUP_ENDPOINT) return "";
+        if (kindEndpoint === SETUP_ENDPOINT) return "";
         if (typeof product?.selection !== "function") return "";
         const fields = status?.fields || {};
         const fieldNames = Object.keys(fields);
@@ -2018,12 +2651,12 @@ window.CompanionConfigEditors = (() => {
         if (!needsWindow) return "";
         const selected = product.selection();
         if (!selected?.target_id) return "configuration_window_selection_required";
-        const boundTarget = endpoint?.match(/\/targets\/([^/]+)\/roles\//)?.[1];
+        const boundTarget = kindEndpoint?.match(/\/targets\/([^/]+)\/roles\//)?.[1];
         return boundTarget && boundTarget !== selected.target_id ? "configuration_window_selection_mismatch" : "";
       },
       /* Multi-section pages share one batched response; a single-section page
          keeps the normal direct read. */
-      prefetch: batchRead && !unavailableKinds.has(kind) ? async () => {
+      prefetch: inBatch && !unavailableKinds.has(kind) ? async () => {
         const payload = await batchRead();
         if (!payload.sections[kind]) throw new Error("batch configuration section is missing");
         return {sections: {[kind]: payload.sections[kind]}};
@@ -2031,6 +2664,7 @@ window.CompanionConfigEditors = (() => {
       /* 每分区各读一次：后端按 sections 过滤，避免一个分区解析失败牵连另一个。 */
       query: Object.hasOwn(current, "query") ? current.query : {sections: kind},
       savePath: current.savePath || "/configure",
+      resetWindowPath: Object.hasOwn(current, "resetWindowPath") ? current.resetWindowPath : (kindEndpoint === SETUP_ENDPOINT ? "" : "/reset-window"),
       resetKey: current.resetKey || null,
       mount: () => {
         const root = rootProvider();
@@ -2063,6 +2697,16 @@ window.CompanionConfigEditors = (() => {
         if (!root) return;
         root.classList.add("config-editors");
         root.textContent = "";
+        if (typeof document !== "undefined" && typeof document.createElement === "function"
+            && names.some(kind => kind === "qzone" || kind === "proactive.contact")) {
+          const banner = document.createElement("aside");
+          banner.className = "laya-hub-jump-banner is-compact";
+          banner.setAttribute?.("role", "note");
+          banner.setAttribute?.("aria-label", "Laya 决策控制中心入口");
+          banner.innerHTML = '<span class="laya-hub-jump-copy"><span>所有 Laya / JEV 开关现已汇总至「决策 → Laya 控制中心」，可一键统调</span></span>'
+            + '<button type="button" class="laya-hub-jump-btn" data-laya-hub-jump data-go="manage" data-manage="decision" data-manage-subtab="laya" data-decision-view="laya">前往控制中心 ›</button>';
+          root.appendChild(banner);
+        }
         for (const kind of names) {
           const holder = document.createElement("div");
           holder.dataset.configHost = kind;
@@ -2076,12 +2720,28 @@ window.CompanionConfigEditors = (() => {
            conflict) keep the normal per-section refresh path. */
         if (batchRead && !batchPrimed && !kind) {
           batchPrimed = true;
-          return batchRead().catch(() => null);
+          const nonBatched = instances.filter(instance => !batchableNames.includes(instance.group));
+          return Promise.all([
+            batchRead().catch(() => null),
+            ...nonBatched.map(instance => instance.refresh()),
+          ]);
         }
         return Promise.all(instances.filter(instance => !kind || instance.group === kind)
           .map(instance => instance.refresh()));
       },
+      refreshFieldNotes(kind) {
+        for (const instance of instances) {
+          if (!kind || instance.group === kind) instance.refreshFieldNotes?.();
+        }
+      },
       selectSection(id) { for (const instance of instances) instance.selectSection(id); },
+      openCollapsibleGroup(groupId) {
+        let opened = false;
+        for (const instance of instances) {
+          if (instance.openCollapsibleGroup?.(groupId)) opened = true;
+        }
+        return opened;
+      },
       setVisibleGroups(ids, preferredId, options) {
         for (const instance of instances) {
           if (options === undefined) instance.setVisibleGroups?.(ids, preferredId);
@@ -2120,12 +2780,11 @@ window.CompanionConfigEditors = (() => {
           section: section?.id || "", sectionTitle: section?.title || definition.title || group,
           sectionCount: definition.sections?.length || 0,
           aliases: definition.searchAliases?.[field] || [],
+          ...(group === "group_participation" ? {paths: [`conversation.group_participation.${field}`]} : {}),
         };
       });
     });
   }
 
-  return {create, spec, searchEntries, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
+  return {create, spec, searchEntries, sleepMuteBannerMarkup, focusSleepMuteCard, dependencyOf, sectionOfField, sectionIdsFor, collapsibleGroupIds, get errors() { return window.CompanionWorkbench?.errors || {}; }, endpointFor};
 })();
-
-

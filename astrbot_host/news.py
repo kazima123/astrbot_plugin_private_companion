@@ -1,6 +1,7 @@
 """Host transports for explicit HTTPS JSON, RSS/Atom and Bilibili news sources."""
 
 import json
+import logging
 import os
 import re
 import asyncio
@@ -13,10 +14,18 @@ import aiohttp
 
 from companion_v2.execution.models import digest
 from companion_v2.proactive.external_materials import NewsItem, ParseBatch, canonical_news_url, parse_news_response
-from companion_v2.proactive.news_sources import NewsFetchError, NewsSource, news_uid, news_url
+from companion_v2.proactive.news_sources import (
+    NewsFetchError,
+    NewsSource,
+    NewsSourceConfigurationError,
+    news_uid,
+    news_url,
+)
 
 from .news_parsing import parse_bilibili_news, parse_rss_news
 
+
+logger = logging.getLogger(__name__)
 
 MAX_RESPONSE_BYTES = 1048576
 HEADER_NAME = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}\Z")
@@ -236,8 +245,11 @@ class NewsJsonPort:
             # return a bot-check page without one). Keep the request identity
             # explicit and stable so the default AI daily feed is read the same
             # way in background maintenance and in the verified contact path.
+            # trust_env=True keeps AstrBot's exported http_proxy/https_proxy and
+            # the system proxy in play; trust_env=False made the feed bypass the
+            # proxy and hang until timeout on networks where the host is blocked.
             async with aiohttp.ClientSession(
-                    timeout=timeout, trust_env=False,
+                    timeout=timeout, trust_env=True,
                     headers={"Accept-Encoding": "gzip, deflate",
                              "User-Agent": "AstrBotCompanionV2/2.0"}) as session:
                 async with session.get(url or self.url, headers=self.headers, allow_redirects=False) as response:
@@ -415,7 +427,7 @@ class DeepSeekSearchNewsPort:
         timeout = aiohttp.ClientTimeout(total=12)
         try:
             async with aiohttp.ClientSession(
-                    timeout=timeout, trust_env=False,
+                    timeout=timeout, trust_env=True,
                     headers={"User-Agent": "AstrBotCompanionV2/2.0"}) as session:
                 async with session.post(url, json=payload, headers=self.headers, allow_redirects=False) as response:
                     if response.content_length is not None and response.content_length > MAX_RESPONSE_BYTES:
@@ -515,7 +527,9 @@ class AstrBotWebSearchNewsPort:
                                    self.settings])
 
     async def fetch(self):
-        from astrbot.core.tools import web_search_tools as search_tools
+        from .astrbot_compat import import_web_search_tools
+
+        search_tools = import_web_search_tools()
 
         settings = dict(self.settings)
         for key in ("websearch_tavily_key", "websearch_bocha_key", "websearch_brave_key",
@@ -687,7 +701,7 @@ class HotTrendNewsPort:
     async def fetch(self):
         timeout = aiohttp.ClientTimeout(total=12)
         headers = {"User-Agent": "AstrBotCompanionV2/2.0", "Accept": "application/json"}
-        async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=False) as session:
+        async with aiohttp.ClientSession(timeout=timeout, headers=headers, trust_env=True) as session:
             calls = [self._weibo(session) if name == "weibo" else self._hackernews(session)
                      for name in self.sources]
             batches = await asyncio.gather(*calls, return_exceptions=True)
@@ -702,9 +716,10 @@ class NewsSourceRouter:
 
     def __init__(self, default_source, *, auth, default_source_auth=True, bilibili_cookie="", search_url="",
                  hot_sources=("weibo", "hackernews"), hot_result_count=10, host_context=None,
-                 deepseek_provider_resolver=None, search_priority_resolver=None):
+                 deepseek_provider_resolver=None, search_priority_resolver=None, default_source_error=None):
         self.default_source, self.auth, self.bilibili_cookie = default_source, auth, bilibili_cookie
         self.default_source_auth = default_source_auth
+        self.default_source_error = default_source_error
         self.search_url, self.hot_sources = search_url, tuple(hot_sources)
         self.hot_result_count = max(3, min(30, int(hot_result_count)))
         self.host_context = host_context
@@ -714,6 +729,8 @@ class NewsSourceRouter:
     def for_settings(self, values, task_context=None):
         source = NewsSource.read(values)
         if source.kind == "host":
+            if self.default_source_error is not None:
+                raise NewsSourceConfigurationError(*self.default_source_error)
             source = self.default_source
         if source.kind in ("host", "disabled"):
             return None
@@ -755,20 +772,21 @@ def configured_news_port(config=None, *, context=None, deepseek_provider_resolve
     if type(settings) is not dict:
         raise ValueError("news host settings must be an object")
     configured_kind = settings.get("source_kind")
-    # 缺键或空串都落到与 _conf_schema.json 相同的默认源（https://daily.juya.uk/rss.xml）。
-    # 原先取 ""，于是 kind=rss 但没有 feed_url 的数据根会拿空地址去请求；
-    # 只有 kind=host 那条分支有兜底，rss 这条没有。
-    feed_url = settings.get("feed_url") or DEFAULT_AI_NEWS_FEED_URL
     if configured_kind is None and settings.get("feed_url"):
-        source = NewsSource.read({"news_source_kind": "rss", "news_source_url": settings["feed_url"]})
-    else:
+        configured_kind = "rss"
+    feed_url = settings.get("feed_url") or (DEFAULT_AI_NEWS_FEED_URL if configured_kind == "rss" else "")
+    default_source_error = None
+    try:
         source = NewsSource.read({"news_source_kind": configured_kind or "host",
                                   "news_source_uid": settings.get("bilibili_uid", ""),
                                   "news_source_url": feed_url})
-    if source.kind == "host" and values["URL"]:
-        source = NewsSource("json", url=news_url(values["URL"]))
-    elif source.kind == "host":
-        source = NewsSource("rss", url=DEFAULT_AI_NEWS_FEED_URL)
+        if source.kind == "host":
+            source = (NewsSource.read({"news_source_kind": "json", "news_source_url": values["URL"]})
+                      if values["URL"] else NewsSource("rss", url=DEFAULT_AI_NEWS_FEED_URL))
+    except NewsSourceConfigurationError as error:
+        logger.warning("[CompanionV2] 宿主默认资讯源已暂停。%s code=%s", error, error.code)
+        source = NewsSource("disabled")
+        default_source_error = (error.code, error.kind, str(error))
     hot_sources = settings.get("hot_sources", "weibo,hackernews")
     if type(hot_sources) is not str:
         raise ValueError("news hot sources must be comma-separated text")
@@ -779,6 +797,8 @@ def configured_news_port(config=None, *, context=None, deepseek_provider_resolve
                               hot_sources=tuple(item.strip().lower() for item in hot_sources.split(",")),
                               hot_result_count=settings.get("hot_result_count", 10), host_context=context,
                               deepseek_provider_resolver=deepseek_provider_resolver,
-                              search_priority_resolver=search_priority_resolver)
-    router.for_settings({})
+                              search_priority_resolver=search_priority_resolver,
+                              default_source_error=default_source_error)
+    if default_source_error is None:
+        router.for_settings({})
     return router

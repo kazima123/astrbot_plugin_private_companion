@@ -100,6 +100,35 @@ function harness({role = () => ({image_material_api: "image-materials"}), scope 
   return {page: context.window.CompanionImageMaterialsPage, node: makeNode(), requests, deferred, product};
 }
 
+test("当前角色的副本范围保存后预览，确认时携带该次预览凭据", async () => {
+  const {page, node, requests} = harness({response: async ({pathname, body}) => {
+    if (pathname.endsWith("/album/retention")) {
+      const policy = {enabled: false, scheduled:false, max_age_days: 0, max_images: 0};
+      if (body?.apply_now) return ok({policy:{...policy, enabled:true, max_images:25},
+        evaluation:{removed_files:2, reclaimed_bytes:1024}});
+      if (body?.enabled) return ok({policy:{...policy, enabled:true, max_images:body.max_images},
+        evaluation:{confirmation_token:"a".repeat(64), eligible_files:2, reclaimable_bytes:1024}});
+      return ok({policy});
+    }
+    if (pathname.endsWith("/album")) return ok({items: [], next_cursor: null});
+    return ok({...inventory(), album_capabilities:{retention:true}});
+  }});
+  page.mount(node);
+  await tick();
+  node.click("[data-im-retention-summary]");
+  await tick();
+  node.change("[data-im-retention-field]", {imRetentionField: "enabled"}, {checked: true});
+  node.change("[data-im-retention-field]", {imRetentionField: "max_images"}, {value: "25"});
+  node.click("[data-im-retention-save]");
+  await tick();
+  assert.equal(requests.at(-1).body.max_images, 25);
+  assert.match(node.innerHTML, /将回收 2 个浏览副本/);
+  node.click("[data-im-retention-apply]");
+  await tick();
+  assert.equal(requests.find(req => req.body?.apply_now).body.confirmation_token, "a".repeat(64));
+  assert.match(node.innerHTML, /已回收 2 个副本/);
+});
+
 test("未绑定角色只显示等待绑定，不发素材请求", () => {
   const fixture = harness({role: () => null, scope: () => ""});
   fixture.page.mount(fixture.node);
@@ -321,6 +350,19 @@ test("空衣柜可以生成穿搭图并预览当天的行程和天气", async ()
   assert.match(fixture.node.innerHTML, /杭州 · 小雨 · 14°C/);
 });
 
+test("已出图但超限的穿搭任务显示本地原因", async () => {
+  const fixture = harness({response: request => {
+    if (request.pathname.endsWith("/album")) return Promise.resolve(ok({items: [], next_cursor: null}));
+    if (request.pathname.endsWith("/daily-outfit/photo")) {
+      return Promise.resolve(ok({...emptyOutfit, state: "failed", code: "host_image_limit"}));
+    }
+    return Promise.resolve(ok(inventory()));
+  }});
+  fixture.page.mount(fixture.node);
+  await tick();
+  assert.match(fixture.node.innerHTML, /生图后端已出图，但图片超出本地接收上限/);
+});
+
 test("相册分页、参考登记、撤回、衣柜和每日穿搭均沿用当前角色路由", async () => {
   const posted = [];
   let albumPage = 0;
@@ -485,4 +527,154 @@ test("衣柜默认隐藏已撤回衣物，点击切换按钮后单独分组展�
 
   fixture.node.click("[data-im-toggle-withdrawn-wardrobe]");
   assert.doesNotMatch(fixture.node.innerHTML, /旧版校服/);
+});
+
+test("参考图库展示可读尺寸并点击放大调用统一列表灯箱", async () => {
+  let capturedList = null;
+  let capturedIndex = -1;
+  const refs = [
+    {
+      asset_id: "asset-v1", label: "居家开衫", roles: ["identity", "outfit"], state: "active",
+      mime_type: "image/png", size_bytes: 229376, width: 1024, height: 1536, revision: 1,
+      thumbnail: "data:image/jpeg;base64,ZmFrZTE=",
+      usage: {base_identity: true, outfit_category: "home", outfit_lock: "reference", preferred_scene: "", scenes: ["客厅"], times: ["夜晚"], excluded_scenes: [], excluded_times: []},
+    },
+    {
+      asset_id: "asset-v2", label: "冬日风衣", roles: ["outfit"], state: "active",
+      mime_type: "image/jpeg", size_bytes: 153600, width: 1024, height: 1536, revision: 1,
+      thumbnail: "data:image/jpeg;base64,ZmFrZTI=",
+    },
+  ];
+  const bridge = {
+    apiGet(pathname) {
+      if (pathname.endsWith("/album")) return Promise.resolve(ok({items: [], next_cursor: null}));
+      if (pathname.endsWith("/daily-outfit/photo")) return Promise.resolve(ok(emptyOutfit));
+      return Promise.resolve(ok(inventory({enabled: true, references: refs})));
+    },
+    apiPost: () => Promise.resolve(ok({})),
+  };
+  const context = {
+    window: {
+      CompanionProduct: {
+        scopeKey: () => "scope-a",
+        role: () => ({image_material_api: "image-materials"}),
+        relative: value => value,
+        bridgeNow: () => bridge,
+      },
+      CompanionOutputPage: {
+        openLightboxList(items, startIndex) { capturedList = items; capturedIndex = startIndex; return true; },
+      },
+      crypto: {randomUUID: () => "uuid-ref-lb"},
+    },
+    console, AbortController, setTimeout, clearTimeout, Promise, Math, Date, Error,
+    Object, String, Array, Set, JSON, Number,
+  };
+  vm.runInNewContext(SOURCE, context, {filename: "image-materials-page.js"});
+  const node = makeNode();
+  context.window.CompanionImageMaterialsPage.mount(node);
+  await tick();
+
+  assert.match(node.innerHTML, /PNG · 1024 × 1536 · 224 KB/);
+  assert.doesNotMatch(node.innerHTML, /229376 B/);
+  assert.match(node.innerHTML, /data-im-open-ref="asset-v1"/);
+
+  node.click("[data-im-open-ref]", {imOpenRef: "asset-v2"});
+  assert.equal(capturedIndex, 1);
+  assert.equal(capturedList.length, 2);
+  assert.equal(capturedList[1]._kind, "reference");
+  assert.equal(capturedList[1]._imageEndpoint, "image-materials/references/image");
+  assert.equal(capturedList[1]._imageQueryParam, "asset_id");
+  assert.equal(capturedList[1]._queryId, "asset-v2");
+  assert.equal(typeof capturedList[1]._onEdit, "function");
+});
+
+test("长相册按内容撑开行高，缩略图和说明共用选择按钮，放大按钮独立", async () => {
+  const items = Array.from({length: 296}, (_, i) => image("img-" + i));
+  const fixture = harness({response: req => Promise.resolve(ok(
+    req.pathname.endsWith("/album") ? {items, next_cursor: null} : inventory(),
+  ))});
+  fixture.page.mount(fixture.node);
+  await tick();
+  const html = fixture.node.innerHTML;
+  assert.equal((html.match(/data-im-select="/g) || []).length, items.length);
+  const lastCard = html.slice(html.lastIndexOf('class="image-materials-album-item'));
+  assert.match(lastCard, /data-im-select="img-295"[^>]*>\s*<img [^>]+>\s*<span class="image-materials-album-meta">/);
+  assert.match(lastCard, /<\/button>\s*<button [^>]*data-im-open-album="img-295"/);
+  assert.match(CSS, /\.image-materials-album-grid\s*\{[^}]*grid-auto-rows:\s*max-content/);
+  fixture.page.unmount();
+});
+
+test("产出相册缩略图卡片将 ISO 时间戳格式化为紧凑 MM/DD HH:mm 并保留原值 tooltip（P2-2）", async () => {
+  const iso = "2026-12-12T20:10:00+08:00";
+  const parsed = new Date(iso);
+  const pad = n => String(n).padStart(2, "0");
+  const expected = `${pad(parsed.getMonth() + 1)}/${pad(parsed.getDate())} ${pad(parsed.getHours())}:${pad(parsed.getMinutes())}`;
+  const items = [
+    {image_id: "img-iso-1", created_at: iso, action: "generate", width: 1216, height: 832, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+    {image_id: "img-raw-2", created_at: "非标准时间", action: "", width: 832, height: 1216, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+    {image_id: "img-empty-3", created_at: "", action: "", width: 832, height: 1216, thumbnail: "data:image/jpeg;base64,ZmFrZQ=="},
+  ];
+  const fixture = harness({response: request => Promise.resolve(ok(
+    request.pathname.endsWith("/album") ? {items, next_cursor: null} : inventory({enabled: true}),
+  ))});
+  fixture.page.mount(fixture.node);
+  await tick();
+
+  // Thumbnail card displays compact MM/DD HH:mm (not raw ISO string inside <small> body), while keeping title tooltip
+  assert.match(fixture.node.innerHTML, new RegExp(`<small title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")} · generate</small>`));
+  assert.doesNotMatch(fixture.node.innerHTML, />2026-12-12T20:10:00\+08:00/);
+  assert.match(fixture.node.innerHTML, /<small title="非标准时间">非标准时间<\/small>/);
+  assert.match(fixture.node.innerHTML, /<small>时间未记录<\/small>/);
+
+  // Selected preview editor also formats ISO timestamp cleanly
+  fixture.node.click("[data-im-select]", {imSelect: "img-iso-1"});
+  assert.match(fixture.node.innerHTML, new RegExp(`<span title="2026-12-12T20:10:00\\+08:00">${expected.replace("/", "\\/")}</span>`));
+});
+
+test("相册按后端能力显示清理入口，逐仓核对数量，缺数或零候选不允许确认", async () => {
+  let available = false;
+  const stores = Object.fromEntries(["conversation_images", "generated_album", "native_v2"]
+    .map(key => [key, {files:1, bytes:128, total_files:4, total_bytes:512, orphan_files:1, orphan_bytes:128}]));
+  const response = {complete:true, mode:"preview", orphan_files:3, reclaimable_bytes:384, stores,
+    confirmation_token:"1".repeat(64)};
+  const fixture = harness({response: async ({pathname}) => {
+    if (pathname.endsWith("/album")) return ok({items:[image("img-1")]});
+    if (pathname.endsWith("/retention")) return ok({policy:{enabled:false,scheduled:false,max_images:0,max_age_days:0}});
+    if (pathname.endsWith("/storage-audit"))
+      return ok({complete:true, stores, totals:{files:12,bytes:1536,orphan_files:3,orphan_bytes:384}});
+    if (pathname.endsWith("/preview")) return ok(response);
+    if (pathname.endsWith("/cleanup"))
+      return ok({mode:"cleaned", removed_files:3,reclaimed_bytes:384,stores});
+    return ok({...inventory(), album_capabilities:available ? {retention:true,scheduled_retention:true,orphans:true,purge:true} : undefined});
+  }});
+  const {node, page} = fixture;
+  page.mount(node);
+  await tick();
+  assert.doesNotMatch(node.innerHTML, /data-im-retention-summary/);
+  available = true;
+  await page.reload();
+  node.click("[data-im-retention-summary]");
+  await tick();
+  for (const field of ["enabled","max_age_days","max_images","scheduled"]) {
+    assert.ok(node.innerHTML.includes(`data-im-retention-field="${field}"`));
+    assert.ok(node.innerHTML.includes(`data-search-key="album.retention.${field}"`));
+  }
+  assert.match(node.innerHTML, /未引用文件 3 个/);
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.match(node.innerHTML, /找到 3 个未引用文件/);
+  assert.match(node.innerHTML, /data-im-orphans-cleanup/);
+  node.click("[data-im-orphans-cleanup]");
+  await tick();
+  assert.match(node.innerHTML, /已清理 3 个文件，释放 384 B/);
+  delete response.orphan_files;
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.doesNotMatch(node.innerHTML, /data-im-orphans-cleanup/);
+  response.orphan_files = response.reclaimable_bytes = 0;
+  for (const entry of Object.values(stores)) entry.files = entry.bytes = 0;
+  node.click("[data-im-orphans-preview]");
+  await tick();
+  assert.match(node.innerHTML, /没有发现可清理/);
+  assert.doesNotMatch(node.innerHTML, /data-im-orphans-cleanup/);
 });

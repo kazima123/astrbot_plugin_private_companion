@@ -12,7 +12,8 @@ from companion_v2.agenda.models import Frequency, Schedule
 from companion_v2.agenda.planning import KIND, CalendarPlanning, planning_profile
 from companion_v2.agenda.planning_config import configured_annual_calendars, planning_values
 from companion_v2.agenda.planning_inputs import capture, validate, MATERIAL_CHARS, planning_calendar_context
-from companion_v2.agenda.planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, parse_output
+from companion_v2.agenda.planning_output import INSTRUCTION, INTERVENTION_INSTRUCTION, evaluate_daily_plan_quality, parse_output
+from companion_v2.agenda.planning import _is_meal_block
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.configuration.owners import SparseConfigurationOwner
@@ -40,8 +41,8 @@ from tests.test_role_state import StateFixture, calendar_data, state_data
 from tests.test_role_tool_loop import answered
 
 
-def output(at=NOW, **changes):
-    return {"title": "读下一小节", "start": (at + timedelta(hours=1)).isoformat(), "minutes": 30,
+def output(at=NOW, *, tz="Asia/Shanghai", **changes):
+    return {"title": "读下一小节", "start": (at + timedelta(hours=1)).astimezone(ZoneInfo(tz)).isoformat(), "minutes": 30,
             "detail": "先回顾上次疑问，再读一小节"} | changes
 
 
@@ -109,19 +110,55 @@ class PlanningOutputTests(unittest.TestCase):
         self.assertIn("模型过去生成的日程只是计划", INSTRUCTION)
         self.assertIn("不排在规划时区的 23:00 至次日 07:00", INSTRUCTION)
         self.assertIn("宁可留空", INSTRUCTION)
+        self.assertIn("核对固定日程、已接受的约定和拟新增事项的起止时间", INSTRUCTION)
+        self.assertIn("保留系统提供的固定安排", INSTRUCTION)
 
     def test_fence_and_optional_fields_do_not_lose_valid_siblings(self):
         text = "```json\n" + json.dumps({"items": [output(), output(title="错误时长", minutes=-1),
-            output(title="散步", detail="想看看落叶", start=(NOW + timedelta(hours=2)).isoformat())]}, ensure_ascii=False) + "\n```"
+            output(title="散步", detail="想看看落叶", start=(NOW + timedelta(hours=2)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat())]}, ensure_ascii=False) + "\n```"
         items, rejected = parse_output(text, self.job())
         self.assertEqual([i[0]["title"] for i in items], ["读下一小节", "散步"])
         self.assertEqual(rejected, ({"index": 1, "code": "invalid_plan_item"},))
 
+    def test_activity_kind_overrides_title_and_keeps_legacy_plans_readable(self):
+        items, rejected = parse_output(json.dumps({"items": [
+            output(title="食堂门口发呆", activity_kind="post-meal"),
+            output(title="去吃午饭", activity_kind={"unknown": True}, start=(NOW + timedelta(hours=2)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat()),
+        ]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertEqual(items[0][1]["activity_kind"], "post_meal")
+        self.assertNotIn("activity_kind", items[1][1])
+        for expected, (item, planning) in zip((False, True), items):
+            self.assertEqual(_is_meal_block({**item, "planning": planning}, {}), expected)
+
     def test_no_identity_or_unknown_parent_or_naive_time_enters_calendar(self):
-        for changes in ({"owner": "forged"}, {"goal_id": "unknown"}, {"parent_id": "unknown"},
-                        {"start": "2026-09-21T10:00:00"}, {"minutes": True}):
-            with self.subTest(changes=changes), self.assertRaises(TaskError):
-                parse_output(json.dumps({"items": [output(**changes)]}), self.job())
+        # Forged identity keys are stripped, unknown goal_id/parent_id are cleared,
+        # and naive timestamps are normalized into the target planning timezone.
+        forged_items, rejected = parse_output(json.dumps({"items": [output(owner="forged")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertEqual(len(forged_items), 1)
+        self.assertNotIn("owner", forged_items[0][0])
+        self.assertNotIn("owner", forged_items[0][1])
+
+        unknown_goal, rejected = parse_output(json.dumps({"items": [output(goal_id="unknown")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertIsNone(unknown_goal[0][1].get("goal_id"))
+
+        unknown_parent, rejected = parse_output(json.dumps({"items": [output(parent_id="unknown")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertIsNone(unknown_parent[0][1].get("parent_id"))
+
+        naive_items, rejected = parse_output(json.dumps({"items": [output(start="2026-09-21T10:00:00")]}), self.job())
+        self.assertEqual(rejected, ())
+        self.assertEqual(naive_items[0][0]["schedule"]["timezone_name"], "Asia/Shanghai")
+        self.assertEqual(
+            datetime.fromisoformat(naive_items[0][0]["schedule"]["anchor"]).astimezone(ZoneInfo("Asia/Shanghai")).hour,
+            10,
+        )
+
+        # Boolean minutes remains strictly invalid.
+        with self.assertRaises(TaskError):
+            parse_output(json.dumps({"items": [output(minutes=True)]}), self.job())
 
     def test_duplicate_items_and_existing_calendar_are_not_saved_twice(self):
         job = self.job()
@@ -142,6 +179,56 @@ class PlanningOutputTests(unittest.TestCase):
         items, rejected = parse_output(text, self.job())
         self.assertEqual([item[0]["title"] for item in items], ["读下一小节"])
         self.assertEqual(rejected, ())
+
+    def test_daily_quality_flags_nearby_slots_with_reworded_titles_and_repeated_details(self):
+        zone = ZoneInfo("Asia/Shanghai")
+        start = datetime(2026, 12, 11, 8, 0, tzinfo=zone)
+        job = self.job()
+        job.update(at=start, end=start + timedelta(hours=13), material={"recent_daily_plans": [
+            {"date": "2026-12-10", "start_time": "09:10", "title": "早餐桌旁",
+             "detail": "先切一片蜜橘再泡红茶配煎蛋和刚烤好的面包"},
+            {"date": "2026-12-10", "start_time": "13:15", "title": "午后练习",
+             "detail": "用铅笔标出曲谱上的换气记号并把四个难段慢速弹一遍"},
+            {"date": "2026-12-10", "start_time": "17:00", "title": "散步",
+             "detail": "沿江绕过公园等冬天的太阳落下之后回家"},
+        ]})
+        rows = [
+            output(start=(start + timedelta(hours=1)).isoformat(), title="窗边热饮",
+                   detail="泡红茶配煎蛋和刚烤好的面包，切一片蜜橘留到最后"),
+            output(start=(start + timedelta(hours=5)).isoformat(), title="排练节目",
+                   detail="用铅笔标出曲谱上的换气记号，慢速练习较难的段落"),
+            output(start=(start + timedelta(hours=9)).isoformat(), title="整理帐本",
+                   detail="把最近的报销单和家里需要补的清洁用品逐项列起来"),
+        ]
+        plans, rejects = parse_output(json.dumps({"items": rows}), job)
+        self.assertEqual(rejects, ())
+        self.assertTrue(any("过于雷同" in issue for issue in evaluate_daily_plan_quality(plans, job)))
+        rows[0]["detail"] = "去楼下吃云吞，多绕一段路看看新开的花店"
+        varied, _ = parse_output(json.dumps({"items": rows}), job)
+        self.assertFalse(any("过于雷同" in issue for issue in evaluate_daily_plan_quality(varied, job)))
+
+    def test_intervention_can_refine_an_active_role_plan_without_moving_it(self):
+        plan = {
+            "id": "role-plan", "revision": 3, "kind": "role_plan", "state": "accepted",
+            "schedule": json.loads(encode(Schedule(NOW - timedelta(minutes=15), "Asia/Shanghai"))),
+            "duration_minutes": 30, "exceptions": {},
+        }
+        job = self.job()
+        job.update(mode="intervention", material={"calendar": [plan]}, calendar_refs={"role-plan": {"id": "role-plan"}})
+        change = {"action": "refine", "id": "role-plan", "revision": 3, "sequence": 0, "detail": "先整理手头笔记"}
+        plan_change = json.dumps({"changes": [change]})
+        accepted, rejected = parse_output(plan_change, job)
+        self.assertEqual(rejected, ())
+        self.assertEqual(accepted[0]["data"], {"sequence": 0, "detail": "先整理手头笔记"})
+
+        move = {key: value for key, value in change.items() if key != "detail"}
+        move.update(action="move", start=(NOW + timedelta(minutes=45)).isoformat())
+        with self.assertRaises(TaskError):
+            parse_output(json.dumps({"changes": [move]}), job)
+
+        job["at"] = NOW + timedelta(minutes=15)
+        with self.assertRaises(TaskError):
+            parse_output(plan_change, job)
 
     def test_intervention_only_changes_accepted_role_plan_records(self):
         plan = {"id": "role-plan", "revision": 3, "kind": "role_plan", "state": "accepted",
@@ -237,13 +324,55 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
 
     async def ready(self, *, automatic=False):
         host, app, context, manager = self.setup_state()
-        self.configure(manager, calendar_enabled=True, planning_enabled=True)
+        self.configure(manager, calendar_enabled=True, planning_enabled=True, planning_density="sparse")
         await self.start(host)
         app.state_maintenance.bind(context, "这是原角色，喜欢阅读也愿意休息。")
         if not automatic:
             app.calendar_planning.next_checks[context.key] = NOW + timedelta(days=1)
         self.model_behavior = lambda envelope: self.response(envelope)
         return app, context, manager
+
+    async def test_pending_commitments_lists_only_future_unaccepted_items(self):
+        app, context, _ = await self.ready()
+        app.calendar.command(
+            context,
+            identifier="movie-night",
+            action="create",
+            expected_revision=0,
+            operation_key="create-movie-night",
+            data=calendar_data(kind="commitment", title="一起去看电影"),
+        )
+        app.calendar.command(
+            context,
+            identifier="already-accepted",
+            action="create",
+            expected_revision=0,
+            operation_key="create-accepted-plan",
+            data=calendar_data(kind="commitment", title="已经确认"),
+        )
+        app.calendar.accept_private_commitment(
+            context,
+            identifier="already-accepted",
+            expected_revision=1,
+            event_id="user-accepted-plan",
+        )
+        app.calendar.command(
+            context,
+            identifier="old-commitment",
+            action="create",
+            expected_revision=0,
+            operation_key="create-old-commitment",
+            data=calendar_data(
+                kind="commitment",
+                title="已过时间",
+                schedule=json.loads(encode(Schedule(NOW - timedelta(hours=1), "Asia/Shanghai"))),
+            ),
+        )
+
+        pending = app.calendar.pending_commitments(context)
+
+        self.assertEqual([(item["id"], item["revision"]) for item in pending], [("movie-night", 1)])
+        self.assertEqual(pending[0]["next_start"], (NOW + timedelta(hours=1)).isoformat())
 
     async def test_daily_planning_reuses_the_optional_outfit_for_the_local_day(self):
         app, context, manager = await self.ready()
@@ -415,9 +544,13 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         refreshed = await self.plan(app, context, slot="manual-refresh", manual=True, refresh=True)
         self.assertEqual(refreshed["state"], "succeeded", refreshed)
         self.assertEqual(refreshed["replaced"], 1)
-        items = app.calendar.inventory(context)["items"]
-        prior = next(item for item in items if item["id"] == old["id"])
-        current = next(item for item in items if item["id"] != old["id"])
+        active_items = app.calendar.inventory(context)["items"]
+        self.assertEqual(len(active_items), 1)
+        self.assertNotEqual(active_items[0]["id"], old["id"])
+        self.assertEqual(active_items[0]["state"], "accepted")
+        all_items = app.calendar.inventory(context, include_cancelled=True)["items"]
+        prior = next(item for item in all_items if item["id"] == old["id"])
+        current = next(item for item in all_items if item["id"] != old["id"])
         self.assertEqual(prior["state"], "cancelled")
         self.assertEqual(current["state"], "accepted")
 
@@ -439,6 +572,48 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(app.calendar.read(context, entries[0]["id"])["state"], "accepted")
         report = await app.close()
         self.assertEqual(report.pending_handles, ())
+
+    async def test_automatic_retry_replaces_only_future_daily_plans(self):
+        app, context, _ = await self.ready()
+        for key, hours, planning in (
+            ("already-started", -1, {"mode": "daily", "slot": "daily:old-settings"}),
+            ("remaining-plan", 1, {"mode": "daily", "slot": "daily:old-settings"}),
+            ("unrelated", 2, {"mode": "horizon", "slot": "horizon:week"}),
+        ):
+            scheduled = Schedule(self.clock.now() + timedelta(hours=hours), "Asia/Shanghai")
+            app.calendar.command(context, identifier=key, action="create", expected_revision=0,
+                                 operation_key=key, data=calendar_data(schedule=json.loads(encode(scheduled))),
+                                 planning=planning)
+        planner = app.calendar_planning
+        instruction = app.state_maintenance.bindings[context.key][1]
+        report = await planner.run(context, instruction, mode="daily", slot="daily:new-settings:retry:5",
+                                   automatic=True)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual((report["saved"], report["replaced"]), (1, 1))
+        self.assertEqual(app.calendar.read(context, "already-started")["state"], "accepted")
+        self.assertEqual(app.calendar.read(context, "remaining-plan")["state"], "cancelled")
+        self.assertEqual(app.calendar.read(context, "unrelated")["state"], "accepted")
+
+    async def test_calendar_timeout_uses_configured_fallback_and_keeps_unknown_usage(self):
+        self.profiles = tuple(replace(profile, default_fallback="backup") if profile.kind == KIND else profile
+                              for profile in self.profiles)
+        self.registry = FieldRegistry(version="planning-tests", fields=configuration_fields(self.profiles))
+        primary = self.providers[0]
+
+        async def time_out(envelope):
+            self.called.append(envelope)
+            raise TimeoutError
+
+        backup = replace(primary, binding=replace(primary.binding, provider="backup"))
+        self.providers = (replace(primary, generate=time_out), backup)
+        app, context, _ = await self.ready()
+        report = await self.plan(app, context)
+        self.assertEqual(report["state"], "succeeded", report)
+        self.assertEqual(report["saved"], 1)
+        calls = app.gateway.observe(context, report["task_id"]).unwrap()["calls"]
+        self.assertEqual([call["provider"]["provider"] for call in calls], ["primary", "backup"])
+        self.assertEqual(calls[0]["usage_state"], "unknown")
+        self.assertEqual(calls[0]["failure"]["code"], "provider_wait_timed_out")
 
     async def test_concurrent_manual_change_blocks_stale_whole_plan(self):
         app, context, _ = await self.ready()
@@ -480,7 +655,7 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         app.role_growth.confirm("watercolor", owner=owner, scope=context.scope, expected_revision=1,
             operation_id="confirm-watercolor", actor=self.core.subject, observed_at=NOW)
         async def horizon(envelope):
-            return answered(json.dumps({"items": [output(title="尝试第一张风景", start=(NOW + timedelta(days=7)).isoformat(), goal_id="watercolor")]}))
+            return answered(json.dumps({"items": [output(title="尝试第一张风景", start=(NOW + timedelta(days=7)).astimezone(ZoneInfo("Asia/Shanghai")).isoformat(), goal_id="watercolor")]}))
         self.model_behavior = horizon
         result = await self.plan(app, context, mode="horizon", slot="long-node")
         self.assertEqual(result["state"], "succeeded", result)
@@ -518,10 +693,19 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         step = next(i for i in app.calendar.inventory(context)["items"] if i["id"] != long["id"])
         self.assertEqual(step["planning"]["goal"], {"growth_id": "watercolor", "revision": 3})
         self.assertEqual(step["planning"]["parent"], {"id": long["id"], "revision": 1})
+        self.assertEqual(long["sources"], [])
+        self.assertEqual(step["sources"], [])
+        self.assertTrue(any(hint["source_id"] == source.source_id for hint in step["planning"]["reference_hints"]))
+        # Conversation-scoped commitments still retain revocable source bindings.
+        app.calendar.command(context, identifier="private-commit", action="create", expected_revision=0,
+            operation_key="private-commit", data=calendar_data(kind="commitment", title="一起去画画"),
+            sources=(source,))
         self.revoke_source(app, source)
-        self.assertEqual(app.calendar.inventory(context)["items"], [])
+        remaining = app.calendar.inventory(context)
+        self.assertEqual({item["id"] for item in remaining["items"]}, {long["id"], step["id"]})
+        self.assertEqual(remaining["skipped"], 1)
         with self.assertRaises(TaskError):
-            app.calendar.read(context, step["id"])
+            app.calendar.read(context, "private-commit")
 
     async def test_refines_only_current_period_and_skips_expired_slots(self):
         app, context, _ = await self.ready()
@@ -630,6 +814,52 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(job["material"]["memories"], [])
         self.assertEqual(job["material"]["planning_scope"], "role")
 
+    async def test_daily_planning_reads_recent_role_plans_by_local_date(self):
+        app, context, manager = await self.ready()
+        zone = ZoneInfo("Asia/Shanghai")
+        self.configure(manager, planning_timezone=zone.key)
+        midnight = datetime(2026, 10, 1, tzinfo=zone)
+        first_day = midnight - timedelta(days=7)
+        self.clock.advance(midnight + timedelta(minutes=30) - self.clock.now())
+
+        def add(key, title, start, *, minutes=30, frequency=Frequency.ONCE, sources=()):
+            schedule = json.loads(encode(Schedule(start, zone.key, frequency)))
+            app.calendar.command(context, identifier=key, action="create", expected_revision=0,
+                operation_key=key, data=calendar_data(title=title, schedule=schedule, duration_minutes=minutes),
+                sources=sources, planning={"mode": "daily"} if frequency is Frequency.ONCE else None)
+
+        for index in range(100):
+            add(f"archived-{index:03}", "很久以前的安排", first_day - timedelta(days=1))
+        add("z-first-day", "第一天的安排", first_day)
+        add("before-window", "窗口开始前的安排", first_day - timedelta(microseconds=1))
+        add("previous-day", "前一天的安排", midnight - timedelta(minutes=20))
+        add("today", "跨过当前时刻的安排", midnight, minutes=60)
+        add("recurring", "固定的角色习惯", first_day - timedelta(days=30), frequency=Frequency.DAILY)
+        add("next-day", "未来的安排", midnight + timedelta(days=1))
+        add("private-recent", "带私聊材料的历史计划", midnight - timedelta(minutes=45),
+            sources=(self.source(app, context, "recent-plan-evidence"),))
+        add("skipped", "已跳过的安排", midnight - timedelta(minutes=80))
+        app.calendar.command(context, identifier="skipped", action="exception", expected_revision=1,
+            operation_key="skip-occurrence", data={"sequence": 0, "start": None})
+
+        planner = app.calendar_planning
+        instruction = app.state_maintenance.bindings[context.key][1]
+        job = capture(planner, context, instruction, "daily", "recent-role-plans", role_global=True)
+        material = job["material"]
+        self.assertEqual([(item["date"], item["title"]) for item in material["recent_daily_plans"]], [
+            ("2026-09-30", "前一天的安排"),
+            ("2026-09-24", "第一天的安排"),
+        ])
+        self.assertEqual({item["id"] for item in material["calendar"]}, {"today", "recurring", "next-day"})
+        self.assertEqual(job["sources"], ())
+        validate(planner, job, self.clock.now())
+
+        app.calendar.command(context, identifier="previous-day", action="cancel", expected_revision=1,
+            operation_key="cancel-recent-plan")
+        with self.assertRaises(TaskError) as error:
+            validate(planner, job, self.clock.now())
+        self.assertEqual(error.exception.code, "planning_calendar_changed")
+
     async def test_planning_material_injects_role_state_and_mode_specific_instruction(self):
         app, context, manager = await self.ready()
         self.grant(context.actor, context.scope, "role.life.read")
@@ -649,7 +879,7 @@ class CalendarPlanningTests(StateFixture, unittest.IsolatedAsyncioTestCase):
 
         result = await self.plan(app, context, slot="state-aware-run", mode="daily", manual=True)
         self.assertEqual(result["state"], "succeeded", result)
-        self.assertIn("当前为短期（当日）规划", self.called[-1].original.instruction)
+        self.assertIn("当前为短期（当日）规划", self.called[-1].original.user_instruction)
 
     async def test_calendar_material_is_bounded_and_marks_omitted_details(self):
         app, context, manager = await self.ready()
@@ -1051,7 +1281,10 @@ class OrchestratedScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTes
         materials = consumer.contributions(snapshot, context, NOW, fallback_source=source)
         instruction = consumer.instruction(materials)
         self.assertIn("窄窗口", instruction)
-        self.assertIn("私人阅读安排", instruction)
+        self.assertNotIn("私人阅读安排", instruction)
+        schedule_materials = [json.loads(m.payload) for m in materials if m.purpose == "role_schedule"]
+        self.assertEqual(len(schedule_materials), 1)
+        self.assertEqual(schedule_materials[0]["calendar"]["items"][0]["title"], "私人阅读安排")
         self.assertIn("不得声称该时段没课、没安排或完全空闲", instruction)
         self.assertNotIn("连续日程（HDSI）", instruction)
 
@@ -1089,7 +1322,10 @@ class ContinuousScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTestC
         materials = consumer.contributions(snapshot, context, NOW, fallback_source=source)
         instruction = consumer.instruction(materials)
         self.assertIn("连续日程（HDSI）", instruction)
-        self.assertIn("私人阅读安排", instruction)
+        self.assertNotIn("私人阅读安排", instruction)
+        schedule_materials = [json.loads(m.payload) for m in materials if m.purpose == "role_schedule"]
+        self.assertEqual(len(schedule_materials), 1)
+        self.assertEqual(schedule_materials[0]["calendar"]["items"][0]["title"], "私人阅读安排")
         self.assertIsNone(app.calendar_planning.opportunity(
             context, planning_values(app.role_state.settings(context)[0]), NOW))
 
@@ -1109,7 +1345,7 @@ class ContinuousScheduleContextTests(StateFixture, unittest.IsolatedAsyncioTestC
         from companion_v2.agenda.planning_output import parse_output
         from companion_v2.role_work.life.calendar_work import reserve_routine_slot
 
-        start = NOW + timedelta(hours=1)
+        start = (NOW + timedelta(hours=1)).astimezone(ZoneInfo("Asia/Shanghai"))
         job = {
             "mode": "daily",
             "at": NOW,

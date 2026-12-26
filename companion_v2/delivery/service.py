@@ -7,6 +7,7 @@ only trusted receipts can establish delivery, including after cancellation.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
@@ -76,7 +77,8 @@ class DeliveryOwner:
     action: str
     read: object
     history_read: object = None
-    private_dispatch_guard: object = None
+    history_keys: Callable[[set[str]], set[str]] | None = None
+    history_prefetch: Callable | None = None
 
     def __post_init__(self):
         _opaque(self.name, field="delivery owner")
@@ -85,6 +87,10 @@ class DeliveryOwner:
             raise ValueError("delivery owners must revalidate and read their original source")
         if self.history_read is not None and not callable(self.history_read):
             raise ValueError("historical text requires its original owner's read boundary")
+        if self.history_keys is not None and not callable(self.history_keys):
+            raise ValueError("historical keys require an owner lookup")
+        if self.history_prefetch is not None and not callable(self.history_prefetch):
+            raise ValueError("historical prefetch requires a callable owner hook")
 
     @property
     def kind(self):
@@ -100,6 +106,7 @@ class OutboundDelivery:
         self.owners = MappingProxyType({o.name: o for o in owners})
         self.on_delivered = None
         self.on_receipt = None
+        self.on_terminal_failure = None
         self.private_account_router = None
         self.tasks = None
         self._connection_available = None
@@ -108,7 +115,8 @@ class OutboundDelivery:
         self.operations = OperationRepository(runtime)
         self.registrations = tuple(TaskRegistration(TaskDefinition(o.kind, "delivery", o.action,
             Lane.BACKGROUND, side_effect=SideEffect.MESSAGE_DELIVERY, binding=sender.binding,
-            timeout_seconds=60, max_attempts=3 if o.name == "proactive.contact" else 1, concurrency=concurrency), self.validate) for o in owners)
+            timeout_seconds=60, max_attempts=3 if o.name in ("proactive.contact", "agenda.reminder") else 1,
+            concurrency=concurrency), self.validate) for o in owners)
 
     def attach(self, tasks):
         if self.tasks is not None or tasks.runtime is not self.runtime:
@@ -195,7 +203,7 @@ class OutboundDelivery:
             return require(self.tasks.submit(TaskSpec(task_id, request.context, owner.kind, identifier,
                 identifier, request.not_before, request.deadline_at)))
 
-    def _dispatch(self, run, *, private_guard=None):
+    def _dispatch(self, run):
         if run.supervisor is not self.tasks:
             raise ValueError("delivery must use its original supervisor")
         with self.runtime.transaction() as connection:
@@ -217,7 +225,7 @@ class OutboundDelivery:
             envelope = ImageDeliveryEnvelope if images else DeliveryEnvelope
             return envelope(row["delivery_id"], operation.operation_id, request.context, request.sequence,
                 text, row["payload_hash"], self.sender.binding, run.validate,
-                voice=content.voice, poke=content.poke, before_private_dispatch=private_guard,
+                voice=content.voice, poke=content.poke,
                 **({"images": images, "allow_cross_scope_images": content.allow_cross_scope_images}
                    if images else {}))
 
@@ -234,35 +242,37 @@ class OutboundDelivery:
                 self._operation_state(self._row(identifier), OperationState.UNKNOWN)
 
     async def deliver(self, run):
-        request = DeliveryRequest.restore(self._row(run.task.spec.request_ref)["request_json"])
-        guard_factory = self.owners[request.owner].private_dispatch_guard
-        private_guard = guard_factory(request) if guard_factory is not None else None
-        router = self.private_account_router if private_guard is None else None
-        if router is not None:
-            if not router.ready(request, delivery_id=run.task.spec.request_ref):
+        if self.private_account_router is not None:
+            def _check_router_ready():
+                req = DeliveryRequest.restore(self._row(run.task.spec.request_ref)["request_json"])
+                return self.private_account_router.ready(req, delivery_id=run.task.spec.request_ref)
+
+            if not await asyncio.to_thread(_check_router_ready):
                 # No sender was entered and no effect begun: use the supervisor's
                 # established bounded backoff/deadline, keeping this exact outbox.
                 return TaskResult("failed", retryable=True)
-        envelope = self._dispatch(run, private_guard=private_guard)
+        envelope = await asyncio.to_thread(self._dispatch, run)
         try:
-            if router is not None:
-                receipt = await router.send(envelope, request, self.sender)
+            if self.private_account_router is not None:
+                request = await asyncio.to_thread(
+                    lambda: DeliveryRequest.restore(self._row(envelope.part_id)["request_json"])
+                )
+                receipt = await self.private_account_router.send(envelope, request, self.sender)
             else:
                 receipt = await self.sender.send(envelope)
             if not isinstance(receipt, DeliveryReceipt) or (receipt.part_id, receipt.operation_id) != (envelope.part_id, envelope.operation_id):
                 raise TaskError("delivery_receipt_mismatch", "sender returned no receipt for this dispatch")
-            require(self.record_receipt(receipt))
+            return await asyncio.to_thread(self._complete_receipt_and_result, receipt)
         except asyncio.CancelledError:
-            self._unknown(envelope.part_id)
+            await asyncio.to_thread(self._unknown, envelope.part_id)
             raise
         except Exception as error:
             logger.warning("V2 outbound receipt could not be recorded delivery=%s error_type=%s code=%s",
                            envelope.part_id, type(error).__name__, getattr(error, "code", "delivery_receipt_failed"))
-            self._unknown(envelope.part_id)
-        return self._result(self._row(envelope.part_id))
+            return await asyncio.to_thread(self._unknown_and_result, envelope.part_id)
 
     @outcome
-    def record_receipt(self, receipt: DeliveryReceipt):
+    def _record_receipt_db(self, receipt: DeliveryReceipt):
         with self.runtime.transaction() as connection:
             row = self._row(receipt.part_id)
             if self.private_account_router is not None:
@@ -302,8 +312,26 @@ class OutboundDelivery:
                 if self.on_receipt is not None:
                     self.on_receipt(request, receipt)
         if state == "delivered" and self.on_delivered is not None:
-            self.on_delivered(receipt.part_id)
+            try:
+                self.on_delivered(receipt.part_id)
+            except Exception as error:
+                logger.warning(
+                    "V2 outbound post-delivery callback degraded delivery=%s error_type=%s",
+                    receipt.part_id, type(error).__name__,
+                )
         return state
+
+    @outcome
+    def record_receipt(self, receipt: DeliveryReceipt):
+        return require(self._record_receipt_db(receipt))
+
+    def _complete_receipt_and_result(self, receipt: DeliveryReceipt):
+        require(self.record_receipt(receipt))
+        return self._result(self._row(receipt.part_id))
+
+    def _unknown_and_result(self, delivery_id: str):
+        self._unknown(delivery_id)
+        return self._result(self._row(delivery_id))
 
     @staticmethod
     def _result(row):
@@ -332,8 +360,9 @@ class OutboundDelivery:
         with self.runtime.transaction() as connection:
             require(self.tasks.check_generation())
             rows = connection.execute("""SELECT d.delivery_id FROM background_deliveries d
-                JOIN execution_tasks t ON t.task_id = d.task_id
-                WHERE d.state = 'dispatched' AND t.state = 'uncertain' ORDER BY d.delivery_id LIMIT ?""", (limit,)).fetchall()
+                LEFT JOIN execution_tasks t ON t.task_id = d.task_id
+                WHERE d.state = 'dispatched' AND (t.task_id IS NULL OR t.state = 'uncertain')
+                ORDER BY d.delivery_id LIMIT ?""", (limit,)).fetchall()
             for row in rows:
                 self._unknown(row["delivery_id"])
             return tuple(row["delivery_id"] for row in rows)
@@ -395,26 +424,50 @@ class OutboundDelivery:
             return max(next_at, self.tasks.now() + timedelta(seconds=1))
         return next_at
 
+    def _notify_terminal_failure(self, request_json, reason):
+        callback = self.on_terminal_failure
+        if callback is None or not request_json:
+            return
+        try:
+            request = DeliveryRequest.restore(request_json)
+            callback(request, reason)
+        except Exception as error:
+            logger.warning(
+                "V2 outbound terminal-failure callback degraded reason=%s error_type=%s",
+                reason, type(error).__name__,
+            )
+
     def cancel_unstarted(self, task_id, *, reason):
         with self.runtime.transaction() as connection:
             # Keep the coordinator's actual cause in the task ledger instead of a
             # generic shutdown label; the row is only queued, never running.
             task = require(self.tasks.discard_queued(task_id, reason="owner_unavailable", code=reason))
             if task.state == "cancelled":
-                connection.execute("UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE task_id = ? AND state = 'pending'",
-                    (reason, task_id))
+                row = connection.execute(
+                    "SELECT request_json FROM background_deliveries WHERE task_id = ? AND state = 'pending'",
+                    (task_id,),
+                ).fetchone()
+                changed = connection.execute(
+                    "UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE task_id = ? AND state = 'pending'",
+                    (reason, task_id),
+                )
+                if changed.rowcount and row is not None:
+                    self._notify_terminal_failure(row["request_json"], reason)
 
     def settle(self, *, limit=32):
         self._limit(limit)
         with self.runtime.transaction() as connection:
             require(self.tasks.check_generation())
-            rows = connection.execute("""SELECT d.delivery_id, t.record_json FROM background_deliveries d
-                JOIN execution_tasks t ON t.task_id = d.task_id WHERE d.state = 'pending'
-                AND t.state IN ('succeeded', 'failed', 'uncertain', 'cancelled', 'expired', 'dead_letter')
+            rows = connection.execute("""SELECT d.delivery_id, d.request_json, t.record_json FROM background_deliveries d
+                LEFT JOIN execution_tasks t ON t.task_id = d.task_id WHERE d.state = 'pending'
+                AND (t.task_id IS NULL
+                     OR t.state IN ('succeeded', 'failed', 'uncertain', 'cancelled', 'expired', 'dead_letter'))
                 ORDER BY d.delivery_id LIMIT ?""", (limit,)).fetchall()
             for row in rows:
+                reason = json.loads(row["record_json"])["reason"] if row["record_json"] else "task_pruned"
                 connection.execute("UPDATE background_deliveries SET state = 'cancelled', reason = ? WHERE delivery_id = ?",
-                    (json.loads(row["record_json"])["reason"], row["delivery_id"]))
+                    (reason, row["delivery_id"]))
+                self._notify_terminal_failure(row["request_json"], reason)
             return len(rows)
 
     @staticmethod

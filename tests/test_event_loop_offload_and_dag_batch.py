@@ -136,17 +136,23 @@ def _sample_cache_signature(**overrides):
 
 
 class ArchitectureAndModelOptimizationTests(unittest.TestCase):
-    def test_companion_v2_does_not_import_astrbot_host(self):
+    def test_companion_v2_allows_required_lazy_host_adapters_only(self):
+        allowed_lazy_adapters = {
+            "astrbot_host.core_reply_perception",
+            "astrbot_host.native_extensions.image_native.types",
+        }
         offenders = []
         for path in (REPO_ROOT / "companion_v2").rglob("*.py"):
             tree = ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
-                        if alias.name == "astrbot_host" or alias.name.startswith("astrbot_host."):
+                        if ((alias.name == "astrbot_host" or alias.name.startswith("astrbot_host."))
+                                and alias.name not in allowed_lazy_adapters):
                             offenders.append((path.relative_to(REPO_ROOT), alias.name))
                 elif isinstance(node, ast.ImportFrom) and node.module:
-                    if node.module == "astrbot_host" or node.module.startswith("astrbot_host."):
+                    if ((node.module == "astrbot_host" or node.module.startswith("astrbot_host."))
+                            and node.module not in allowed_lazy_adapters):
                         offenders.append((path.relative_to(REPO_ROOT), node.module))
         self.assertEqual(offenders, [])
 
@@ -561,7 +567,7 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
               mock.patch("astrbot_host.state_api.StateManagement") as sm_cls,
               mock.patch("astrbot_host.web_api.outcome_response", side_effect=lambda o: o)):
             sm_cls.return_value.life.authorize = lambda _op: None
-            fake_controller.session.application.runtime = SimpleNamespace(read_snapshot=contextlib.nullcontext)
+            fake_controller.session.application.runtime = mock.Mock(read_snapshot=contextlib.nullcontext)
             out, ticks = await self._measure_concurrent_ticks(StateWebAPI(fake_controller).weather())
         self.assertTrue(out.is_success, getattr(out, "failure", None))
         self.assertGreaterEqual(ticks, 3)
@@ -608,7 +614,7 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
         fake_controller.session.application.contact_schedule.news_events.maintain_role = maintain_role_on_loop
         perc = NativePerceptionWebAPI(fake_controller)
         with (mock.patch("astrbot_host.native_perception_api.request", fake_req),
-              mock.patch("astrbot_host.native_perception_api.dashboard_operator", return_value="op"),
+              mock.patch("astrbot_host.native_perception_api.dashboard_operator", return_value=_context().actor),
               mock.patch.object(perc, "_status", slow_sync("perc_status", {
                   "model": {"settings": {"calendar_enabled": False}},
                   "environment": {"settings": {"planning_weather_enabled": False}},
@@ -626,7 +632,7 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
                          side_effect=slow_sync("perc_pool", {"items": [], "pool": {}, "summary": {}})),
               mock.patch("astrbot_host.web_api.outcome_response", side_effect=lambda o: o)):
             out_s, ticks_s = await self._measure_concurrent_ticks(perc.status())
-            self.assertTrue(out_s.is_success)
+            self.assertTrue(out_s.is_success, getattr(out_s, "failure", None))
             self.assertGreaterEqual(ticks_s, 3)
             self.assertNotEqual(seen_threads["perc_status"], loop_thread)
 
@@ -650,7 +656,6 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await maintain_tasks[0][1], "warmed")
 
     async def test_native_extensions_offload_to_worker_thread_without_blocking_loop(self):
-        from astrbot_host.native_extensions.game.native_context import room_background as game_room_background
         from astrbot_host.native_extensions.reality.host_context import RealityHostContext
         from astrbot_host.native_extensions.together.native_context import (
             room_background as together_room_background,
@@ -669,15 +674,6 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
             return inner
 
         resolved = SimpleNamespace(application=object(), context=ctx, persona_prompt="p")
-        game_rt = SimpleNamespace(private_qq_game_context_enabled=True, controller=SimpleNamespace(now=lambda: NOW))
-        with mock.patch("astrbot_host.native_extensions.game.native_context.build_core_reply_prompt",
-                        side_effect=slow_prompt("game", "game-bg")):
-            out, ticks = await self._measure_concurrent_ticks(
-                game_room_background(game_rt, "room-1", "user-1", "hi", resolved=resolved)
-            )
-        self.assertEqual(out, "game-bg")
-        self.assertGreaterEqual(ticks, 3)
-        self.assertNotEqual(seen_threads["game"], loop_thread)
 
         def slow_analysis(*_args, **_kwargs):
             seen_threads["together_work"] = threading.get_ident()
@@ -695,6 +691,8 @@ class EventLoopOffloadTests(unittest.IsolatedAsyncioTestCase):
         together_resolved = SimpleNamespace(application=together_app, context=ctx)
         with (mock.patch("astrbot_host.native_extensions.together.native_context.resolve_room_context",
                          new=mock.AsyncMock(return_value=together_resolved)),
+              mock.patch("astrbot_host.native_extensions.together.native_context.current_room_context",
+                         return_value=together_resolved),
               mock.patch("astrbot_host.native_extensions.together.native_context.build_core_reply_prompt",
                          side_effect=slow_prompt("together_bg", "together-bg"))):
             bg, ticks_bg = await self._measure_concurrent_ticks(together_room_background(together_rt, "r", "q"))

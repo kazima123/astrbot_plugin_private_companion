@@ -7,9 +7,10 @@ import json
 from companion_v2.conversation.messages import source_from_document
 from companion_v2.execution.models import TaskContext, TaskError, digest, encode, require, stamp
 from companion_v2.foundation.refs import ScopeKind, SourceRef, VersionRef
+from companion_v2.model_gateway.failures import ConfigErrorBackoff
 from companion_v2.sources.governance import bind
 from companion_v2.sources.models import SourceRecord
-from .news_sources import news_failure
+from .news_sources import NewsSourceConfigurationError, news_failure
 
 from .contact_models import ContactIntent
 from .diagnostic_models import DiagnosticSourceError
@@ -61,18 +62,20 @@ def attribution_suffix(material):
 
 
 class NewsContactEvents:
-    def __init__(self, contacts, port):
+    def __init__(self, contacts, port, *, article_fetcher=None):
         self.contacts, self.port = contacts, port
+        self._article_fetcher = article_fetcher
         self.runtime = contacts.runtime
         self.guard = bind(self.runtime, SOURCE_OWNER, self._validate_source)
         self._maintenance_workers = {}
         self._closing_workers = []
         self._feed_locks = {}
+        self._retry_backoff = ConfigErrorBackoff(base_seconds=int(RETRY.total_seconds()), max_seconds=3600, log_interval_seconds=3600)
         self._closed = False
 
-    def _port(self, preferences, context=None):
-        resolver = getattr(self.port, "for_settings", None)
-        return resolver(preferences.values, context) if callable(resolver) else self.port
+    def bind_article_fetcher(self, fetcher):
+        """Attach an optional async web-article fetcher (e.g. CEP ``web.fetch_article``)."""
+        self._article_fetcher = fetcher if callable(fetcher) else None
 
     def close(self):
         self._closed = True
@@ -152,7 +155,45 @@ class NewsContactEvents:
         items.sort(key=lambda value: (value["published_at"], value["url"]), reverse=True)
         return items[:MAX_FEED_ITEMS]
 
+    @staticmethod
+    def _apply_enriched_excerpt(article, fetched, *, summary_label="搜索摘要："):
+        content = fetched.get("content")
+        if type(content) is not str or not content.strip():
+            return None
+        excerpt = "\n".join(line.strip() for line in content.splitlines() if line.strip())[:760]
+        existing_summary = str(article.get("summary") or "").strip()[:180]
+        parts = ["网页正文摘录：" + excerpt]
+        if existing_summary:
+            parts.append(summary_label + existing_summary)
+        title = fetched.get("title")
+        if type(title) is not str or not title.strip() or len(title.strip()) > 240:
+            title = article["title"]
+        return {**article, "title": title.strip(), "summary": "\n".join(parts)[:1000]}
+
     async def _enrich_selected_article(self, port, article):
+        article_fetcher = self._article_fetcher
+        if callable(article_fetcher) and isinstance(article.get("url"), str) and article["url"]:
+            fetched = None
+            try:
+                try:
+                    fetched = await asyncio.wait_for(
+                        article_fetcher(article["url"], max_chars=2400, timeout_seconds=8.0, purpose="news_enrich"),
+                        timeout=10,
+                    )
+                except TypeError:
+                    fetched = await asyncio.wait_for(article_fetcher(article["url"]), timeout=10)
+            except Exception:
+                fetched = None
+            if isinstance(fetched, dict):
+                status = str(fetched.get("status") or "").strip().lower()
+                if status in ("blocked", "challenge"):
+                    return article
+                if fetched.get("ok") is True or ("ok" not in fetched and fetched.get("content")):
+                    label = "搜索摘要：" if getattr(port, "kind", "") == "search" else "原摘要："
+                    enriched = self._apply_enriched_excerpt(article, fetched, summary_label=label)
+                    if enriched is not None:
+                        return enriched
+
         fetcher = getattr(port, "fetch_article", None)
         if getattr(port, "kind", "") != "search" or not callable(fetcher):
             return article
@@ -162,18 +203,8 @@ class NewsContactEvents:
             return article
         if not isinstance(fetched, dict):
             return article
-        content = fetched.get("content")
-        if type(content) is not str or not content.strip():
-            return article
-        excerpt = "\n".join(line.strip() for line in content.splitlines() if line.strip())[:760]
-        search_summary = article["summary"].strip()[:180]
-        parts = ["网页正文摘录：" + excerpt]
-        if search_summary:
-            parts.append("搜索摘要：" + search_summary)
-        title = fetched.get("title")
-        if type(title) is not str or not title.strip() or len(title.strip()) > 240:
-            title = article["title"]
-        return {**article, "title": title.strip(), "summary": "\n".join(parts)[:1000]}
+        enriched = self._apply_enriched_excerpt(article, fetched, summary_label="搜索摘要：")
+        return enriched if enriched is not None else article
 
     def _feed_cache_key(self, port):
         return SHARED_FEED_PREFIX + self.source_fingerprint(port)
@@ -371,7 +402,7 @@ class NewsContactEvents:
                 "item_count": 0, "candidate": False}, port=port)
 
     def _settings(self, context, preferences):
-        port = self._port(preferences, context) if self.port is not None else None
+        port = self._source(preferences, context)
         kind = preferences.values["news_source_kind"]
         source_enabled = (preferences.values["web_exploration_enabled"] if kind == "search" else
                           preferences.values["news_daily_hot_read_enabled"] if kind == "hot" else
@@ -419,9 +450,17 @@ class NewsContactEvents:
     def _row(self, context):
         return self.runtime.read_one("SELECT * FROM proactive_news_polls WHERE origin_key = ?", (context.key,))
 
-    def _source(self, preferences, context=None):
+    def _resolve_source(self, preferences, context=None):
         resolver = getattr(self.port, "for_settings", None)
-        return resolver(preferences.values, context) if callable(resolver) else self.port
+        try:
+            port = resolver(preferences.values, context) if callable(resolver) else self.port
+        except NewsSourceConfigurationError as error:
+            return None, error
+        return port, None
+
+    def _source(self, preferences, context=None):
+        port, _ = self._resolve_source(preferences, context)
+        return port
 
     @staticmethod
     def source_fingerprint(port):
@@ -430,17 +469,23 @@ class NewsContactEvents:
         return digest([getattr(port, "fingerprint", None), getattr(port, "kind", ""),
                        getattr(port, "source_label", "")])
 
-    def diagnostic(self, context, preferences):
+    def diagnostic(self, context, preferences, *, include_full_text=True):
         """Return only bounded, non-secret fetch state for the management page."""
+        source_error = None
         try:
-            port = self._source(preferences, context)
-            source = {"ready": port is not None, "assembled": port is not None,
-                      "kind": getattr(port, "kind", "") if port is not None else "",
-                      "label": getattr(port, "source_label", "") if port is not None else ""}
+            port, source_error = self._resolve_source(preferences, context)
         except (ValueError, TypeError):
-            port, source = None, {"ready": False, "assembled": False, "kind": "", "label": ""}
+            port = None
+        source = {"ready": port is not None, "assembled": port is not None,
+                  "kind": source_error.kind if source_error is not None else getattr(port, "kind", ""),
+                  "label": getattr(port, "source_label", "")}
+        if source_error is not None:
+            source["label"] = {"bilibili": "B 站动态", "rss": "RSS 订阅", "json": "HTTPS JSON"}.get(
+                source_error.kind, "资讯源",
+            )
         key = "proactive.news.status:" + context.key
-        row = self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+        row = (self.runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?", (key,))
+               if source_error is None else None)
         status = {}
         if row is not None:
             try:
@@ -456,20 +501,37 @@ class NewsContactEvents:
             status.update({key: shared.get(key) for key in (
                 "source_fingerprint", "last_attempt_at", "last_checked_at", "failure", "item_count", "items")})
         failure = status.get("failure")
+        if source_error is not None:
+            location = ("AstrBot 插件配置的「AI 资讯来源（宿主级默认）」"
+                        if preferences.values.get("news_source_kind", "host") == "host"
+                        else "当前私聊窗口的「外部资讯」设置")
+            failure = {**news_failure(source_error), "message": f"{source_error}修改位置为{location}。"}
         if type(failure) is not dict:
             failure = None
         item_count = status.get("item_count", 0)
         if type(item_count) is not int or item_count < 0:
             item_count = 0
-        items = status.get("items", [])
-        if type(items) is not list:
-            items = []
-        items = [item for item in items[:MAX_FEED_ITEMS]
-                 if type(item) is dict and type(item.get("title")) is str
-                 and type(item.get("url")) is str and type(item.get("published_at")) is str]
+        raw_items = status.get("items", [])
+        if type(raw_items) is not list:
+            raw_items = []
+        items = []
+        for item in raw_items[:MAX_FEED_ITEMS]:
+            if (type(item) is not dict or type(item.get("title")) is not str
+                    or type(item.get("url")) is not str or type(item.get("published_at")) is not str):
+                continue
+            if include_full_text:
+                items.append(item)
+            else:
+                compact_item = {k: v for k, v in item.items() if k != "full_text"}
+                raw_full = item.get("full_text")
+                if type(raw_full) is str and raw_full.strip():
+                    compact_item["has_full_text"] = True
+                items.append(compact_item)
         last_attempt_at = status.get("last_attempt_at")
         last_checked_at = status.get("last_success_at") or status.get("last_checked_at")
-        if port is None:
+        if source_error is not None:
+            network_status = "configuration_error"
+        elif port is None:
             network_status = "not_configured"
         elif not last_attempt_at:
             network_status = "not_checked"
@@ -486,7 +548,7 @@ class NewsContactEvents:
                 "failure": failure, "item_count": item_count, "items": items,
                 "candidate": bool(status.get("candidate", False))}
 
-    def role_materials(self, settings, at):
+    def role_materials(self, settings, at, *, include_full_text=True):
         """Project only role-wide public discoveries, independent of a private window."""
         preferences = type("SharedFeedPreferences", (), {"values": settings})()
         try:
@@ -495,9 +557,9 @@ class NewsContactEvents:
             port = None
         if not self._source_enabled(preferences) or port is None:
             return {"state": "not_configured", "checked_at": None, "failure": None, "items": []}
-        return self._project_shared_materials(port, at)
+        return self._project_shared_materials(port, at, include_full_text=include_full_text)
 
-    def shared_materials(self, context, settings, at):
+    def shared_materials(self, context, settings, at, *, include_full_text=True):
         """Project the current public feed for one authorized private conversation."""
         if context.scope.kind is not ScopeKind.PRIVATE:
             return {"state": "unavailable", "checked_at": None, "failure": None, "items": []}
@@ -508,9 +570,9 @@ class NewsContactEvents:
             port = None
         if not self._maintenance_allowed(context, preferences) or port is None:
             return {"state": "not_configured", "checked_at": None, "failure": None, "items": []}
-        return self._project_shared_materials(port, at)
+        return self._project_shared_materials(port, at, include_full_text=include_full_text)
 
-    def _project_shared_materials(self, port, at):
+    def _project_shared_materials(self, port, at, *, include_full_text=True):
         cached = self._shared_feed(port)
         worker = self._maintenance_workers.get(self._feed_cache_key(port))
         if cached is None:
@@ -540,7 +602,10 @@ class NewsContactEvents:
                 "url": url}
             raw_full = article.get("full_text")
             if type(raw_full) is str and raw_full.strip():
-                entry["full_text"] = raw_full.strip()[:MAX_FULL_TEXT]
+                if include_full_text:
+                    entry["full_text"] = raw_full.strip()[:MAX_FULL_TEXT]
+                else:
+                    entry["has_full_text"] = True
             items.append(entry)
         state = "failed" if cached.get("failure") else "ready" if checked_at else "not_checked"
         if state == "failed" and items:
@@ -593,7 +658,9 @@ class NewsContactEvents:
         attempt_at = self.contacts.tasks.now()
         port = None
         try:
-            port = self._source(preferences, context)
+            port, source_error = self._resolve_source(preferences, context)
+            if source_error is not None:
+                return self.diagnostic(context, preferences)
             if port is None:
                 value = {"last_attempt_at": stamp(attempt_at), "last_checked_at": None,
                          "failure": {"code": "news_source_disabled", "http_status": None,
@@ -609,7 +676,9 @@ class NewsContactEvents:
 
     async def diagnostic_candidate(self, context, preferences, *, test_id):
         """Fetch current articles for one test without consuming natural poll/seen state."""
-        port = self._source(preferences, context)
+        port, source_error = self._resolve_source(preferences, context)
+        if source_error is not None:
+            raise DiagnosticSourceError(source_error.code, str(source_error), stage="news_fetch")
         if port is None or not self._maintenance_allowed(context, preferences):
             raise DiagnosticSourceError("contact_news_unavailable", "当前配置的真实资讯源不可用", stage="news_fetch")
         fingerprint = self.source_fingerprint(port)
@@ -753,7 +822,7 @@ class NewsContactEvents:
             return None
         port = None
         try:
-            port = self._port(preferences, context)
+            port = self._source(preferences, context)
             if port is None:
                 return None
             feed = await self._refresh_shared_feed(context, preferences, port)
@@ -762,7 +831,14 @@ class NewsContactEvents:
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
             if self._settings(context, preferences) == settings_hash:
                 seen = json.loads(row["seen_json"]) if row is not None else ()
-                self._save(context, settings_hash, at, checked=False, retry_after=at + RETRY, seen=seen)
+                retry_dt, _ = self._retry_backoff.record_failure(
+                    context.key,
+                    at,
+                    code=getattr(error, "code", type(error).__name__),
+                    task_kind="proactive.news_events",
+                    signature=settings_hash,
+                )
+                self._save(context, settings_hash, at, checked=False, retry_after=retry_dt, seen=seen)
                 self._save_diagnostic(context, {"last_attempt_at": stamp(at), "last_checked_at": None,
                     "failure": news_failure(error), "item_count": 0, "candidate": False}, port=port)
             return None
@@ -771,8 +847,16 @@ class NewsContactEvents:
             preferences = require(self.contacts.preferences.read(context, observed_at=at))
             if self._settings(context, preferences) == settings_hash:
                 seen = json.loads(row["seen_json"]) if row is not None else ()
-                self._save(context, settings_hash, at, checked=False, retry_after=at + RETRY, seen=seen)
+                retry_dt, _ = self._retry_backoff.record_failure(
+                    context.key,
+                    at,
+                    code="news_feed_empty",
+                    task_kind="proactive.news_events",
+                    signature=settings_hash,
+                )
+                self._save(context, settings_hash, at, checked=False, retry_after=retry_dt, seen=seen)
             return None
+        self._retry_backoff.record_success(context.key)
         at = self.contacts.tasks.now()
         preferences = require(self.contacts.preferences.read(context, observed_at=at))
         if self._settings(context, preferences) != settings_hash:

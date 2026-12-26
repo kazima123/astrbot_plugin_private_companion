@@ -135,15 +135,24 @@ class ReplySegmentationTests(unittest.TestCase):
                          ("第一句。", "第二句！", "第三句？"))
 
     def test_v1_rule_length_ceiling_short_reply_merging_and_lossless_content(self):
+        from companion_v2.conversation.segmentation import verify_segmentation_zero_tampering
+
         words = json.dumps(["，", "。", "\n"], ensure_ascii=False)
         policy = replace(self.policy, rules_enabled=True, threshold=500,
                          split_words=words, min_segment_chars=5, max_segments=5)
         source = "我刚才趴在窗边看了一会儿雨，玻璃上全是细细的水线。忽然想起你说今天会很忙，所以来轻轻报个到。"
+        # Default strips trailing colloquial commas on bubble boundaries while preserving zero-tampering.
         parts = policy.parts(source)
         self.assertEqual(tuple(part.strip() for part in parts), (
+            "我刚才趴在窗边看了一会儿雨", "玻璃上全是细细的水线。",
+            "忽然想起你说今天会很忙", "所以来轻轻报个到。"))
+        self.assertTrue(verify_segmentation_zero_tampering(source, parts))
+        # Disabling strip_trailing_bubble_comma retains exact lossless V1 boundary punctuation.
+        legacy_parts = replace(policy, strip_trailing_bubble_comma=False).parts(source)
+        self.assertEqual(tuple(part.strip() for part in legacy_parts), (
             "我刚才趴在窗边看了一会儿雨，", "玻璃上全是细细的水线。",
             "忽然想起你说今天会很忙，", "所以来轻轻报个到。"))
-        self.assertEqual("".join(parts), source)
+        self.assertEqual("".join(legacy_parts), source)
         self.assertEqual(replace(policy, threshold=20).parts(source), (source,))
 
         marked = f"嗯。\n{MARKER}\n我刚才去买咖啡了。\n{MARKER}\n哈哈！\n{MARKER}\n还有点小蛋糕。"
@@ -153,15 +162,22 @@ class ReplySegmentationTests(unittest.TestCase):
         self.assertEqual("".join(merged), marked.replace(f"\n{MARKER}\n", "\n"))
 
     def test_adjacent_punctuation_and_commas_respect_the_configured_minimum(self):
+        from companion_v2.conversation.segmentation import verify_segmentation_zero_tampering
+
         policy = replace(self.policy, llm_controlled=False, threshold=500,
                          split_words=json.dumps(["。", "？", "！", "?", ".", "!", "，"], ensure_ascii=False),
                          min_segment_chars=5, max_segments=5)
         source = "笨蛋比折大人，大半夜的突然说什么呢...？真那么想看的话，真就只能看一眼哦？"
         parts = policy.parts(source)
         self.assertEqual(tuple(part.strip() for part in parts), (
+            "笨蛋比折大人", "大半夜的突然说什么呢...？",
+            "真那么想看的话", "真就只能看一眼哦？"))
+        self.assertTrue(verify_segmentation_zero_tampering(source, parts))
+        legacy_parts = replace(policy, strip_trailing_bubble_comma=False).parts(source)
+        self.assertEqual(tuple(part.strip() for part in legacy_parts), (
             "笨蛋比折大人，", "大半夜的突然说什么呢...？",
             "真那么想看的话，", "真就只能看一眼哦？"))
-        self.assertEqual("".join(parts), source)
+        self.assertEqual("".join(legacy_parts), source)
         self.assertFalse(any(part.lstrip().startswith(("？", "！", "。")) for part in parts[1:]))
         self.assertEqual(replace(policy, min_segment_chars=10).parts(source), (
             "笨蛋比折大人，大半夜的突然说什么呢...？",
@@ -171,7 +187,11 @@ class ReplySegmentationTests(unittest.TestCase):
         policy = SegmentationPolicy(split_words=json.dumps(["，", "…", "."], ensure_ascii=False),
                                     min_segment_chars=5)
         source = "哼，才不笨呢，比折大人才是大笨蛋…"
-        self.assertEqual(policy.parts(source), ("哼，才不笨呢，", "比折大人才是大笨蛋…"))
+        self.assertEqual(policy.parts(source), ("哼，才不笨呢", "比折大人才是大笨蛋…"))
+        self.assertEqual(
+            replace(policy, strip_trailing_bubble_comma=False).parts(source),
+            ("哼，才不笨呢，", "比折大人才是大笨蛋…"),
+        )
         self.assertEqual(replace(policy, min_segment_chars=10).parts(source), (source,))
         self.assertEqual(replace(policy, min_segment_chars=1).parts("1,000.50"), ("1,000.50",))
 
@@ -192,6 +212,8 @@ class ReplySegmentationTests(unittest.TestCase):
             self.assertEqual(self.policy.parts(source), ("开头\n", block + "\n", "结尾"))
 
     def test_opening_quote_never_ends_a_part(self):
+        from companion_v2.conversation.segmentation import verify_segmentation_zero_tampering
+
         # 2026-10-25 现场：一条回复被切成「不过你之前那句“」+「生日结束也就
         # 意味着什么”，话才说一半呢」，上一段以一个孤零零的开引号结尾。
         # 原因是默认分段词里带着开引号，断点落在它之后。
@@ -199,7 +221,8 @@ class ReplySegmentationTests(unittest.TestCase):
                                     min_segment_chars=2, max_segments=6)
         source = "今天是周日下午，农历九月十六呀。 不过你之前那句“生日结束也就意味着什么”，话才说一半呢。"
         parts = policy.parts(source)
-        self.assertEqual("".join(parts), source)
+        self.assertTrue(verify_segmentation_zero_tampering(source, parts))
+        self.assertEqual("".join(replace(policy, strip_trailing_bubble_comma=False).parts(source)), source)
         self.assertTrue(all(not part.rstrip().endswith("“") for part in parts), parts)
         quoted = next(part for part in parts if "生日结束" in part)
         self.assertIn("那句“", quoted, parts)
@@ -248,3 +271,70 @@ class ReplySegmentationTests(unittest.TestCase):
         instruction = replace(self.policy, prompt="").instruction
         self.assertIn("一次完整回应放在一个气泡里", instruction)
         self.assertIn("不按每个句号逐条发送", instruction)
+
+    def test_structured_metadata_cards_stay_atomic_across_rule_modes(self):
+        from companion_v2.conversation.segmentation import DEFAULT_SPLIT_WORDS
+
+        song_card = "\n".join((
+            "……第 1 首",
+            "🎵 歌名：夜曲！",
+            "👤 歌手：周杰伦",
+            "💿 专辑：十一月的萧邦？",
+            "⏱ 时长：03:46",
+            "✨ 音质：标准音质~",
+        ))
+        ascii_card = "\n".join((
+            "Title: Nocturne!",
+            "Artist: Jay Chou",
+            "Album: November's Chopin?",
+            "Duration: 03:46",
+        ))
+        emoji_card = "\n".join((
+            "🎵 正在播放第 1 首",
+            "🎶 夜曲 - 周杰伦",
+            "💿 专辑：十一月的萧邦",
+            "⏱ 时长：03:46",
+            "✨ 音质：标准音质",
+        ))
+        policies = (
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                               split_words=json.dumps([*DEFAULT_SPLIT_WORDS, "\n"], ensure_ascii=False),
+                               min_segment_chars=1, max_segments=8),
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                               min_segment_chars=1, max_segments=8),
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="regex",
+                               min_segment_chars=1, max_segments=8),
+            SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="sentences",
+                               min_segment_chars=1, max_segments=8),
+        )
+        for policy in policies:
+            for card in (song_card, ascii_card, emoji_card):
+                with self.subTest(mode=policy.rule_mode, card=card.splitlines()[0]):
+                    parts = policy.parts(card)
+                    self.assertEqual(parts, (card,))
+
+    def test_structured_card_allows_surrounding_prose_to_split_while_keeping_card_intact(self):
+        card = "\n".join((
+            "🎵 歌名：晴天！",
+            "👤 歌手：周杰伦",
+            "💿 专辑：叶惠美",
+            "✨ 音质：极高音质",
+        ))
+        source = f"给你找到这首歌啦！\n{card}"
+        policy = SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                                    min_segment_chars=2, max_segments=6)
+        parts = policy.parts(source)
+        self.assertEqual("".join(parts), source)
+        self.assertEqual(len(parts), 2)
+        self.assertEqual(parts[0].strip(), "给你找到这首歌啦！")
+        self.assertEqual(parts[1].strip(), card)
+
+    def test_ordinary_chat_with_emojis_urls_or_two_colons_still_splits(self):
+        policy = SegmentationPolicy(enabled=True, llm_controlled=False, rule_mode="words",
+                                    min_segment_chars=2, max_segments=6)
+        emoji_chat = "😊 今天好开心！\n🎉 考完试啦！\n🍰 去吃蛋糕吧！"
+        self.assertEqual(len(policy.parts(emoji_chat)), 3)
+        two_colons = "提示：先休息一下。\n注意：记得多喝水！"
+        self.assertEqual(len(policy.parts(two_colons)), 2)
+        url_and_time = "打开 https://example.com 看看。\n时间是 12:30 哦！\n记得 13:45 出发！"
+        self.assertEqual(len(policy.parts(url_and_time)), 3)

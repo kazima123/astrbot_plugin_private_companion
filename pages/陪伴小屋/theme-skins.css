@@ -15,22 +15,18 @@ button:focus-visible,a:focus-visible,input:focus-visible,textarea:focus-visible,
   color:var(--t-on-solid);box-shadow:var(--t-shadow)}
 .button.primary:hover{border-color:var(--t-accent-solid-hover);background:var(--t-accent-solid-hover);color:var(--t-on-solid)}
 .button.danger{border-color:var(--t-risk);background:var(--t-risk-quiet);color:var(--t-risk-ink)}
-input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),textarea,select{
+:where(input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),textarea,select){
   border-color:var(--t-line-firm);border-radius:var(--r-sm);background-color:var(--t-surface);color:var(--t-text)}
 
 #homeShell{background-color:var(--t-canvas);background-image:var(--skin-canvas-pattern,none);
-  background-size:var(--skin-canvas-size,auto);background-attachment:fixed}
-#homeShell .rail{background-color:var(--t-surface);background-image:var(--skin-canvas-pattern,none);
-  background-size:var(--skin-canvas-size,auto);border-right-color:var(--t-line)}
-#homeShell .shell-nav-link{border-radius:var(--skin-r-xs,var(--r-sm))}
-#homeShell .shell-nav-link[aria-pressed="true"]{box-shadow:inset 3px 0 var(--t-accent)}
+  background-size:var(--skin-canvas-size,auto);background-attachment:scroll}
+#homeShell .rail{background-color:var(--t-surface);border-right-color:var(--t-line);border-top-color:var(--t-line)}
+#homeShell .shell-nav-link{border-radius:var(--r-sm)}
 #homeShell .shell-panel{border-radius:var(--r-lg);box-shadow:var(--t-shadow-lift)}
-#homeShell .shell-panel-head{background-color:var(--t-surface-soft);
-  background-image:var(--skin-canvas-pattern,none);background-size:var(--skin-canvas-size,auto)}
+#homeShell .shell-panel-head{background-color:var(--t-surface-soft)}
 #homeShell .page-heading h1,#homeShell .shell-panel-head h2,#homeShell .stage-bar h2,
 #homeShell .ap-block-head h2{font-family:var(--skin-heading-font,inherit)}
-#homeShell .stage-region .room-stage{background-color:var(--t-surface-soft);
-  background-image:var(--skin-canvas-pattern,none);background-size:var(--skin-canvas-size,auto)}
+#homeShell .stage-region .room-stage{background-color:var(--t-surface-soft)}
 
 /* 通用弹层、表单、胶囊与吐司统一接入语义令牌，避免深色主题出现白底浅字或冷紫残留。 */
 dialog{border-color:var(--t-line-firm);background:var(--t-surface-raised);color:var(--t-text);box-shadow:var(--t-shadow-lift)}
@@ -53,8 +49,11 @@ input[type="range"]{accent-color:var(--t-accent-solid)}
 .switch{background:var(--t-line-firm)}
 .switch::after{background:var(--t-on-solid);box-shadow:var(--t-shadow)}
 .switch[aria-checked="true"]{background:var(--t-accent-solid)}
+.feature-banner{background:var(--t-surface-soft);border-color:var(--t-line)}
+.empty-state{background:var(--t-surface-soft);border-color:var(--t-line-firm)}
+.empty-state>svg{color:var(--t-text-faint)}
 .brand-symbol{background:linear-gradient(145deg,var(--t-brand),var(--t-accent-solid));color:var(--t-on-solid);box-shadow:var(--t-shadow)}
-#toast{background:var(--t-text-strong);color:var(--t-text-invert);box-shadow:var(--t-shadow-lift)}
+#toast{z-index:var(--z-toast,70);background:var(--t-surface-raised);color:var(--t-text-strong);border:1px solid var(--t-line-firm);border-radius:var(--r-md);box-shadow:var(--t-shadow-lift)}
 .icon-button:hover{background:var(--t-surface-soft)}
 kbd{color:var(--t-text-faint);background:var(--t-surface-soft);border-color:var(--t-line)}
 .search-field>svg,.search-result>svg{color:var(--t-text-faint)}
@@ -64,6 +63,11 @@ kbd{color:var(--t-text-faint);background:var(--t-surface-soft);border-color:var(
 /* 缓存命中率主读数与正向增幅走语义成功墨色，修复浅色主题下 #3FE0A6 对比度不足（1.69:1）。 */
 .maint-cache-donut strong,
 .maint-cache-rate-copy .maint-cache-period-comparison[data-direction="up"]{color:var(--t-ok-ink)}
+
+@media(max-width:760px),(pointer:coarse){
+  /* 移动端禁用 fixed 背景附着，避免每帧触发全屏重绘掉帧，保持 60fps 顺滑滚动。 */
+  #homeShell{background-attachment:scroll}
+}
 
 @media(prefers-reduced-motion:reduce){
   *,*::before,*::after{scroll-behavior:auto!important}

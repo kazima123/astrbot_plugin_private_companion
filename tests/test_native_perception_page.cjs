@@ -140,6 +140,28 @@ test("news diagnostics distinguish a failed latest attempt from the last success
   page.unmount();
 });
 
+test("an incomplete Bilibili source shows where to fix the UID and pauses sync", async () => {
+  const {requests, news, page} = harness();
+  const current = status();
+  const failure = {
+    code:"news_bilibili_uid_invalid",
+    message:"请填写有效的 B 站 UID。修改位置为当前私聊窗口的「外部资讯」设置。",
+  };
+  current.news.source = {ready:false, assembled:false, kind:"bilibili", label:"B 站动态"};
+  current.news.diagnostic = {...current.news.diagnostic,
+    source:current.news.source, network_status:"configuration_error", failure};
+  requests[0].resolve({status:"ok", data:current});
+  await flush();
+
+  assert.match(news.innerHTML, /B 站动态已暂停/);
+  assert.match(news.innerHTML, /请填写有效的 B 站 UID/);
+  assert.match(news.innerHTML, /当前私聊窗口的「外部资讯」/);
+  assert.doesNotMatch(news.innerHTML, /等待后台首次同步|后台自动维护|自动重试/);
+  const unsubscribe = page.subscribe(snapshot => assert.equal(snapshot.news.failureMessage, failure.message));
+  unsubscribe();
+  page.unmount();
+});
+
 test("a failed reread clears the previous native perception snapshot", async () => {
   const {requests, environment, page} = harness();
   requests[0].resolve({status:"ok", data:status("revision-1", "Asia/Shanghai", "第一次读取")});
@@ -188,6 +210,28 @@ test("calendar controls are grouped on the time page and retain the model save c
   assert.equal("calendar_enabled" in requests[1].body.command.changes, false);
 });
 
+test("model context budgets use the current settings contract", async () => {
+  const {requests, calendar, model, page} = harness();
+  const data = status();
+  Object.assign(data.model.settings, {private_reply_before_turns:24, private_reply_before_chars:3600,
+    private_reply_after_chars:1800, growth_context_limit:8, growth_context_max_chars:10000});
+  requests[0].resolve({status:"ok", data});
+  await flush();
+  assert.match(model.innerHTML, /私聊上下文取量/);
+  assert.match(model.innerHTML, /成长材料字符数/);
+  assert.doesNotMatch(calendar.innerHTML, /私聊上下文取量/);
+
+  model.input("private_reply_before_chars", "600", "number");
+  model.input("growth_context_limit", "3", "number");
+  model.submit();
+  const command = requests[1].body.command;
+  assert.deepEqual({...command.changes}, {private_reply_before_chars:600, growth_context_limit:3});
+  const saved = {...data, model:{...data.model, settings:{...data.model.settings, ...command.changes}}};
+  requests[1].resolve({status:"ok", data:{status:saved}});
+  await flush();
+  page.unmount();
+});
+
 test("the overview subscription publishes display fields without exposing configured coordinates", async () => {
   const {requests, page} = harness();
   let snapshot = null;
@@ -223,4 +267,22 @@ test("the overview subscription publishes display fields without exposing config
   assert.doesNotMatch(JSON.stringify(snapshot), /balance_(?:low|critical)_threshold|balance_include_amount_in_message/);
   assert.doesNotMatch(JSON.stringify(snapshot), /latitude|longitude|113\.75|23\.04/);
   unsubscribe();
+});
+
+test("model budget fields render policy vs hard cap vs effective resolution and parent clamping", async () => {
+  const {requests, model, page} = harness();
+  const data = status();
+  Object.assign(data.model.settings, {
+    life_max_chars: 1200,
+    life_diary_max_chars: 4000,
+    private_reply_before_turns: 24,
+    growth_context_limit: 99,
+    open_items_context_limit: 0,
+  });
+  requests[0].resolve({status:"ok", data});
+  await flush();
+  assert.match(model.innerHTML, /你的设置 <b>99<\/b> 条[\s\S]*安全上限 <b>8<\/b> 条[\s\S]*实际生效 <b>8<\/b> 条[\s\S]*超出安全上限，已收敛/);
+  assert.match(model.innerHTML, /你的设置 <b>4000<\/b> 字[\s\S]*安全上限 <b>12000<\/b> 字[\s\S]*实际生效 <b>1200<\/b> 字[\s\S]*受生活总字符预算约束/);
+  assert.match(model.innerHTML, /你的设置 <b>0<\/b> 条[\s\S]*0 = 省略/);
+  page.unmount();
 });

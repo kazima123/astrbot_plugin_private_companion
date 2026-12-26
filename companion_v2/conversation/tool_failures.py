@@ -1,12 +1,49 @@
 """Bounded failure decisions shared by stored and native tool results."""
 
+import re
+
+
+_UPSTREAM_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_UPSTREAM_SECRET_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._~+/=-]{6,}|(?:sk|pk|pst|key|token)[_-][A-Za-z0-9._-]{8,}|"
+    r"(?:api[_-]?key|access[_-]?token|auth(?:orization)?|token|secret|password|cookie)\s*[=:]\s*[^\s,;\"'&]+)",
+    re.IGNORECASE,
+)
+_UPSTREAM_AUTH_BLOCK_RE = re.compile(
+    r"(?:\b(?:401|403|unauthorized|forbidden)\b|p_skey|qzonetoken)",
+    re.IGNORECASE,
+)
+_UPSTREAM_PREFIX_RE = re.compile(
+    r"^(?:[🚫❌⚠️⏱📭🖼💥🔥❓]+\s*)?(?:(?:NAI\s*)?(?:上游返回|上游接口返回|接口返回)?\s*(?:HTTP\s*\d{3})?\s*[:：\-—]*\s*)",
+    re.IGNORECASE,
+)
+_UPSTREAM_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]+")
+
+
+def sanitize_upstream_detail(detail, *, max_chars: int = 80) -> str:
+    """Extract a bounded, non-secret upstream refusal reason safe for model guidance."""
+    if not isinstance(detail, str) or not detail.strip():
+        return ""
+    cleaned = _UPSTREAM_CONTROL_RE.sub(" ", detail)
+    if _UPSTREAM_AUTH_BLOCK_RE.search(cleaned):
+        return ""
+    cleaned = _UPSTREAM_URL_RE.sub("", cleaned)
+    cleaned = _UPSTREAM_SECRET_RE.sub("", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    cleaned = _UPSTREAM_PREFIX_RE.sub("", cleaned).strip(" :：-—;；")
+    if not cleaned:
+        return ""
+    if len(cleaned) > max_chars:
+        return cleaned[: max(1, max_chars - 1)].rstrip() + "…"
+    return cleaned
+
 
 _INPUT_CODES = frozenset({
     "qzone_topic_required", "qzone_topic_invalid", "qzone_scene_required",
     "qzone_scene_invalid", "qzone_topic_confidence_invalid", "qzone_request_invalid",
     "qzone_image_invalid",
     "missing_edit_source", "native_reference_missing", "invalid_image_arguments",
-    "invalid_aspect_ratio",
+    "invalid_aspect_ratio", "invalid_preferred_route", "invalid_image_characters",
     "invalid_subject_mode", "invalid_image_intent",
     "invalid_prompt", "invalid_negative_prompt", "invalid_reference_ids",
     "invalid_reference_indices", "invalid_reference_roles", "invalid_mask_reference_indices",
@@ -30,6 +67,7 @@ _IMAGE_WORKFLOW_CODES = frozenset({
 _IMAGE_BACKEND_REJECTED_CODES = frozenset({
     "comfyui_rejected", "sd_webui_rejected", "native_endpoint_rejected", "native_endpoints_rejected",
 })
+IMAGE_CONTENT_POLICY_DETAIL = "content_policy_rejected"
 
 
 def retry_disposition_for(error_code, state):
@@ -58,11 +96,35 @@ def blocks_repeat(*, action, state, disposition, effectful, same_arguments, same
     return same_arguments
 
 
-def failure_guidance(error_code, state, *, action):
-    """Only static messages reach the model; provider exception text stays private."""
+def failure_guidance(error_code, state, *, action, upstream_detail=""):
+    """Only static messages and sanitized refusal reasons reach the model."""
     if state == "succeeded":
         return {}
+    if action.startswith("diagnostics.") and state == "failed":
+        if error_code in ("scope_not_granted", "authorization_denied", "core_access_required"):
+            return {
+                "reason": "当前账号缺少目标范围的操作权限。",
+                "next_step": "说明具体被拒的操作。查询配置需要该范围的读取权限，生成和确认建议还需写入权限。请有权限的账号在原角色私聊中操作。",
+            }
+        if error_code in ("diagnostic_report_expired", "diagnostic_evidence_changed",
+                          "diagnostic_report_unavailable", "repair_configuration_evidence_required"):
+            return {
+                "reason": "这次配置建议缺少有效的检查依据。",
+                "next_step": "重新检查要修改的配置字段，使用新报告的 report_id 和当前值生成建议。",
+            }
     disposition = retry_disposition_for(error_code, state)
+    clean_detail = sanitize_upstream_detail(upstream_detail) if state == "failed" else ""
+    if action == "phone.task.start" and state == "failed":
+        reason = {
+            "phone_busy": "手机已有任务或订单在处理中。",
+            "phone_checkout_pending": "当前订单正在等待单独确认，请查看原确认单。",
+            "phone_checkout_in_progress": "原订单已进入付款核对，请先等核对结果。",
+            "phone_checkout_review_required": "上一笔付款结果待核对，请先查看原订单记录。",
+            "phone_revision_unavailable": "本私聊当前没有正在执行或待修改的手机任务。",
+            "phone_continuation_unavailable": "本私聊没有可直接接续的中断任务，请重新说明目标。",
+            "phone_checkout_unavailable": "本私聊没有可接续的结账任务。",
+        }.get(error_code, "本次手机任务登记失败。")
+        return {"reason": reason, "next_step": "这次没有登记新任务。按实际原因说明，避免承诺已接续或让用户等待新回执。"}
     if action.startswith("image."):
         if error_code in ("missing_edit_source", "native_reference_missing"):
             return {
@@ -84,10 +146,30 @@ def failure_guidance(error_code, state, *, action):
                 "reason": "NAI 生图上游服务当前暂时不可用（如网关 502/503/504 故障），本次请求未生成图片。",
                 "next_step": "请如实告知用户生图服务暂时波动未出图，不要声称已生成或仍在等待确认；如用户需要可稍后重试。",
             }
-        if error_code == "nai_request_rejected":
+        if error_code == "nai_upstream_policy_blocked":
+            detail_clause = f"（上游说明：{clean_detail}）" if clean_detail else ""
             return {
-                "reason": "NAI 生图插件拒绝了本次参数或参考图模式，尚未生成图片。",
-                "next_step": "请核对当前参数与参考图设置后再试，必要时提示用户在 NAI 插件面板检查模型与参考图配置。",
+                "reason": (
+                    f"NAI 上游生图渠道当前限制了点数（Anlas）、收费参考图或生成规格{detail_clause}，"
+                    "本次请求已被上游退回，未生成图片。"
+                ),
+                "next_step": (
+                    "本轮请停止调用生图或改图工具，不要换参数自动重试。"
+                    "顺着角色平时说话的语气自然、坦诚地告诉对方：生图上游渠道眼下暂时限制了参考图或点数消耗，所以这张没能画出来；"
+                    "不要把原因归咎于本地插件、模型或参考图配置，也不要假装图片已经发出。若对方愿意，可询问是否先改试不带参考图的普通生图或稍后再看。"
+                ),
+            }
+        if error_code == "nai_request_rejected":
+            detail_clause = f"（接口返回：{clean_detail}）" if clean_detail else ""
+            return {
+                "reason": (
+                    f"NAI 生图接口拒绝了本次生成请求{detail_clause}，尚未生成图片。"
+                ),
+                "next_step": (
+                    "本轮请停止重复调用生图或改图工具。"
+                    "按角色口吻如实告诉对方这次生图请求被上游接口退回了（若有明确的参考图、分辨率或渠道限制说明，用日常话语顺口带出即可），"
+                    "不必断言是本地模型或参考图设置出错，等对方决定是否换个画法或稍后再试。"
+                ),
             }
         if error_code in _IMAGE_UNCONFIGURED_CODES:
             return {
@@ -104,10 +186,34 @@ def failure_guidance(error_code, state, *, action):
                 "reason": "生图服务当前触发限流，本次请求未执行。",
                 "next_step": "请稍后再试，或提示用户检查生图服务限流状态。",
             }
-        if error_code in _IMAGE_BACKEND_REJECTED_CODES:
+        if error_code == "comfyui_oom":
             return {
-                "reason": "生图后端拒绝了本次请求，未生成图片。",
-                "next_step": "请结合当前参数调整后再试，必要时在陪伴小屋检查生图端点配置与回执诊断。",
+                "reason": "本地 ComfyUI 显存不足（CUDA OOM），本次任务已立即终止，未生成图片。",
+                "next_step": "请告知用户本地显卡显存不足导致本次出图中断，建议降低分辨率、关闭高分辨率修复或在陪伴小屋点击释放显存后再试。",
+            }
+        if error_code == "comfyui_execution_interrupted":
+            return {
+                "reason": "本地 ComfyUI 任务在执行过程中被中断或取消，未生成图片。",
+                "next_step": "请如实告知用户本次本地出图已被中断，未生成图片；如用户需要可再次发起。",
+            }
+        if error_code == "comfyui_execution_failed":
+            return {
+                "reason": "本地 ComfyUI 工作流节点执行报错，本次任务已立即终止，未生成图片。",
+                "next_step": "请告知用户 ComfyUI 工作流执行失败，建议在陪伴小屋的生图模型页点击连通探测与回执诊断查看具体报错节点。",
+            }
+        if error_code in _IMAGE_BACKEND_REJECTED_CODES:
+            if clean_detail == IMAGE_CONTENT_POLICY_DETAIL:
+                return {
+                    "reason": "本次请求触发了当前生图路线的内容审核拦截，已被上游退回，未生成图片。",
+                    "next_step": (
+                        "本轮请停止自动重试，按角色语气自然告知对方这次画面描述或参考图触发了当前生图路线的内容审核拦截，"
+                        "可建议稍微调整画面描述，或明确指定换用其他已启用的画风/生图路线后再试；不要误报为生图后端故障。"
+                    ),
+                }
+            detail_clause = f"（接口返回：{clean_detail}）" if clean_detail else ""
+            return {
+                "reason": f"生图后端拒绝了本次请求{detail_clause}，未生成图片。",
+                "next_step": "本轮请停止自动重试，如实告知对方生图后端退回了本次请求；如需排查可在陪伴小屋查看生图端点与回执诊断。",
             }
         if disposition == "input_invalid":
             return {

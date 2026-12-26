@@ -71,13 +71,12 @@ class SinglePageTests(PageRequests, unittest.IsolatedAsyncioTestCase):
                ("memory", "state", "life", "relationships", "growth", "reply", "model", "config",
                 # V1 迁移写的是角色设置，所以它的地址也在角色这一层：
                 # 单目标是固定路径，多目标由 target_inventory 每角色各生成一份。
-                "legacy", "persona")},
+                "legacy", "persona", "soul")},
             "perception_native_api": PREFIX + "/perception-native",
             "reality_access_api": PREFIX + "/reality-access",
             "screen_access_api": PREFIX + "/screen-access",
             # QQ 空间拓展与 Reality/Screen 同层：按角色安装与授权，所以地址跟角色走。
             "qzone_extension_api": PREFIX + "/qzone-extension",
-            "game_access_api": PREFIX + "/game-access",
             "image_material_api": PREFIX + "/image-materials"}])
         self.assertNotIn("provider", json.dumps(listed))
         operator = dashboard_operator(self.controller.runtime, "admin", at=support.NOW)
@@ -442,11 +441,11 @@ class SinglePageTests(PageRequests, unittest.IsolatedAsyncioTestCase):
                     rf'src="/api/plugin/page/content/{re.escape(plugin_root.name)}/[^" ]+/assets/{asset}\?'
                 )
                 self.assertNotIn(f'src="assets/{asset}', html)
-        host_page = await service.resolve_plugin_page_file(plugin, "陪伴小屋", "workspaces/host/index.html")
-        host_html = host_page.read_text(encoding="utf-8")
-        self.assertRegex(host_html, r'<script src="app\.js(?:\?[^\"]*)?" defer></script>')
-        self.assertIn('id="topology-canvas"', host_html)
-        self.assertIn("embedded-bridge.js", host_html)
+        host_bundle = await service.resolve_plugin_page_file(plugin, "陪伴小屋", "workspace-bundles/host.js")
+        host_bundle_text = host_bundle.read_text(encoding="utf-8")
+        self.assertIn('CompanionWorkspaceBundle["host"]', host_bundle_text)
+        self.assertIn("topology-canvas", host_bundle_text)
+        self.assertIn("companion-workspace", host_bundle_text)
         content = NS(root_dir_name="astrbot_plugin_content_companion", reserved=False)
         self.assertNotIn("framework-preview-v1", [p.name for p in await service.discover_plugin_pages(content)])
 
@@ -604,7 +603,11 @@ class MultiPageTests(PageRequests, MultiFixture, unittest.IsolatedAsyncioTestCas
         screen_paths = [role["screen_access_api"] for target in private for role in target["roles"]]
         self.assertEqual(len(set(screen_paths)), 4)
         self.assertTrue(all(path in routes and path + "/configure" in routes for path in screen_paths))
+        soul_paths = [role["soul_api"] for target in private for role in target["roles"]]
+        self.assertEqual(len(set(soul_paths)), 4)
+        self.assertTrue(all(path and path + "/profile" in routes for path in soul_paths))
         group = next(target for target in targets if target["scope_kind"] == "group")
+        self.assertTrue(all(role["soul_api"] is None for role in group["roles"]))
         self.assertTrue(all(role["memory_api"] is None for role in group["roles"]))
         group_model_paths = [role["model_api"] for role in group["roles"]]
         self.assertTrue(all(path and path in routes and path + "/configure" in routes

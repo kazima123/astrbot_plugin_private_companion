@@ -57,6 +57,10 @@ class ImageOutputSettingsTests(unittest.TestCase):
         self.assertEqual(image_request_denial(
             Runtime(), private, {**DEFAULTS, "trigger_mode": "off"})[0],
             "image_requests_disabled")
+        disabled = {**DEFAULTS, "chat_image_enabled": False}
+        for context in (private, group, core_private, core_group):
+            self.assertEqual(image_request_denial(Runtime("core"), context, disabled)[0],
+                             "image_requests_disabled")
 
     def test_scene_marker_injects_the_selected_role_preset(self):
         values = dict(DEFAULTS)
@@ -98,19 +102,21 @@ class ImageOutputSettingsTests(unittest.TestCase):
 
     def test_rule_mode_only_matches_clear_image_requests(self):
         for text in ("来张自拍看看", "画一只白猫", "我想画一只猫", "可以画一张吗",
-                     "我想看看你现在的穿搭", "你的自拍呢", "把图片改成蓝色", "再来一张", "继续", "看看",
+                     "我想看看你现在的穿搭", "你的自拍呢", "把图片改成蓝色", "再来一张",
                      "额度取消了，再试试",
                      "draw a portrait", "generate an image of a cat"):
             with self.subTest(text=text):
                 self.assertTrue(is_rule_image_request(text))
-        for text in ("今天天气不错", "这张图是什么意思", "今天好看吗", ""):
+        for text in ("今天天气不错", "这张图是什么意思", "今天好看吗", "",
+                     "好啊", "可以", "帮我做一下", "继续", "看看"):
             with self.subTest(text=text):
                 self.assertFalse(is_rule_image_request(text))
         self.assertTrue(is_rule_image_request("帮我改一下", has_images=True))
         self.assertFalse(is_rule_image_request("帮我改一下"))
 
     def test_disabled_image_requests_do_not_invite_a_tool_call(self):
-        for values in ({**DEFAULTS, "trigger_mode": "off"}, {**DEFAULTS, "allow_user_requests": False}):
+        for field, value in (("trigger_mode", "off"), ("allow_user_requests", False), ("chat_image_enabled", False)):
+            values = {**DEFAULTS, field: value}
             self.assertIn("已关闭用户请求生图和改图", prompt_instruction(values))
             self.assertNotIn("场景预设", prompt_instruction(values))
 
@@ -161,12 +167,67 @@ class ImageOutputSettingsTests(unittest.TestCase):
         for kind in ("text2img", "selfie", "edit"):
             self.assertEqual(values[kind + "_negative_prompt"], DEFAULTS[kind + "_negative_prompt"])
 
+    def test_enrichment_configuration_requires_a_provider_and_bounded_budget(self):
+        temporary = TemporaryDirectory(prefix="image-enrichment-config-")
+        self.addCleanup(temporary.cleanup)
+        installation = "image-enrichment-config"
+        runtime = StorageRuntime.open(data_root=Path(temporary.name) / "v2", installation_id=installation)
+        self.addCleanup(runtime.close)
+        role = SubjectRef(installation, SubjectKind.BOT, "role-a")
+        target = ConfigTarget(installation, ConfigLayer.ROLE, role, bot_id="bot-a")
+        owner, fields = ImageOutputConfigurationOwner(runtime), configuration_fields()
+        for changes in ({"enrichment_enabled": True}, {"enrichment_provider_id": 42},
+                        {"enrichment_timeout_seconds": 0}, {"enrichment_timeout_seconds": 121},
+                        {"enrichment_max_tokens": 255}, {"enrichment_max_tokens": 4097}):
+            with self.subTest(changes=changes), self.assertRaises(TaskError):
+                owner.write(target, fields, reset=(), expected_revision=0,
+                    observed_at=datetime(2026, 10, 31, tzinfo=timezone.utc),
+                    changes={GROUP + "." + key: value for key, value in changes.items()})
+        owner.write(target, fields, reset=(), expected_revision=0,
+            observed_at=datetime(2026, 10, 31, tzinfo=timezone.utc), changes={
+                GROUP + ".enrichment_enabled": True, GROUP + ".enrichment_provider_id": "planner",
+                GROUP + ".enrichment_timeout_seconds": 30, GROUP + ".enrichment_max_tokens": 1024})
+        values = effective_settings(runtime, NS(scope=NS(installation_id=installation, bot_id="bot-a"),
+                                               role_binding=NS(role=role)))
+        self.assertTrue(values["enrichment_enabled"])
+        self.assertEqual(values["enrichment_provider_id"], "planner")
+        self.assertEqual(values["enrichment_max_tokens"], 1024)
+
     def test_scene_presets_reject_duplicate_and_unbounded_values(self):
         duplicate = '[{"id":"home","name":"居家","prompt":"room"},{"id":"home","name":"卧室","prompt":"bedroom"}]'
         with self.assertRaises(TaskError):
             parse_scene_presets(duplicate)
         with self.assertRaises(TaskError):
             parse_scene_presets("[] " + " " * 4000)
+
+    def test_fixed_prompt_guide_mode_skips_hard_prefix_and_surfaces_tool_reference(self):
+        from astrbot_host.core_reply_image_prompt import core_image_tool_contract
+
+        base_values = {
+            **DEFAULTS,
+            "style": "custom",
+            "text2img_fixed_prompt": "twintails, parted bangs, forehead",
+            "selfie_fixed_prompt": "twintails, selfie framing",
+            "text2img_negative_prompt": "blunt bangs, hime cut",
+        }
+        prepended = apply_prompts({"prompt": "1girl, from behind"}, "image.generate", base_values)
+        self.assertIn("forehead", prepended["prompt"])
+
+        guided_values = {**base_values, "fixed_prompt_mode": "guide"}
+        without_tool = apply_prompts({"prompt": "1girl, from behind"}, "image.generate", guided_values)
+        self.assertEqual(without_tool["prompt"], prepended["prompt"])
+        guided = apply_prompts({"prompt": "1girl, from behind"}, "image.generate", guided_values,
+                               fixed_prompt_guided=True)
+        self.assertEqual(guided["prompt"], "1girl, from behind")
+
+        _, params = core_image_tool_contract(
+            "image.generate",
+            "",
+            {"properties": {"prompt": {"type": "string"}, "negative_prompt": {"type": "string"}}},
+            image_values=guided_values,
+        )
+        self.assertIn("twintails, parted bangs, forehead", params["properties"]["prompt"]["description"])
+        self.assertIn("blunt bangs, hime cut", params["properties"]["negative_prompt"]["description"])
 
 
 if __name__ == "__main__":

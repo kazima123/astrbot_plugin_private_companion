@@ -18,7 +18,7 @@ from typing import Awaitable, Callable, Mapping
 from companion_v2.foundation.outcome import Outcome
 
 from .models import Lane, QUEUED, TaskClaim, TaskDeferred, TaskError, TaskRecord, TaskResult, require
-from .service import TaskSupervisor
+from .service import INPUT_CHANGE_REASONS, TaskSupervisor
 
 
 logger = getLogger(__name__)
@@ -38,6 +38,12 @@ _SAFE_ERROR_DETAIL_KEYS = (
     "upstream_error_type",
     "hint",
 )
+
+
+def _validation_stop_reason(code: str) -> str:
+    if code in INPUT_CHANGE_REASONS:
+        return code
+    return "timeout" if code == "task_attempt_expired" else "permission_changed"
 
 
 def _safe_error_detail_suffix(error: BaseException) -> str:
@@ -192,6 +198,12 @@ class _TaskRunner:
                                         label, task.task_id, task.spec.kind, code, error.retry_at.isoformat())
                             return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")),
                                                              code, error.retry_at))
+                        if code in _EXPECTED_DEFERRAL_CODES:
+                            logger.info("[CompanionV2] 后台任务因前台活跃让路暂缓 task=%s kind=%s code=%s",
+                                        task.task_id, task.spec.kind, code)
+                            logger.debug("[CompanionV2][开发者追踪] 后台任务让路细节 task=%s kind=%s code=%s",
+                                         task.task_id, task.spec.kind, code, exc_info=True)
+                            return Outcome.success(RunResult(require(self._stopped(claim, "worker_error")), code))
                         detail_suffix = _safe_error_detail_suffix(error)
                         logger.error("[CompanionV2] 后台任务执行失败 task=%s kind=%s code=%s error_type=%s%s",
                                      task.task_id, task.spec.kind, code, type(error).__name__, detail_suffix)
@@ -203,13 +215,13 @@ class _TaskRunner:
                                                          "worker_result_invalid"))
                     finished = self.supervisor.finish(claim, result, execution_ms=(perf_counter() - started) * 1000)
                     if finished.failure:
-                        reason = "timeout" if finished.failure.code == "task_attempt_expired" else "permission_changed"
+                        reason = _validation_stop_reason(finished.failure.code)
                         return Outcome.success(RunResult(require(self._stopped(claim, reason))))
                     return Outcome.success(RunResult(finished.unwrap()))
                 valid = self.supervisor.validate(claim)
                 if valid.failure:
-                    reason = ("cancelled" if valid.failure.code == "task_cancellation_requested" else
-                              "timeout" if valid.failure.code == "task_attempt_expired" else "permission_changed")
+                    reason = ("cancelled" if valid.failure.code == "task_cancellation_requested"
+                              else _validation_stop_reason(valid.failure.code))
                     return Outcome.success(RunResult(require(await self._abort(claim, worker, reason))))
         except asyncio.CancelledError:
             if claim is not None and worker is not None:
@@ -260,6 +272,7 @@ class LocalTaskRunner(_TaskRunner):
 
 DEFAULT_FOREGROUND_CHECK_INTERVAL = 0.05
 DEFAULT_BACKGROUND_CHECK_INTERVAL = 0.5
+_EXPECTED_DEFERRAL_CODES = frozenset({"state_foreground_active"})
 
 
 def _default_exact_check_interval(supervisor: TaskSupervisor, kinds: frozenset[str]) -> float:

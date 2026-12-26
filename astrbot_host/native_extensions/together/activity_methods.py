@@ -1,5 +1,6 @@
 """V2 together activity services."""
 from __future__ import annotations
+from companion_v2.conversation.text_processing import strip_legacy_room_label
 from .common import *
 from .native_context import existing_host_conversation
 from .native_transcripts import delivered_output
@@ -329,7 +330,8 @@ class TogetherActivityMethods:
                 if value:
                     parts.append(value)
             content = '\n'.join(parts)
-        return (role, str(content or '').strip())
+        text = str(content or '').strip()
+        return (role, strip_legacy_room_label(text) if role == 'assistant' else text)
 
     async def _resolve_astrbot_conversation(self, room: RoomSession, *, create: bool=True) -> tuple[Any, str, str]:
         if room.native_v2 is not None:
@@ -381,7 +383,7 @@ class TogetherActivityMethods:
             try:
                 manager, unified_origin, conversation_id = await self._resolve_astrbot_conversation(room)
                 add_pair = getattr(manager, 'add_message_pair', None) if manager is not None else None
-                if not unified_origin or not conversation_id or (not callable(add_pair)):
+                if not unified_origin or not conversation_id:
                     logger.debug('[TogetherCompanion] 当前 AstrBot 版本不支持房间对话记录同步')
                     return False
                 recorded_user_text = str(user_text or '').strip()
@@ -399,19 +401,22 @@ class TogetherActivityMethods:
                         'work': '【屏幕协作画面上下文】本轮回答结合了已授权的桌面协作画面摘要。',
                     }.get(room.mode, '【视频通话视觉上下文】本轮回答结合了用户主动开启的实时镜头画面。')
                     recorded_user_text = f'{fallback_label}\n用户：{recorded_user_text}' if recorded_user_text else fallback_label
-                if room.native_v2 is not None:
+                if room.native_v2 is not None and recorded_user_text:
                     label = f'【一起房间 · {self._room_activity_label(room)}】\n'
-                    recorded_user_text = label + recorded_user_text if recorded_user_text else ''
-                    bot_text = label + str(bot_text or '').strip()
+                    recorded_user_text = label + recorded_user_text
+                assistant_message = {'role': 'assistant', 'content': str(bot_text or '').strip()}
                 if room.native_v2 is not None and not recorded_user_text:
                     conversation = await manager.get_conversation(unified_origin, conversation_id, create_if_not_exists=False)
                     if conversation is None:
                         return False
                     history = self._conversation_history_items(conversation)
                     await manager.update_conversation(unified_origin, conversation_id,
-                        history=[*history, {'role': 'assistant', 'content': str(bot_text or '').strip()}])
+                        history=[*history, assistant_message])
                 else:
-                    await add_pair(conversation_id, {'role': 'user', 'content': recorded_user_text}, {'role': 'assistant', 'content': str(bot_text or '').strip()})
+                    if not callable(add_pair):
+                        logger.debug('[TogetherCompanion] 当前 AstrBot 版本不支持成对房间对话记录同步')
+                        return False
+                    await add_pair(conversation_id, {'role': 'user', 'content': recorded_user_text}, assistant_message)
                 logger.info('[TogetherCompanion] 已同步 AstrBot 对话记录: room=%s conversation=%s user=%s', room.room_id[:10], conversation_id[:10], room.user_id)
                 return True
             except asyncio.CancelledError:
@@ -860,6 +865,27 @@ class TogetherActivityMethods:
                 expected_revision=expected_rev,
             )
             room.shared_experience_revision = saved_rev
+            try:
+                from companion_v2.references.service import owner_key as role_owner_key
+                from companion_v2.role_work.shared_activity_seed import (
+                    build_together_diary_seed, local_date_for, record_shared_activity_diary_seed,
+                )
+                application, context = resolved
+                seed = build_together_diary_seed(
+                    owner_key=role_owner_key(context),
+                    scope_key=context.key,
+                    room_id=room.room_id,
+                    mode=room.mode,
+                    title=title,
+                    summary=summary,
+                    chapter_or_progress=short_topic,
+                    local_date=local_date_for(now, application=application, context=context),
+                    observed_at=now,
+                    epoch=epoch,
+                )
+                await asyncio.to_thread(record_shared_activity_diary_seed, application.runtime, seed)
+            except Exception:
+                logger.debug('[TogetherCompanion] 共同经历日记种子写入跳过', exc_info=True)
         await self._push_external_shared_experience(resolved, room, summary=summary, now=now, epoch=epoch)
         room.shared_experience_last_fingerprint = fingerprint
         room.shared_experience_epoch = epoch
@@ -951,16 +977,17 @@ class TogetherActivityMethods:
             if not isinstance(data, dict):
                 continue
             utterance = _single_line(data.get('utterance'), 500)
+            spoken_utterance = _single_line(data.get('spoken_utterance'), 600)
             speak_value = data.get('speak', False)
             speak = speak_value.strip().lower() in {'true', '1', 'yes', 'speak', '开口', '是'} if isinstance(speak_value, str) else bool(speak_value)
             action = 'hangup' if str(data.get('action') or '').strip().lower() == 'hangup' else 'continue'
             if not speak or not utterance:
-                return {'speak': False, 'utterance': '', 'action': 'continue'}
-            return {'speak': True, 'utterance': utterance, 'action': action}
-        return {'speak': False, 'utterance': '', 'action': 'continue'}
+                return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
+            return {'speak': True, 'utterance': utterance, 'spoken_utterance': spoken_utterance, 'action': action}
+        return {'speak': False, 'utterance': '', 'spoken_utterance': '', 'action': 'continue'}
 
     def _extract_call_action(self, room: RoomSession, value: Any) -> tuple[str, str]:
-        text = self._clean_model_text(value)
+        text = self._clean_model_text(value, preserve_voice=room.mode == 'call')
         marker = re.search('\\s*<together-call\\s+action="hangup"\\s+token="([A-Za-z0-9_-]{16,64})"\\s*/>\\s*$', text, flags=re.IGNORECASE)
         supplied_token = marker.group(1) if marker is not None else ''
         visible_source = text[:marker.start()] if marker is not None else text
@@ -970,8 +997,8 @@ class TogetherActivityMethods:
         valid = bool(marker is not None and visible and getattr(self, 'model_hangup_enabled', True) and room.call_active and secrets.compare_digest(supplied_token, room.call_action_token))
         return (visible, 'hangup' if valid else '')
 
-    def _extract_work_state(self, value: Any) -> tuple[str, dict[str, Any]]:
-        text = self._clean_model_text(value)
+    def _extract_work_state(self, value: Any, *, preserve_voice: bool=False) -> tuple[str, dict[str, Any]]:
+        text = self._clean_model_text(value, preserve_voice=preserve_voice)
         marker = re.search('<together-work-state\\b[^>]*>\\s*(\\{.*?\\})\\s*</together-work-state\\s*>', text, flags=re.IGNORECASE | re.DOTALL)
         state: dict[str, Any] = {}
         if marker is not None:
@@ -1017,21 +1044,29 @@ class TogetherActivityMethods:
                 await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
             return False
         voice_policy = await asyncio.to_thread(self._companion_voice_policy, room)
-        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy)
+        target_lang = self._effective_room_tts_language(room, policy=voice_policy)
+        source_speech = spoken
+        spoken = await self._prepare_call_spoken_text(room, spoken, target_lang=target_lang, policy=voice_policy)
+        translated_speech = spoken != source_speech
+        provider = self._room_tts_provider(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         # Native V2 Together owns provider selection and browser fallback.
         # Speech is kept inside this extension; no external voice facade is
         # consulted on the reply path.
-        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy)
+        voice_config = self._room_voice_config(room, spoken_text=spoken, policy=voice_policy, target_language=target_lang)
         browser_language = self._companion_tts_browser_language(voice_config)
         timeout_seconds = room.native_v2.tts_timeout_seconds if room.native_v2 is not None else _clamp_int(getattr(self, 'tts_timeout_seconds', 60), 60, 15, 180)
         if provider is None:
             await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
             return bool(action)
         synthesis_started_at = time.perf_counter()
-        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, 'llm_direct' if direct_model_speech else 'plain_reply', len(spoken), len(visible_text), timeout_seconds)
+        text_source = 'llm_direct' if direct_model_speech else 'translated' if translated_speech else 'plain_reply'
+        logger.info('[TogetherCompanion] TTS 开始: room=%s mode=%s provider=%s language=%s target=%s text_source=%s spoken_chars=%s visible_chars=%s timeout=%ss', room.room_id[:10], room.mode, self._provider_label(provider), browser_language, target_lang or 'auto', text_source, len(spoken), len(visible_text), timeout_seconds)
         await send({'type': 'status', 'state': 'speaking', 'text': '正在说话'})
+        tts_temp_path: Path | None = None
         try:
             audio_path = await asyncio.wait_for(provider.get_audio(spoken), timeout=timeout_seconds)
+            if audio_path:
+                tts_temp_path = Path(str(audio_path))
             if room.mode == 'watch' and (not room.watch_tts_enabled):
                 if visible_text:
                     await send({'type': 'bot_text', 'text': visible_text, 'source': display_source})
@@ -1074,15 +1109,46 @@ class TogetherActivityMethods:
             else:
                 await send(with_action({'type': 'tts_fallback', 'text': spoken, 'language': browser_language, 'display_text': visible_text, 'source': display_source}))
                 return bool(action)
+        finally:
+            if tts_temp_path is not None:
+                await self._cleanup_managed_tts_audio(tts_temp_path)
+
+    async def _cleanup_managed_tts_audio(self, path: Path | None) -> None:
+        """Delete a disposable TTS audio file only when it lives inside managed temp dirs."""
+        if path is None:
+            return
+        from ...subprocess_kit import unlink_win_safe
+
+        def _remove_if_managed() -> None:
+            try:
+                resolved = path.resolve(strict=True)
+            except OSError:
+                return
+            if not resolved.is_file():
+                return
+            managed_roots: list[Path] = []
+            temp_dir = getattr(self, 'temp_dir', None)
+            if temp_dir is not None:
+                try:
+                    managed_roots.append(Path(temp_dir).resolve())
+                except OSError:
+                    pass
+            try:
+                from astrbot.core.utils.astrbot_path import get_astrbot_temp_path
+                managed_roots.append(Path(get_astrbot_temp_path()).resolve())
+            except Exception:
+                pass
+            if any(resolved.is_relative_to(root) for root in managed_roots):
+                unlink_win_safe(resolved)
+
+        await asyncio.to_thread(_remove_if_managed)
 
     def _ffmpeg_path(self) -> Path | None:
-        executable = shutil.which('ffmpeg')
-        if executable:
-            return Path(executable)
-        filename = 'ffmpeg.exe' if __import__('os').name == 'nt' else 'ffmpeg'
-        candidates = [Path(get_astrbot_data_path()) / 'tools' / 'bin' / filename,
-                      self.data_dir.parent / 'screen' / 'bin' / filename]
-        return next((path for path in candidates if path.is_file()), None)
+        from ...subprocess_kit import resolve_media_binary
+
+        extra = [self.data_dir.parent / 'screen' / 'bin'] if getattr(self, 'data_dir', None) is not None else []
+        resolved = resolve_media_binary('ffmpeg', extra_dirs=extra)
+        return Path(resolved) if resolved else None
 
     @staticmethod
     def _normalize_frame_data_url(value: Any) -> str:

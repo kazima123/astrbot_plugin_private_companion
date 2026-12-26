@@ -15,7 +15,7 @@ from companion_v2.model_gateway.routing import configuration_fields
 from companion_v2.proactive.persona_judge import DRAFT_PURPOSE, EXPRESSION_REVIEW_INSTRUCTION
 from companion_v2.proactive.service import persona_judge_profile
 from companion_v2.role_work.journal.models import JournalKind
-from companion_v2.role_work.journal.prompts import INLINE_DERIVATIVES_FORMAT
+from companion_v2.role_work.journal.prompts import INLINE_DERIVATIVES_CONTRACT, INLINE_DERIVATIVES_FORMAT
 from companion_v2.role_work.models import RoleActivity, RoleActivityState
 from tests.contact_schedule_support import ContactScheduleFixture
 from tests.test_management_access import ROLE, SCOPE
@@ -98,7 +98,7 @@ class ProactiveJudgeConsolidationTests(ContactScheduleFixture, unittest.Isolated
         self.assertEqual([msg.text for msg in self.sent], ["今天天气不错，顺路买了一杯热茶。"])
         self.assertEqual(len(judge_envelopes), 1)
         judge_req = judge_envelopes[0].original
-        self.assertIn(EXPRESSION_REVIEW_INSTRUCTION, judge_req.instruction)
+        self.assertIn(EXPRESSION_REVIEW_INSTRUCTION, judge_req.user_instruction)
         rule_materials = [m for m in judge_req.context.materials if m.purpose == "expression_style_rule"]
         self.assertEqual(len(rule_materials), 1)
         self.assertIn("不要机械复述用户原话", rule_materials[0].payload)
@@ -243,12 +243,17 @@ class JournalInlineDerivativesConsolidationTests(LifeFixture, unittest.IsolatedA
             return await self.model(envelope)
 
         self.model_behavior = model
-        result = await self.manager.life.diary(local_date="2026-09-21")
+        guidance = "先写日记正文留住的一个具体念头。"
+        with patch.object(self.app.journal_writer.system_prompts, "overrides",
+                          return_value={"journal_derivatives": guidance}):
+            result = await self.manager.life.diary(local_date="2026-09-21")
         self.assertTrue(result.is_success, result)
         self.assertEqual(result.unwrap().state, "written")
 
         self.assertEqual(formats_called, ["journal"])
-        self.assertIn(INLINE_DERIVATIVES_FORMAT, journal_instructions[0])
+        self.assertIn(INLINE_DERIVATIVES_CONTRACT, journal_instructions[0])
+        self.assertNotIn("摘要保留“写到/读到/想到/梦见”等限定", journal_instructions[0])
+        self.assertIn(guidance, journal_instructions[0])
         target = self.app.journal_triggers.target(self.task_context, JournalKind.DIARY, "2026-09-21", "Asia/Shanghai")
         entry = self.app.role_journal.get(target.key)
         self.assertEqual(entry.draft.body, "傍晚散步时吹了会儿风，记下一个安静的小念头。")

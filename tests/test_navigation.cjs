@@ -7,7 +7,7 @@ const vm = require("node:vm");
 
 const page = name => fs.readFileSync(path.join(__dirname, "../pages/陪伴小屋", name), "utf8");
 
-function harness() {
+function harness({withReplyPage = false} = {}) {
   const location = {hash: ""}, writes = [], renders = [], scrolls = [], anchors = new Map(), targets = new Map();
   const manifest = {extensions: [], providers: []};
   const history = Object.fromEntries(["pushState", "replaceState"].map(method => [method,
@@ -19,6 +19,17 @@ function harness() {
     const match = this.innerHTML.match(/<div data-native-extension-host="([^"]+)"/);
     return match ? {dataset: {nativeExtensionHost: match[1]}} : null;
   }};
+  const panel = {innerHTML: "", hidden: false, scrollIntoView() {},
+    querySelector(selector) {
+      if (selector !== "[data-extension-page] [data-native-extension-host]") return null;
+      return dialogContent.querySelector.call(this, "[data-native-extension-host]");
+    },
+    querySelectorAll(selector) {
+      const host = this.querySelector(selector);
+      return host ? [host] : [];
+    },
+  };
+  targets.set("#shellPanel", panel);
   const outputTab = {dataset: {outputTab: "creation"}, attributes: {}, tabIndex: -1,
     setAttribute(name, value) {this.attributes[name] = value;}, focus() {this.focused = true;}};
   const outputPanel = {hidden: true};
@@ -51,6 +62,7 @@ function harness() {
     localStorage: {getItem: () => null}});
   vm.runInContext(page("shell.js"), context);
   vm.runInContext(page("page-guards.js"), context);
+  if (withReplyPage) vm.runInContext(page("reply-page.js"), context);
   // Run the navigation and render functions without starting the live page or SDK.
   const source = page("app.js");
   vm.runInContext(source.slice(0, source.indexOf("document.addEventListener('click'")), context);
@@ -58,10 +70,18 @@ function harness() {
   vm.runInContext(`render=()=>{
     if(route==='manage')window.CompanionShell.selectSection(manageTab);
     renders.push(currentNavigationHref());
-  };renderShell=()=>renders.push(currentNavigationHref());`, context);
+  };renderShell=()=>{
+    renders.push(currentNavigationHref());
+    if (window.CompanionShell.view === "extension") {
+      const panel = $("#shellPanel");
+      unmountInlineExtensionPanels(panel);
+      panel.innerHTML = renderViewPanel("extension");
+      mountInlineExtensionPanel(panel);
+    }
+  };`, context);
   const run = code => vm.runInContext(code, context);
   return {window, manifest, writes, renders, scrolls, dialog, dialogContent, outputTab, outputPanel,
-    nativeMounts, nativeUnmounts, run,
+    nativeMounts, nativeUnmounts, panel, run,
     target(selector, target) {targets.set(selector, target);},
     visit(hash) {location.hash = hash; return run("syncFromHash()");},
     anchor(id) {
@@ -213,6 +233,17 @@ test("task prompts stay inside maintenance while direct links select the interna
   assert.equal(h.window.location.hash, "#manage/maintenance");
 });
 
+test("simple private view keeps private shortcuts and folds group navigation", () => {
+  const h = harness();
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="identity-groups"/);
+  h.run("product.viewMode = () => 'simple_private'");
+  assert.doesNotMatch(h.run("navigationMarkup()"), /data-nav-tab="(?:identity-groups|decision|phone)"/);
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="appearance"/);
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="expression"/);
+  h.run("product.viewMode = () => 'full'");
+  assert.match(h.run("navigationMarkup()"), /data-nav-tab="identity-groups"/);
+});
+
 test("maintenance subpage changes keep direct links and browser history", () => {
   const h = harness();
   h.run("navigate('manage','maintenance')");
@@ -275,7 +306,7 @@ test("settings jumps render the current single-page owner route", () => {
 });
 
 test("understanding configuration search opens the host-owned forward limits", () => {
-  const h = harness();
+  const h = harness({withReplyPage: true});
   const location = h.run("configSearchLocation({group:'forward_intake'})");
   assert.equal(location.next, "manage");
   assert.equal(location.tab, "understanding");
@@ -291,8 +322,8 @@ test("understanding configuration search opens the host-owned forward limits", (
 });
 
 test("decision search locations open the tempo and safety tabs that own the field", () => {
-  const h = harness();
-  for (const section of ["group_continuation", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"]) {
+  const h = harness({withReplyPage: true});
+  for (const section of ["group_continuation", "group_debounce", "private_debounce", "wakeup_cold_group", "wakeup_fatigue"]) {
     const location = h.run(`replySearchLocation({section:'${section}'})`);
     assert.equal(location.tab, "decision");
     assert.equal(location.decisionView, "tempo");
@@ -651,23 +682,23 @@ test("home calendar action opens the calendar furniture with planning expanded",
 
 test("native companion furniture opens its real workbench or settings surface", () => {
   const h = harness();
-  const ids = ["content", "image", "screen", "reality", "together", "game", "live"];
+  const ids = ["content", "image", "screen", "reality", "together", "live"];
   h.manifest.extensions = ids.map(id => ({capability_id:id, label:`${id} label`, reason:`${id} ready`,
     owner:"companion_v2", extension_id:id, assembled:true, desired_state:"active",
     integration_state:"connected", installed_revision:1}));
 
   const destinations = JSON.parse(h.run("JSON.stringify(directory.filter(item=>item.cap).map(({id,detail})=>[id,detail]))"));
   assert.deepEqual(destinations, [["content", "books"], ["image", "cap-image"], ["together", "cap-together"],
-    ["game", "cap-game"], ["screen", "cap-screen"], ["reality", "cap-reality"], ["live", "cap-live"],
+    ["game-companion", "cap-game_companion"], ["screen", "cap-screen"], ["reality", "cap-reality"], ["live", "cap-live"],
     ["video-vision", "cap-video_vision"]]);
 
   /* 创作书架和其他家具走同一条路：先给真实的装配状态与作品库入口。未装配时
      直接跳产出页只剩一张静态卡片，用户再也找不到装配按钮。 */
   h.dialog.classList = {add() {}, remove() {}};
   h.run("showDetail('books')");
-  assert.equal(h.dialog.open, true, "Content's bookshelf entry opens its real assembly state");
-  assert.match(h.dialogContent.innerHTML, /创作书架/);
-  assert.match(h.dialogContent.innerHTML,
+  assert.equal(h.window.CompanionShell.view, "extension");
+  assert.match(h.panel.innerHTML, /创作书架/);
+  assert.match(h.panel.innerHTML,
     /data-go="manage" data-manage="output" data-output-target="creation"/,
     "the shelf entry still points at the creation workspace");
   h.run("activateOutputTab('creation')");
@@ -677,27 +708,29 @@ test("native companion furniture opens its real workbench or settings surface", 
 
   for (const id of ids) {
     h.run(`showDetail('cap-${id}')`);
-    assert.equal(h.dialog.open, true, `${id} opens its capability detail`);
+    assert.equal(h.window.CompanionShell.view, "extension");
+    assert.match(h.panel.innerHTML, new RegExp(`data-extension-page="${id}"`));
     if (id === "image") {
-      assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
-      assert.match(h.dialogContent.innerHTML, /data-output-target="visual"/);
-      assert.match(h.dialogContent.innerHTML, /data-output-target="materials"/);
+      assert.match(h.panel.innerHTML, /V2 内置能力/);
+      const tabs = [...h.panel.innerHTML.matchAll(/data-output-target="([^"]+)"/g)].map(match => match[1]);
+      assert.deepEqual(tabs, ["visual", "capabilities", "gallery", "materials"]);
     } else if (id === "screen") {
-      assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
-      assert.match(h.dialogContent.innerHTML, /data-perception-tab-target="config-screen"/);
-    } else if (["reality", "together", "game", "live"].includes(id)) {
-      assert.match(h.dialogContent.innerHTML, new RegExp(`data-native-extension-host="${id}"`));
+      assert.match(h.panel.innerHTML, /V2 内置能力/);
+      assert.match(h.panel.innerHTML, /data-perception-tab-target="config-screen:perception-detail-device-access"/);
+      assert.match(h.panel.innerHTML, /data-perception-tab-target="config-screen:perception-detail-screen"/);
+    } else if (["reality", "together", "live"].includes(id)) {
+      assert.match(h.panel.innerHTML, new RegExp(`data-native-extension-host="${id}"`));
       assert.equal(h.nativeMounts.at(-1), id, `${id} mounts its settings panel`);
-    } else assert.match(h.dialogContent.innerHTML, /V2 内置能力/);
+    } else assert.match(h.panel.innerHTML, /V2 内置能力/);
   }
-  assert.deepEqual(h.nativeMounts, ["reality", "together", "game", "live"]);
-  assert.deepEqual(h.nativeUnmounts, ["reality", "together", "game"]);
+  assert.deepEqual(h.nativeMounts, ["reality", "together", "live"]);
+  assert.deepEqual(h.nativeUnmounts, ["reality", "together"]);
 });
 
 test("furniture directory filters, search and attention counts use the same records", () => {
   const h = harness();
   const labels = {content: "创作与 QQ 空间", image: "生图与相册", together: "共处与实时活动",
-    game: "共同游玩", screen: "屏幕陪伴", reality: "现实触及", live: "直播与表演"};
+    screen: "屏幕陪伴", reality: "现实触及", live: "直播与表演"};
   h.manifest.extensions = Object.entries(labels).map(([capability_id, label]) => ({capability_id,
     label, owner: "companion_v2", assembled: true, desired_state: "active", integration_state: "connected"}));
   h.manifest.providers = [{capability_id: "image", label: "旧版图像插件", integration_state: "missing"}];
@@ -705,28 +738,26 @@ test("furniture directory filters, search and attention counts use the same reco
   const ids = () => Array.from(h.run("filteredFurniture().map(item=>item.id)"));
   h.run("furnitureFilter='extensions'");
   assert.deepEqual(ids(),
-    ["content", "image", "together", "game", "screen", "reality", "live", "video-vision"]);
+    ["content", "image", "together", "game-companion", "screen", "reality", "live", "video-vision"]);
   h.run("furnitureFilter='base'");
   assert.equal(ids().length, 7);
   h.run("furnitureFilter='all';furnitureQuery='生图与相册'");
   assert.deepEqual(ids(), ["image"]);
   h.run("furnitureQuery='';furnitureFilter='attention';state.modules.image='removed'");
-  /* 外部提供方没有自报 connected 就留在待检查：这份夹具里没有它的状态记录，
-     所以「观影机」和其余没连上的能力走同一个判据，不额外开后门。 */
-  assert.deepEqual(ids(), ["video-vision"], "native service state owns availability despite an old local furniture flag or missing external plugin");
+  /* 外部提供方没有自报 connected 就留在待检查：这份夹具里没有它们的状态记录，
+     所以外部扩展和其余没连上的能力走同一个判据，不额外开后门。 */
+  assert.deepEqual(ids(), ["game-companion", "video-vision"], "native service state owns availability despite an old local furniture flag or missing external plugin");
   Object.assign(extension("together"), {desired_state: "paused", integration_state: "stopped"});
-  Object.assign(extension("game"), {desired_state: "discarded", assembled: false, integration_state: "unassembled"});
   Object.assign(extension("screen"), {integration_state: "degraded"});
   Object.assign(extension("live"), {desired_state: "paused", integration_state: "stopped"});
-  assert.deepEqual(ids(), ["together", "game", "screen", "live", "video-vision"]);
+  assert.deepEqual(ids(), ["together", "game-companion", "screen", "live", "video-vision"]);
   assert.equal(h.run("capabilityStatus('image')[0]"), "已装配");
   assert.equal(h.run("capabilityStatus('together')[0]"), "已暂停");
-  assert.equal(h.run("capabilityStatus('game')[0]"), "未装配");
   const html = h.run("renderDirectory()");
   assert.match(html, /data-furniture-filter="attention"[^>]*>待检查<span>5<\/span>/);
   assert.match(html, /显示 5 \/ 15 件/);
   Object.assign(extension("together"), {desired_state: "active", integration_state: "connected"});
-  assert.deepEqual(ids(), ["game", "screen", "live", "video-vision"]);
+  assert.deepEqual(ids(), ["game-companion", "screen", "live", "video-vision"]);
   assert.match(h.run("renderDirectory()"), /待检查<span>4<\/span>/);
   h.run("furnitureQuery='不存在的家具'");
   assert.match(h.run("renderDirectory()"), /没有符合条件的家具/);
@@ -750,8 +781,109 @@ test("the video understanding card opens its external provider detail", () => {
   assert.match(row, /观影机[\s\S]{0,200}?可选外部视频扩展；本插件已原生理解视频/);
   assert.doesNotMatch(row, /undefined/, "卡片被消费的字段必须都有值");
   h.run("openFurniture('video-vision')");
-  assert.equal(h.dialog.open, true, "the card opens a detail dialog");
-  assert.match(h.dialogContent.innerHTML, /video_vision capability status/,
-    "the dialog comes from providerDetail(), not the 这件事在别处 fallback");
+  assert.equal(h.window.CompanionShell.view, "extension");
+  assert.match(h.panel.innerHTML, /data-extension-page="video_vision"/);
+  assert.match(h.panel.innerHTML, /video_vision capability status/);
   assert.deepEqual(h.nativeMounts, [], "an external provider mounts no native settings panel");
+});
+
+test("life/state never falls back to broken archive subtab and in-place decision subtab switch respects dirty guard", async () => {
+  const h = harness();
+  const openedFeatures = [];
+  h.window.CompanionStatePage = {openFeature: feature => openedFeatures.push(feature)};
+
+  // 1) life/state without subtab resolves to empty subtab (never 'archive')
+  const stateDest = JSON.parse(h.run("JSON.stringify(navigationDestination('life','state',''))"));
+  assert.deepEqual(stateDest, {next: "life", tab: "state", subtab: ""});
+  const patrolDest = JSON.parse(h.run("JSON.stringify(navigationDestination('life','state','patrol'))"));
+  assert.deepEqual(patrolDest, {next: "life", tab: "state", subtab: "patrol"});
+  const diaryDest = JSON.parse(h.run("JSON.stringify(navigationDestination('life','diary',''))"));
+  assert.deepEqual(diaryDest, {next: "life", tab: "diary", subtab: "archive"});
+
+  h.window.navigate("life", "state", "");
+  assert.deepEqual(openedFeatures, [], "life/state with empty subtab must not call openFeature('archive')");
+  h.window.navigate("life", "state", "patrol");
+  assert.deepEqual(openedFeatures, ["patrol"]);
+
+  // 2) in-place decision subtab switch (laya -> tempo) respects dirty guard confirmation
+  const decisionViews = [];
+  let activeDecisionView = "laya";
+  h.target("#decisionWorkspace", {});
+  h.window.CompanionDecisionPage = {
+    currentView: () => activeDecisionView,
+    setView: v => { activeDecisionView = v; decisionViews.push(v); },
+  };
+  h.window.navigate("manage", "decision", "laya");
+  assert.equal(activeDecisionView, "laya");
+
+  let dirty = true;
+  const confirmCalls = [];
+  let confirmAnswer = false;
+  h.window.CompanionPageGuards.register("laya-control-center", "Laya 决策控制中心", () => dirty, {
+    fields: () => ["private_debounce_semantic_mode"],
+    discard: () => { dirty = false; return true; },
+  });
+  h.window.CompanionConfirm = async options => {
+    confirmCalls.push(options);
+    if (confirmAnswer) await options.onConfirm();
+    return confirmAnswer;
+  };
+
+  // Cancel blocks leaving laya -> tempo
+  const canceled = await h.window.navigate("manage", "decision", "tempo");
+  assert.equal(canceled, false);
+  assert.equal(confirmCalls.length, 1);
+  assert.equal(activeDecisionView, "laya");
+
+  // Confirm discards and switches cleanly to tempo
+  confirmAnswer = true;
+  const allowed = await h.window.navigate("manage", "decision", "tempo");
+  assert.equal(allowed, true);
+  assert.equal(confirmCalls.length, 2);
+  assert.equal(activeDecisionView, "tempo");
+});
+
+test("rail groups drop hidden entries but keep the anchor reachable", () => {
+  const h = harness();
+  const plain = h.run("JSON.stringify(window.CompanionShell.railGroups()"
+    + ".map(([title, items]) => [title, items.map(item => item.id)]))");
+  assert.equal(plain, JSON.stringify([
+    ["专题配置", ["identity", "contact", "memory", "learning", "models", "maintenance", "phone", "mobile"]],
+    ["能力配置", ["perception", "understanding", "decision", "action", "output", "expression", "governance"]],
+    ["设置", ["setup", "appearance", "host", "data"]],
+  ]));
+
+  const hidden = JSON.parse(h.run("JSON.stringify(window.CompanionShell"
+    + ".railGroups({hidden: ['phone', 'appearance']})"
+    + ".flatMap(([, items]) => items.map(item => item.id)))"));
+  assert.ok(!hidden.includes("phone"));
+  // 锚点项不可隐藏：藏光了就再也点不回「外观与设置」自己。
+  assert.ok(hidden.includes("appearance"));
+});
+
+test("rail order keeps stale ids harmless and new entries in place", () => {
+  const h = harness();
+  const ordered = h.run("JSON.stringify(window.CompanionShell"
+    + ".railGroups({order: {topic: ['mobile']}})[0][1].map(item => item.id))");
+  assert.equal(ordered, JSON.stringify(
+    ["mobile", "identity", "contact", "memory", "learning", "models", "maintenance", "phone"]));
+
+  // 只存偏离：未知 id 既不能让整份配置失效，也不能改动其它项的位置。
+  const stale = h.run("JSON.stringify(window.CompanionShell"
+    + ".railGroups({order: {topic: ['removed-entry']}, hidden: ['gone']})"
+    + ".map(([, items]) => items.map(item => item.id)))");
+  const base = h.run("JSON.stringify(window.CompanionShell.railGroups()"
+    + ".map(([, items]) => items.map(item => item.id)))");
+  assert.equal(stale, base);
+});
+
+test("rail catalog lists every entry including hidden ones, in rail order", () => {
+  const h = harness();
+  assert.equal(h.run("window.CompanionShell.railCatalog()"
+    + ".reduce((sum, group) => sum + group.items.length, 0)"), 19);
+  assert.equal(h.run("JSON.stringify(window.CompanionShell.railCatalog().map(group => group.id))"),
+    JSON.stringify(["topic", "capability", "settings"]));
+  const reordered = h.run("JSON.stringify(window.CompanionShell"
+    + ".railCatalog({order: {settings: ['data']}})[2].items.map(item => item.id))");
+  assert.equal(reordered, JSON.stringify(["data", "setup", "appearance", "host"]));
 });

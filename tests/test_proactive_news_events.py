@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 
 from astrbot_host.news import (DEFAULT_AI_NEWS_FEED_LABEL, DEFAULT_AI_NEWS_FEED_URL, AstrBotWebSearchNewsPort,
-                               DeepSeekSearchNewsPort, NewsJsonPort, NewsRssPort, configured_news_port,
+                               BilibiliNewsPort, DeepSeekSearchNewsPort, NewsJsonPort, NewsRssPort, configured_news_port,
                                WebSearchNewsPort, configured_search_port, deepseek_api_key)
 from astrbot_host.news_parsing import parse_rss_news
 from companion_v2.proactive.external_materials import parse_news_response
@@ -88,6 +88,94 @@ class NewsContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         app = host.application
         self.settings(app, {"news_share_enabled": enabled, "chat.enabled": False}).unwrap()
         return app, self.context(app, batch)
+
+    async def test_missing_window_bilibili_uid_pauses_until_settings_are_fixed(self):
+        router = configured_news_port({"news": {"source_kind": "disabled"}})
+        app, context = await self.setup_news(router)
+        self.settings(app, {"news_source_kind": "bilibili"}).unwrap()
+        events = app.contact_schedule.news_events
+        preferences = self.preferences(app, context)
+        at = self.clock.now()
+
+        with patch.object(BilibiliNewsPort, "fetch", new_callable=AsyncMock) as fetch:
+            events.maintain(context, preferences)
+            self.assertFalse(events._maintenance_workers)
+            self.assertIsNone(events.select(context, preferences, at))
+            report = await events.probe(context, preferences)
+            self.assertEqual(report["network_status"], "configuration_error")
+            self.assertEqual(report["source"]["kind"], "bilibili")
+            self.assertFalse(report["source"]["ready"])
+            self.assertEqual(report["items"], [])
+            self.assertIsNone(report["last_attempt_at"])
+            self.assertEqual(report["failure"]["code"], "news_bilibili_uid_invalid")
+            self.assertIn("当前私聊窗口的「外部资讯」", report["failure"]["message"])
+            with self.assertRaises(DiagnosticSourceError) as caught:
+                await events.diagnostic_candidate(context, preferences, test_id="missing-bilibili-uid")
+            self.assertEqual(caught.exception.code, report["failure"]["code"])
+            fetch.assert_not_awaited()
+
+            self.settings(app, {"news_source_uid": "12345"}).unwrap()
+            corrected = self.preferences(app, context)
+            self.assertIsNotNone(events.select(context, corrected, at))
+            fetch.return_value = parse_news_response({"items": [self.article()]})
+            events.maintain(context, corrected)
+            await asyncio.gather(*events._maintenance_workers.values())
+            fetch.assert_awaited_once()
+            recovered = events.diagnostic(context, corrected)
+            self.assertEqual(recovered["network_status"], "succeeded")
+            self.assertIsNone(recovered["failure"])
+            self.assertEqual(recovered["item_count"], 1)
+            self.assertEqual(app.state, "running")
+
+    async def test_invalid_host_default_bilibili_uid_allows_valid_window_source(self):
+        with self.assertLogs("astrbot_host.news", level="WARNING") as logs:
+            router = configured_news_port({"news": {"source_kind": "bilibili", "bilibili_uid": "invalid"}})
+        self.assertIn("news_bilibili_uid_invalid", logs.output[0])
+        app, context = await self.setup_news(router)
+        events = app.contact_schedule.news_events
+        report = events.diagnostic(context, self.preferences(app, context))
+        self.assertEqual(report["network_status"], "configuration_error")
+        self.assertIn("AstrBot 插件配置", report["failure"]["message"])
+
+        self.settings(app, {"news_source_kind": "bilibili", "news_source_uid": "12345"}).unwrap()
+        batch = parse_news_response({"items": [self.article()]})
+        with patch.object(BilibiliNewsPort, "fetch", new_callable=AsyncMock, return_value=batch) as fetch:
+            report = await events.probe(context, self.preferences(app, context))
+        fetch.assert_awaited_once()
+        self.assertEqual(report["network_status"], "succeeded")
+        self.assertEqual(app.state, "running")
+
+    async def test_invalid_feed_addresses_pause_only_the_selected_source(self):
+        with self.assertLogs("astrbot_host.news", level="WARNING") as logs:
+            router = configured_news_port({"news": {
+                "source_kind": "rss", "feed_url": "http://legacy.example/feed?private=value",
+            }})
+        self.assertNotIn("legacy.example", "".join(logs.output))
+        app, context = await self.setup_news(router)
+        events = app.contact_schedule.news_events
+
+        for kind, label, location in (
+            ("host", "RSS 订阅", "AstrBot 插件配置"),
+            ("json", "HTTPS JSON", "当前私聊窗口"),
+        ):
+            self.settings(app, {"news_source_kind": kind}).unwrap()
+            preferences = self.preferences(app, context)
+            events.maintain(context, preferences)
+            self.assertFalse(events._maintenance_workers)
+            self.assertIsNone(events.select(context, preferences, self.clock.now()))
+            report = await events.probe(context, preferences)
+            self.assertEqual(report["network_status"], "configuration_error")
+            self.assertEqual(report["source"]["label"], label)
+            self.assertEqual(report["failure"]["code"], "news_source_url_invalid")
+            self.assertIn(location, report["failure"]["message"])
+
+        self.settings(app, {"news_source_url": "https://news.example/feed.json"}).unwrap()
+        batch = parse_news_response({"items": [self.article()]})
+        with patch.object(NewsJsonPort, "fetch", new_callable=AsyncMock, return_value=batch) as fetch:
+            report = await events.probe(context, self.preferences(app, context))
+        fetch.assert_awaited_once()
+        self.assertEqual(report["network_status"], "succeeded")
+        self.assertEqual(app.state, "running")
 
     async def test_overnight_news_waits_on_a_stable_activity_slot_while_materials_refresh(self):
         self.clock.advance(timedelta(hours=21, minutes=11))  # Local 05:11 in Shanghai.
@@ -260,7 +348,7 @@ class NewsContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         self.assertIn("news_event", saved["diagnostic_origin"])
         request = self.contact_calls()[0].original
         self.assertIn("新闻按来源标题、摘要与发布时间分享", request.user_instruction)
-        self.assertIn("沿用原人格", request.instruction)
+        self.assertIn("沿用原人格", request.user_instruction)
         self.assertIn("不固定兴奋、卖萌", request.user_instruction)
         self.assertTrue(any(item.owner == SOURCE_OWNER for item in request.context.materials))
 
@@ -595,6 +683,8 @@ class NewsContactTests(ContactScheduleFixture, unittest.IsolatedAsyncioTestCase)
         async def share(envelope):
             material = next(item for item in envelope.original.context.materials if item.owner == SOURCE_OWNER)
             title = json.loads(material.payload)["title"]
+            if title.endswith("story-b"):
+                return answered(json.dumps({"decision": "send", "text": "刚刷到另一篇新报道挺意外的：" + title}, ensure_ascii=False))
             return answered(json.dumps({"decision": "send", "text": "这个点让我挺好奇的：" + title}, ensure_ascii=False))
 
         self.model_behavior = share
@@ -1072,7 +1162,8 @@ class DeepSeekNewsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(astrbot_first, AstrBotWebSearchNewsPort)
         self.assertIsInstance(deepseek_first, DeepSeekSearchNewsPort)
     async def test_v1_astrbot_search_provider_remains_a_fallback(self):
-        from astrbot.core.tools import web_search_tools
+        from tests.astrbot_test_compat import import_web_search_tools
+        web_search_tools = import_web_search_tools()
 
         context = SimpleNamespace(get_config=lambda **kwargs: {"provider_settings": {
             "web_search": True, "websearch_provider": "tavily", "websearch_tavily_key": ["fixture-key"]}})
@@ -1087,7 +1178,8 @@ class DeepSeekNewsAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(batch.items[0].published_at.isoformat(), "2026-10-17T03:00:00+00:00")
 
     async def test_exa_and_anonymous_anysearch_providers_are_supported(self):
-        from astrbot.core.tools import web_search_tools
+        from tests.astrbot_test_compat import import_web_search_tools
+        web_search_tools = import_web_search_tools()
 
         async def run(provider, provider_settings, method, expected_payload):
             context = SimpleNamespace(get_config=lambda **kwargs: {"provider_settings": {

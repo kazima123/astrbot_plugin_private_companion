@@ -62,6 +62,8 @@ class FakeAdb:
             ("-s", "SER123", "shell", "settings", "get", "secure", "default_input_method"):
                 "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\n",
             ("-s", "SER123", "shell", "ime", "set", "com.android.adbkeyboard/.AdbIME"): "",
+            ("-s", "SER123", "shell", "dumpsys", "activity", "service", ADB_KEYBOARD_IME):
+                "mInputStarted=true\nmStartedInputConnection=InputConnection\n",
             ("-s", "SER123", "shell", "ime", "set",
              "com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME"): "",
             ("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64", "--es", "msg",
@@ -164,6 +166,19 @@ class AdbClientTests(unittest.TestCase):
         self.assertEqual([item.serial for item in devices], ["SER123"])
         self.assertEqual(client.shell("wm", "size"), "Physical size: 1080x2400\n")
         self.assertEqual(client.serial, "SER123")
+
+    def test_status_bar_height_reads_only_the_phone_display_and_visible_inset(self):
+        fake = FakeAdb()
+        fake.responses[("-s", "SER123", "shell", "dumpsys", "window", "displays")] = (
+            "  Display: mDisplayId=30\n"
+            "    InsetsSource type=TYPE_TOP_BAR frame=[0,0][1080,70] visible=true\n"
+            "  Display: mDisplayId=0\n"
+            "    InsetsSource type=TYPE_TOP_BAR frame=[0,0][1080,101] visible=true\n"
+            "    InsetsSource type=TYPE_TOP_BAR frame=[0,0][1080,210] visible=false\n"
+            "    InsetsSource type=TYPE_TOP_GESTURES frame=[0,0][1080,95] visible=true\n")
+        client = self.client(fake)
+        self.assertEqual(client.status_bar_height(1080, 2340), 101)
+        self.assertIsNone(client.status_bar_height(720, 1600))
 
     def test_multiple_devices_without_serial_are_refused(self):
         class TwoDevices(FakeAdb):
@@ -399,7 +414,7 @@ class ImeTextInputTests(unittest.TestCase):
         calls = [call[1:] for call in fake.calls]
         self.assertIn(("-s", "SER123", "shell", "ime", "set", ADB_KEYBOARD_IME), calls)
         self.assertIn(("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64",
-                       "--es", "msg", "5L2g5aW9"), calls)
+                       "-p", "com.android.adbkeyboard", "--es", "msg", "5L2g5aW9"), calls)
         sets = [call[-1] for call in calls if "ime" in call and "set" in call]
         self.assertNotIn(self.LATIN, sets)
         scheduler.fires[0]()
@@ -473,7 +488,7 @@ class UnicodeTypingTests(unittest.TestCase):
         calls = [call[1:] for call in fake.calls]
         self.assertIn(("-s", "SER123", "shell", "input", "text", "hello%sworld"), calls)
         self.assertIn(("-s", "SER123", "shell", "am", "broadcast", "-a", "ADB_INPUT_B64",
-                       "--es", "msg", "5L2g5aW9"), calls)
+                       "-p", "com.android.adbkeyboard", "--es", "msg", "5L2g5aW9"), calls)
 
     def test_unicode_without_the_backend_is_refused(self):
         client = AdbClient("adb.exe", serial="SER123", runner=FakeAdb())

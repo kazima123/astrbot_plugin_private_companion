@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 
+from companion_v2.adapters.astrbot.discord_private import bot_id as discord_bot_id, resolve_dm
 from companion_v2.adapters.astrbot.group import group_event_route
 from companion_v2.adapters.astrbot.native import (
     account_number,
@@ -18,18 +19,31 @@ from companion_v2.adapters.astrbot.native import (
     event_native_client,
     native_id,
     native_client_connected,
+    native_platform_client,
     platform_client_matches,
     route_id,
     supported_platform_name,
 )
 from companion_v2.execution.models import TaskError, digest
 from .identity_derivation import derive_bot_id, derive_role_id, role_display_name
-from .native import SESSION_SETTINGS_LOOKUP_BUDGET_SECONDS, load_session_settings
+from .native import SESSION_SETTINGS_LOOKUP_BUDGET_SECONDS, load_session_settings, warm_session_settings
 from .multi_settings import find_persona_mapping
 from .display_names import configured_platform_families, event_person_names, platform_label, telegram_placeholder
 
 
 logger = logging.getLogger(__name__)
+
+
+async def managed_native_origins(controller: Any) -> set[str]:
+    inventory = getattr(getattr(controller, "session_topology", None), "inventory", None)
+    if not callable(inventory):
+        return set()
+    settings = getattr(controller, "settings", None)
+    targets = await inventory(settings=settings if hasattr(settings, "all_targets") else None)
+    return {
+        row["unified_msg_origin"] for row in targets
+        if row.get("managed") and row.get("native") and row.get("unified_msg_origin")
+    }
 
 
 def session_route(umo):
@@ -68,12 +82,34 @@ class SessionTopology:
         self._closed = False
         self._write_lock = asyncio.Lock()
         self._persona_role_snapshot = {}
+        self._discovered_webchat_sessions = {}
 
     def route(self, umo):
         if not isinstance(umo, str) or len(parts := umo.split(":")) != 3:
             return None
         platform = self.controller.context.get_platform_inst(parts[0])
-        if platform is None or platform.meta().name != "wechat_native":
+        name = (platform.meta().name if platform is not None
+                else configured_platform_families(self.controller.context).get(parts[0]))
+        if name == "webchat":
+            if parts[1] != "FriendMessage":
+                return None
+            from companion_v2.adapters.astrbot.webchat import parse_webchat_session
+            parsed = parse_webchat_session(parts[2])
+            if parsed is None:
+                return None
+            return parts[0], "private", parsed[0]
+        if name == "discord":
+            if platform is None or parts[1] != "FriendMessage":
+                return None
+            try:
+                login = discord_bot_id(native_platform_client(platform))
+            except (AttributeError, ValueError):
+                return None
+            row = self._observed().get(digest([parts[0], parts[0], umo]), {})
+            if row.get("discord_bot_id") == login and row.get("participant_id"):
+                return parts[0], "private", row["participant_id"]
+            return None
+        if name != "wechat_native" or platform is None:
             return session_route(umo)
         from companion_v2.adapters.astrbot.wechat_native import session_target
         try:
@@ -92,7 +128,73 @@ class SessionTopology:
 
     def private_session_id(self, platform_id, account_id, participant_id):
         platform = self.controller.context.get_platform_inst(platform_id)
-        if platform is None or platform.meta().name != "wechat_native":
+        name = (platform.meta().name if platform is not None
+                else configured_platform_families(self.controller.context).get(platform_id))
+        if name == "webchat":
+            if account_id != platform_id:
+                return None
+            from companion_v2.adapters.astrbot.webchat import is_webchat_session_for
+            prefix = f"{platform_id}:FriendMessage:"
+            rows = sorted(self._observed().values(), key=lambda row: row.get("last_seen_at", ""), reverse=True)
+            for row in rows:
+                umo = str(row.get("unified_msg_origin", ""))
+                if row.get("account_id") != account_id or not umo.startswith(prefix):
+                    continue
+                session_part = umo[len(prefix):]
+                if is_webchat_session_for(session_part, participant_id):
+                    return native_id(session_part)
+            discovered = self._discovered_webchat_sessions.get((platform_id, participant_id))
+            if discovered and is_webchat_session_for(discovered, participant_id):
+                return native_id(discovered)
+            runtime = getattr(self.controller, "runtime", None)
+            settings = getattr(self.controller, "settings", None)
+            if runtime is not None and settings is not None:
+                target = settings.private_target(platform_id, account_id, participant_id)
+                if target is not None:
+                    from .multi_authority import MultiAuthority
+                    for persona in settings.personas:
+                        if persona.bot_id != target.bot_id:
+                            continue
+                        row = runtime.read_one("SELECT value FROM runtime_metadata WHERE key = ?",
+                                               (MultiAuthority.context_key(target, persona.role_id),))
+                        if row:
+                            try:
+                                from companion_v2.foundation.refs import ScopeRef, ScopeKind
+                                scope = ScopeRef.restore(json.loads(row["value"]))
+                                if (scope.kind is ScopeKind.PRIVATE and scope.platform == platform_id
+                                        and scope.account_id == account_id and scope.bot_id == target.bot_id
+                                        and scope.native_scope_id == participant_id
+                                        and is_webchat_session_for(scope.session_id, participant_id)):
+                                    return native_id(scope.session_id)
+                            except (ValueError, TypeError, KeyError):
+                                continue
+            manager = getattr(self.controller.context, "conversation_manager", None)
+            session_map = getattr(manager, "session_conversations", None)
+            if isinstance(session_map, dict):
+                matches = [
+                    umo[len(prefix):] for umo in session_map
+                    if isinstance(umo, str) and umo.startswith(prefix)
+                    and is_webchat_session_for(umo[len(prefix):], participant_id)
+                ]
+                if matches:
+                    return native_id(matches[-1])
+            return None
+        if name == "discord":
+            if platform is None or account_id != platform_id:
+                return None
+            try:
+                login = discord_bot_id(native_platform_client(platform))
+            except (AttributeError, ValueError):
+                return None
+            prefix = f"{platform_id}:FriendMessage:"
+            rows = sorted(self._observed().values(), key=lambda row: row.get("last_seen_at", ""), reverse=True)
+            for row in rows:
+                umo = row.get("unified_msg_origin", "")
+                if (row.get("account_id") == account_id and row.get("participant_id") == participant_id
+                        and row.get("discord_bot_id") == login and umo.startswith(prefix)):
+                    return account_number(umo[len(prefix):])
+            return None
+        if name != "wechat_native" or platform is None:
             return participant_id
         from companion_v2.adapters.astrbot.wechat_native import session_target
         rows = sorted(self._observed().values(), key=lambda row: row.get("last_seen_at", ""), reverse=True)
@@ -132,6 +234,29 @@ class SessionTopology:
                         except (ValueError, TypeError, KeyError):
                             continue
         return None
+
+    async def ensure_discord_session(self, event):
+        """Persist the authenticated channel before a private turn binds its role."""
+        channel = event_session_id(event)
+        instance = event.platform_meta.id
+        peer = event_peer_id(event)
+        if self.private_session_id(instance, instance, peer) != channel:
+            await self.observe(event)
+        if self.private_session_id(instance, instance, peer) != channel:
+            raise TaskError("host_route_changed", "the Discord private session could not be bound")
+
+    async def ensure_webchat_session(self, event):
+        """Persist the authenticated WebChat session before binding or running a turn."""
+        session_id = event_session_id(event)
+        instance = event.platform_meta.id
+        peer = event_peer_id(event)
+        if self.private_session_id(instance, instance, peer) != session_id:
+            await self.observe(event)
+        if self.private_session_id(instance, instance, peer) != session_id:
+            raise TaskError("host_route_changed", "the WebChat private session could not be bound")
+        session = getattr(self.controller, "session", None)
+        if session is not None:
+            session.bridge._private_sessions[(instance, instance, peer)] = session_id
 
     def schedule_observe(self, event):
         """Keep optional directory IO outside native reply hooks."""
@@ -319,7 +444,8 @@ class SessionTopology:
         native_kind = "FriendMessage" if kind == "private" else "GroupMessage"
         return self._persona_role_snapshot.get((f"{platform}:{native_kind}:*", account_id))
 
-    def update_persona_selection_snapshot(self, umo, account_id, bot_id, persona_id, role_id, conversation_id):
+    def update_persona_selection_snapshot(self, umo, account_id, bot_id, persona_id, role_id, conversation_id,
+                                          *, override=False):
         """Refresh one verified live window after a native lookup or conversation reset."""
         controller = self.controller
         settings = controller.settings if controller._multi_host else None
@@ -337,7 +463,8 @@ class SessionTopology:
             return
         self._persona_role_snapshot[(umo, account_id)] = {
             "bot_id": bot_id, "persona_id": persona_id, "role_id": role_id,
-            "conversation_id": conversation_id, "selection_source": "verified",
+            "conversation_id": conversation_id, "selection_source": "verified_override" if override else "verified",
+            "unified_msg_origin": umo,
         }
 
     def persona_mapping_snapshot(self, umo, account_id, bot_id):
@@ -379,8 +506,16 @@ class SessionTopology:
             return
         mappings = tuple(settings.personas)
         windows = []
-        windows.extend((target, f"{target.platform_id}:FriendMessage:{target.participant_id}", "private")
-                       for target in settings.targets if target.participant_id != "*")
+        families = configured_platform_families(self.controller.context)
+        for target in settings.targets:
+            if target.participant_id == "*":
+                continue
+            platform = self.controller.context.get_platform_inst(target.platform_id)
+            name = platform.meta().name if platform is not None else families.get(target.platform_id)
+            session_id = (self.private_session_id(target.platform_id, target.account_id, target.participant_id)
+                          if name in {"discord", "webchat"} else target.participant_id)
+            if session_id:
+                windows.append((target, f"{target.platform_id}:FriendMessage:{session_id}", "private"))
         windows.extend((target, f"{target.platform_id}:GroupMessage:{target.group_id}", "group")
                        for target in settings.group_targets if target.group_id != "*")
         windows.extend((target, f"{target.platform_id}:FriendMessage:*", "private")
@@ -483,11 +618,23 @@ class SessionTopology:
         controller = self.controller
         if controller._terminated or not isinstance(event, controller.native_types.event):
             return
-        if getattr(event.platform_meta, "name", None) == "wechat_native":
+        name = getattr(event.platform_meta, "name", None)
+        if name == "discord":
+            if getattr(event.message_obj.type, "value", None) != "FriendMessage":
+                return
+            event_session_id(event)
+            discord_login = discord_bot_id(event.client)
+            route = (event.platform_meta.id, "private", event_peer_id(event))
+        elif name == "wechat_native":
             event_session_id(event)
             message = event.message_obj
             route = (event.platform_meta.id, "group" if message.group_id else "private",
                      message.group_id or event_peer_id(event))
+        elif name == "webchat":
+            if getattr(event.message_obj.type, "value", None) != "FriendMessage":
+                return
+            event_session_id(event)
+            route = (event.platform_meta.id, "private", event_peer_id(event))
         else:
             route = self.route(event.unified_msg_origin)
         if route is None:
@@ -521,6 +668,8 @@ class SessionTopology:
               or session.session_id != event_session_id(event) or session.platform_id != platform_id
               or session.platform_name != platform_id or meta.id != platform_id):
             return
+        if name == "discord" and self.private_session_id(platform_id, login, peer) != session.session_id:
+            await resolve_dm(event.client, session.session_id, peer, event=event)
         manager = controller.context.conversation_manager
         cid = await bounded_native_lookup(manager.get_curr_conversation_id(event.unified_msg_origin),
                                           operation="conversation_id")
@@ -529,8 +678,15 @@ class SessionTopology:
         key = digest([platform_id, login, event.unified_msg_origin])
         row = {"unified_msg_origin": event.unified_msg_origin, "account_id": login,
                "conversation_id": cid, "last_seen_at": controller.now().isoformat()}
-        if meta.name == "wechat_native":
+        if meta.name in {"wechat_native", "discord", "webchat"}:
             row["group_id" if kind == "group" else "participant_id"] = peer
+        if meta.name == "discord":
+            if (controller.context.get_platform_inst(platform_id) is not platform
+                    or not platform_client_matches(platform, event.client)
+                    or not native_client_connected(platform, login)
+                    or discord_bot_id(event.client) != discord_login):
+                return
+            row["discord_bot_id"] = discord_login
         if kind == "group":
             group = getattr(message, "group", None)
             group_name = platform_label(getattr(group, "group_name", None), peer)
@@ -547,7 +703,16 @@ class SessionTopology:
 
     def _store_observation(self, key, row):
         rows = self._observed()
-        route = self.route(row.get("unified_msg_origin"))
+        if row.get("discord_bot_id"):
+            # An adapter instance keeps its owner across process restarts.
+            # A different Discord Bot must be configured under another instance ID.
+            for previous in rows.values():
+                recorded = previous.get("discord_bot_id")
+                if previous.get("account_id") == row["account_id"] and recorded and recorded != row["discord_bot_id"]:
+                    raise TaskError("host_account_changed", "the Discord instance was previously bound to another Bot")
+            route = (row["account_id"], "private", row["participant_id"])
+        else:
+            route = self.route(row.get("unified_msg_origin"))
         if route:
             field = "group_name" if route[1] == "group" else "display_name"
             previous_name = platform_label(rows.get(key, {}).get(field), route[2])
@@ -589,6 +754,7 @@ class SessionTopology:
                         route = self.route(umo)
                         if route and (scope_kind is None or route[1] == scope_kind):
                             rows[umo] = {**item, "unified_msg_origin": umo}
+                            self._remember_discovered_webchat_session(umo, route)
                     if not batch or page * 100 >= total:
                         break
                     page += 1
@@ -597,7 +763,18 @@ class SessionTopology:
                 route = self.route(umo)
                 if route and route[0] in platforms and (scope_kind is None or route[1] == scope_kind):
                     rows[umo] = {"unified_msg_origin": umo, "conversation_id": cid}
+                    self._remember_discovered_webchat_session(umo, route)
         return rows, issues
+
+    def _remember_discovered_webchat_session(self, umo, route):
+        if route[1] != "private" or not isinstance(umo, str):
+            return
+        parts = umo.split(":")
+        if len(parts) != 3 or parts[1] != "FriendMessage":
+            return
+        from companion_v2.adapters.astrbot.webchat import is_webchat_session_for
+        if is_webchat_session_for(parts[2], route[2]):
+            self._discovered_webchat_sessions[(route[0], route[2])] = parts[2]
 
     async def inventory(self, *, settings=None, scope_kind=None):
         return (await self.inventory_report(settings=settings, scope_kind=scope_kind))["targets"]
@@ -614,8 +791,13 @@ class SessionTopology:
             accounts = [row for row in accounts if (row["platform_id"], row["account_id"]) in routes]
         platforms = {row["platform_id"] for row in accounts}
         native, issues = await self._native_sessions(platforms, scope_kind=scope_kind)
+        if len(native) > 32:
+            # One bulk settings read replaces up to one database query per
+            # window when a large directory is scanned.
+            await warm_session_settings()
         telegram_instances = {row["platform_id"] for row in accounts if row.get("platform_name") == "telegram"}
         observed = {}
+        observed_only = set()
         for row in self._observed().values():
             umo = row.get("unified_msg_origin")
             route = self.route(umo)
@@ -623,8 +805,12 @@ class SessionTopology:
                 if route[0] in telegram_instances and route[1] == "private" and telegram_placeholder(row.get("display_name")):
                     row.pop("display_name")
                 observed.setdefault(umo, []).append(row)
-                native.setdefault(umo, {"unified_msg_origin": umo,
-                                       "conversation_id": row.get("conversation_id")})
+                if umo not in native:
+                    # No batch row backs this window, so its saved conversation
+                    # id still needs one freshness check below.
+                    observed_only.add(umo)
+                    native[umo] = {"unified_msg_origin": umo,
+                                   "conversation_id": row.get("conversation_id")}
         mappings = ([vars(row) for row in settings.personas] if settings is not None else
                     self.controller.config.get("multi_host", {}).get("personas", []) if self.controller._multi_host else [])
         slots = asyncio.Semaphore(4)
@@ -633,7 +819,8 @@ class SessionTopology:
             async with slots:
                 try:
                     rows = await self._session_windows(umo, item, accounts, configured, mappings, observed,
-                                                       managed_only=managed_only)
+                                                       managed_only=managed_only,
+                                                       verify_conversation=umo in observed_only)
                     return rows, None
                 except TaskError as error:
                     return self._partial_windows(umo, accounts, configured, observed, route_resolver=self.route), error
@@ -670,6 +857,52 @@ class SessionTopology:
             self.controller.settings if self.controller._multi_host else None)
         await self._seed_configured_persona_snapshot(snapshot_settings, scope_kind=scope_kind)
         return {"targets": targets, "complete": complete, "issues": self._unique_issues(issues)}
+
+    def local_report(self, *, settings=None, scope_kind=None):
+        """Describe windows from the saved directory without native lookups.
+
+        The Dashboard paints this document while a large native session
+        directory is still being read in the background. Rows keep
+        ``details_available=False`` so an unread persona or switch stays
+        explicitly unknown instead of being guessed.
+        """
+        accounts, configured = self.accounts(settings), self.configured(settings)
+        if scope_kind is not None:
+            configured = [row for row in configured if row["scope_kind"] == scope_kind]
+        issues = []
+        try:
+            observed = self._observed()
+        except (OSError, ValueError, TaskError) as error:
+            observed = {}
+            issues.append(self._directory_issue(error, default_stage="session_directory"))
+        by_origin = {}
+        for row in observed.values():
+            umo = row.get("unified_msg_origin") if isinstance(row, dict) else None
+            route = self.route(umo)
+            if route is None or (scope_kind is not None and route[1] != scope_kind):
+                continue
+            by_origin.setdefault(umo, []).append(row)
+        result = [window for umo in by_origin for window in self._partial_windows(
+            umo, accounts, configured, by_origin, route_resolver=self.route)]
+        mappings = ([vars(row) for row in settings.personas] if settings is not None else
+                    self.controller.config.get("multi_host", {}).get("personas", [])
+                    if self.controller._multi_host else [])
+        represented = {row["target_id"] for row in result}
+        for binding in configured:
+            if binding["target_id"] in represented:
+                continue
+            result.append({**binding, "session_key": "configured-" + binding["target_id"],
+                           "managed": True, "native": False,
+                           "roles": binding.get("roles") or [{"role_id": row["role_id"],
+                               "role_name": role_display_name(row["role_id"], [row["persona_id"]]),
+                               "persona_ids": [row["persona_id"]]}
+                               for row in mappings if row.get("bot_id") == binding["bot_id"]]})
+        issues.append({"code": "session_directory_timeout", "stage": "session_directory", "platform_id": "",
+                       "reason": "会话目录仍在后台读取，当前显示本地记录的窗口。"})
+        targets = sorted(result, key=lambda row: (not row["managed"], row["platform_id"],
+                                                  row["account_id"], row["session_key"]))
+        return {"accounts": accounts, "targets": targets, "complete": False,
+                "issues": self._unique_issues(issues)}
 
     @staticmethod
     def _directory_issue(error, *, platform_id="", default_stage="details"):
@@ -728,7 +961,8 @@ class SessionTopology:
                 "llm_enabled": True, "session_enabled": True, "persona_pinned": False, "roles": []})
         return result
 
-    async def _session_windows(self, umo, item, accounts, configured, mappings, observed, *, managed_only):
+    async def _session_windows(self, umo, item, accounts, configured, mappings, observed, *,
+                               managed_only, verify_conversation=False):
         manager = getattr(self.controller.context, "conversation_manager", None)
         result = []
         platform, kind, peer = self.route(umo)
@@ -751,8 +985,18 @@ class SessionTopology:
                 return result
         if not candidates:
             candidates = [{"platform_id": platform, "account_id": "", "bot_id": ""}]
-        cid = await bounded_native_lookup(manager.get_curr_conversation_id(umo), operation="conversation_id")
-        if cid != item.get("conversation_id") or cid is None and umo not in observed:
+        # The batch directory read already carries the current conversation id;
+        # asking the conversation manager again once per window would issue one
+        # extra database query for every window in the directory. Only windows
+        # restored from the local observation file still need a freshness check.
+        cid = item.get("conversation_id")
+        if verify_conversation or not cid:
+            current = await bounded_native_lookup(manager.get_curr_conversation_id(umo),
+                                                  operation="conversation_id")
+            if cid and current != cid:
+                return result
+            cid = current
+        if cid is None and umo not in observed:
             return result
         services = await bounded_native_lookup(self.services(umo), operation="session_settings")
         override = services.get("persona_id")

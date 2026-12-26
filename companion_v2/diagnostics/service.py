@@ -16,7 +16,8 @@ from typing import Callable
 from uuid import uuid4
 
 from companion_v2.capabilities.management import CapabilityManagementService
-from companion_v2.configuration.models import ConfigurationError, encode, fingerprint
+from companion_v2.configuration.models import ConfigLayer, ConfigTarget, ConfigurationError, EffectiveValue, encode, fingerprint
+from companion_v2.configuration.registry import FieldDefinition, ValueKind
 from companion_v2.configuration.service import ConfigurationService
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind, ScopeRef, normalize_utc
@@ -37,7 +38,7 @@ from .models import (
 
 
 CHECKS = (
-    DiagnosticCheck("configuration", "配置来源与采用", "1", "L1", "explicit_target_and_group", "configuration.read"),
+    DiagnosticCheck("configuration", "配置来源与采用", "2", "L1", "explicit_target_and_group", "configuration.read"),
     DiagnosticCheck("capability", "能力本地选择与本人同意", "1", "L0", "original_conversation_and_role", "capability.view"),
     DiagnosticCheck("storage", "本地数据库可读性", "1", "L1", "installation", "diagnostics.storage.read"),
     DiagnosticCheck("operation", "原操作与本地投递记录", "1", "L2", "exact_operation_and_time_window", "diagnostics.operation.read"),
@@ -61,6 +62,52 @@ def report_document(report: DiagnosticReport) -> dict:
     return json.loads(json.dumps(asdict(report), ensure_ascii=False, default=convert))
 
 
+_VOLATILE_COUNTDOWN_KEYS = frozenset({"remaining_seconds", "cooldown_remaining_seconds"})
+
+
+def _strip_volatile_countdowns(value):
+    """Strip observation-clock countdown fields so state digests exclude wall-clock drift."""
+    if isinstance(value, dict):
+        return {
+            key: _strip_volatile_countdowns(item)
+            for key, item in value.items()
+            if key not in _VOLATILE_COUNTDOWN_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_volatile_countdowns(item) for item in value]
+    return value
+
+
+def _stable_details_for_digest(details_json: str) -> str:
+    if not any(key in details_json for key in _VOLATILE_COUNTDOWN_KEYS):
+        return details_json
+    try:
+        parsed = json.loads(details_json)
+    except (TypeError, ValueError):
+        return details_json
+    return encode(_strip_volatile_countdowns(parsed))
+
+
+def _configuration_field(definition: FieldDefinition, current: EffectiveValue) -> dict:
+    field = {"source": current.source.layer.value if current.source else "default",
+             "explicit": current.explicit, "source_revision": current.source_revision,
+             "kind": definition.kind.value}
+    # Text includes prompts, credentials and serialized member lists. Never
+    # re-interpret it as a number even when the stored string looks numeric.
+    if definition.kind is ValueKind.TEXT or type(current.value) not in (bool, int, float):
+        field["value_redacted"] = True
+        return field
+    field["value"] = current.value
+    if definition.minimum is not None:
+        field["minimum"] = definition.minimum
+    if definition.maximum is not None:
+        field["maximum"] = definition.maximum
+    if definition.kind is ValueKind.PROBABILITY:
+        field.setdefault("minimum", 0)
+        field.setdefault("maximum", 1)
+    return field
+
+
 class DiagnosticService:
     def __init__(self, configuration: ConfigurationService, *, now: Callable[[], datetime] | None = None,
                  monotonic: Callable[[], float] = perf_counter, tasks: TaskSupervisor | None = None,
@@ -82,8 +129,21 @@ class DiagnosticService:
         if messages is not None and messages.tasks is not tasks:
             raise ValueError("message diagnostics must share the original supervisor")
         self.messages = messages
+        # Optional read-only local capability probes injected by the host adapter
+        # or domain assembly (e.g. native image readiness) without coupling core to host I/O.
+        self._capability_probes: dict[str, Callable[[DiagnosticContext, DiagnosticQuery], dict | None]] = {}
+        self.role_fallbacks: dict[str, Callable[[], float]] = {}
         # Short-lived original reports, capped in memory; never a background cache.
         self._reports: OrderedDict[str, DiagnosticReport] = OrderedDict()
+
+    def register_capability_probe(
+        self,
+        extension_id: str,
+        probe: Callable[[DiagnosticContext, DiagnosticQuery], dict | None],
+    ) -> None:
+        if not isinstance(extension_id, str) or not extension_id or not callable(probe):
+            raise ValueError("capability probe requires a non-empty extension_id and callable")
+        self._capability_probes[extension_id] = probe
 
     def current(self, context: DiagnosticContext, *, private: bool = True) -> datetime:
         now = normalize_utc(self.now(), field="diagnostic clock")
@@ -111,25 +171,236 @@ class DiagnosticService:
         adopted = require(self.configuration.application_status(context.actor, target=query.target, group_id=query.group_id, observed_at=now))
         status = {"applied": CheckStatus.PASS, "failed": CheckStatus.FAIL,
                   "consumer_not_started": CheckStatus.UNKNOWN}.get(adopted.state, CheckStatus.WARN)
+        if not set(query.field_ids).issubset(snapshot.fields):
+            raise DiagnosticError("unknown_configuration_field", "field is not in this configuration group")
+        selected_keys = query.field_ids or tuple(snapshot.fields)
+        fields = {key: _configuration_field(self.configuration.registry.fields[key], snapshot.fields[key])
+                  for key in selected_keys}
+        effective_snapshot = None
+        effective_target = None
+        overridden_fields: list[str] = []
+        if query.target.layer in (ConfigLayer.INSTALLATION, ConfigLayer.ROLE):
+            definitions = self.configuration.registry.group(query.group_id)
+            supported_layers = {layer for field in definitions for layer in field.layers}
+            if ConfigLayer.WINDOW in supported_layers and context.scope is not None and context.role_binding is not None:
+                try:
+                    effective_target = ConfigTarget(
+                        context.scope.installation_id,
+                        ConfigLayer.WINDOW,
+                        context.role_binding.role,
+                        context.scope,
+                        bot_id=context.scope.bot_id,
+                    )
+                except (TypeError, ValueError):
+                    effective_target = None
+            elif (
+                query.target.layer is ConfigLayer.INSTALLATION
+                and ConfigLayer.ROLE in supported_layers
+                and context.role_binding is not None
+                and context.scope is not None
+            ):
+                try:
+                    effective_target = ConfigTarget(
+                        context.scope.installation_id,
+                        ConfigLayer.ROLE,
+                        context.role_binding.role,
+                        bot_id=context.scope.bot_id,
+                    )
+                except (TypeError, ValueError):
+                    effective_target = None
+            if effective_target is not None:
+                overlay = self.configuration.read(
+                    context.actor,
+                    target=effective_target,
+                    group_id=query.group_id,
+                    observed_at=now,
+                )
+                if overlay.is_success:
+                    effective_snapshot = overlay.unwrap()
+                    for key in selected_keys:
+                        cur = snapshot.fields[key]
+                        eff = effective_snapshot.fields.get(key)
+                        if eff is None:
+                            continue
+                        cur_layer = cur.source.layer if cur.source else None
+                        eff_layer = eff.source.layer if eff.source else None
+                        if (eff.value, eff_layer, eff.explicit) != (cur.value, cur_layer, cur.explicit):
+                            cur_field = fields[key]
+                            eff_field = _configuration_field(self.configuration.registry.fields[key], eff)
+                            eff_field["target_layer"] = query.target.layer.value
+                            eff_field["target_source"] = cur_field["source"]
+                            eff_field["target_explicit"] = cur_field["explicit"]
+                            if "value" in cur_field:
+                                eff_field["target_value"] = cur_field["value"]
+                            fields[key] = eff_field
+                            overridden_fields.append(key)
+        # Some role defaults defer to a host setting. Keep the stored value
+        # separate so a change to the fallback also invalidates the review.
+        if query.target.layer is ConfigLayer.ROLE:
+            for key, read_fallback in self.role_fallbacks.items():
+                field = fields.get(key)
+                if field and field["source"] == "default" and "value" in field:
+                    fallback = self.configuration.registry.fields[key].validate(read_fallback())
+                    if fallback != field["value"]:
+                        field["host_fallback"] = fallback
         details = {
             "schema_version": snapshot.schema_version, "configuration_revision": snapshot.revision,
             "change_sequence": snapshot.change_sequence, "consumer_id": snapshot.consumer_id,
             "apply_mode": snapshot.apply_mode.value, "application_state": adopted.state,
             "consumer_generation": adopted.generation,
-            "fields": {key: {"source": value.source.layer.value if value.source else "default",
-                             "explicit": value.explicit, "source_revision": value.source_revision}
-                       for key, value in snapshot.fields.items()},
-            "values_redacted": True,
+            "target_layer": query.target.layer.value,
+            "effective_layer": (effective_target.layer.value if effective_snapshot is not None and effective_target is not None
+                                else query.target.layer.value),
+            "fields": fields,
+            "values_redacted": all("value" not in field for field in fields.values()),
         }
-        token = fingerprint([snapshot.edit_token, adopted.state, adopted.generation, dict(adopted.adopted_values)])
+        if overridden_fields:
+            details["effective_overrides"] = sorted(overridden_fields)
+        token_parts = [snapshot.edit_token, adopted.state, adopted.generation, dict(adopted.adopted_values)]
+        if effective_snapshot is not None:
+            token_parts.append(effective_snapshot.resolution_token)
+        token = fingerprint(token_parts)
         return status, adopted.state, details, query.target.authorization_scope, token
+
+    def _builtin_voice_capability_probe(self, context: DiagnosticContext, query: DiagnosticQuery, now: datetime) -> dict:
+        """Pure-core read-only fallback probe for built-in voice config & window cooldown."""
+        from companion_v2.conversation.reply_settings import GROUP as REPLY_GROUP, voice_policy
+        from companion_v2.execution.models import digest
+
+        details: dict = {
+            "runtime_ready": "unknown",
+            "effective_provider_chain": [],
+            "providers": [],
+            "loaded_provider_ids": [],
+            "missing_provider_ids": [],
+            "active_tts_cooldowns": {},
+            "window_voice_cooldown": {
+                "configured_seconds": 0,
+                "source": "default",
+                "active": False,
+                "until_at": None,
+                "remaining_seconds": 0.0,
+            },
+            "recent_voice_events": [],
+            "last_voice_skip": None,
+        }
+        channel = "group" if context.scope.kind is ScopeKind.GROUP else "private"
+        details["channel"] = channel
+        voice_enabled = None
+        if REPLY_GROUP in self.configuration.registry.groups:
+            window_target = ConfigTarget(
+                context.scope.installation_id,
+                ConfigLayer.WINDOW,
+                context.role_binding.role,
+                context.scope,
+                bot_id=context.scope.bot_id,
+            )
+            outcome = self.configuration.read(
+                context.actor,
+                target=window_target,
+                group_id=REPLY_GROUP,
+                observed_at=now,
+            )
+            if outcome.is_success:
+                snap = outcome.unwrap()
+                prefix = REPLY_GROUP + "."
+                values = {k[len(prefix):]: v.value for k, v in snap.fields.items() if k.startswith(prefix)}
+                cd_field = snap.fields.get(REPLY_GROUP + ".voice_cooldown_seconds")
+                if cd_field is not None:
+                    details["window_voice_cooldown"]["configured_seconds"] = int(cd_field.value or 0)
+                    details["window_voice_cooldown"]["source"] = (
+                        cd_field.source.layer.value if cd_field.source else "default"
+                    )
+                if "voice_enabled" in values:
+                    voice_enabled = bool(values["voice_enabled"])
+                    details["voice_enabled"] = voice_enabled
+                    try:
+                        policy = voice_policy(values)
+                    except Exception:
+                        policy = None
+                    if policy is not None:
+                        details["effective_provider_chain"] = list(policy.provider_chain_for_language(channel))
+                        details["trigger_mode"] = policy.trigger_mode
+                        details["generation_mode"] = policy.generation_mode
+                        details["conversion_scope"] = policy.conversion_scope
+                        details["segment_mode"] = policy.segment_mode
+                        details["delivery_mode"] = policy.delivery_mode
+                        details["language"] = policy.language
+        try:
+            key = digest([
+                context.scope.installation_id,
+                context.scope.platform,
+                context.scope.kind.value,
+                context.scope.bot_id,
+                context.scope.account_id,
+                context.scope.conversation_id,
+                context.role_binding.role,
+            ])
+            row = self.runtime.read_one(
+                "SELECT part_id, until_at FROM conversation_voice_cooldowns WHERE route_key = ?",
+                (key,),
+            )
+            if row is not None and row["until_at"]:
+                until_dt = datetime.fromisoformat(row["until_at"])
+                if until_dt.tzinfo is None:
+                    until_dt = until_dt.replace(tzinfo=timezone.utc)
+                rem = (until_dt - now).total_seconds()
+                if rem > 0:
+                    details["window_voice_cooldown"]["active"] = True
+                    details["window_voice_cooldown"]["until_at"] = until_dt.isoformat()
+                    details["window_voice_cooldown"]["remaining_seconds"] = round(rem, 1)
+        except Exception:
+            pass
+        if voice_enabled is False:
+            return {"builtin": True, "status": "not_applicable", "code": "voice_disabled", "details": details}
+        if details["window_voice_cooldown"]["active"]:
+            return {"builtin": True, "status": "warn", "code": "voice_window_cooldown_active", "details": details}
+        return {"builtin": True, "status": "unknown", "code": "voice_host_context_unavailable", "details": details}
 
     def _capability(self, context: DiagnosticContext, query: DiagnosticQuery, now: datetime):
         result = self.capabilities.projection(context.actor, extension_id=query.extension_id,
                         role=context.role_binding.role, scope=context.scope, observed_at=now)
         if result.failure:
             if result.failure.code == "capability_not_installed":
-                return CheckStatus.NOT_APPLICABLE, result.failure.code, {"package_selection": "absent"}, context.scope, "absent"
+                absent_details = {"package_selection": "absent"}
+                probe = self._capability_probes.get(query.extension_id)
+                used_fallback = False
+                if probe is None and query.extension_id == "voice":
+                    used_fallback = True
+                    try:
+                        observed = self._builtin_voice_capability_probe(context, query, now)
+                    except Exception:
+                        observed = None
+                elif probe is not None:
+                    try:
+                        observed = probe(context, query)
+                    except Exception:
+                        observed = None
+                else:
+                    observed = None
+                if isinstance(observed, dict):
+                    if observed.get("builtin") is True:
+                        status_map = {
+                            "pass": CheckStatus.PASS,
+                            "warn": CheckStatus.WARN,
+                            "fail": CheckStatus.FAIL,
+                            "unknown": CheckStatus.UNKNOWN,
+                            "not_applicable": CheckStatus.NOT_APPLICABLE,
+                        }
+                        builtin_details = {"package_selection": "builtin"}
+                        extra = observed.get("details")
+                        if isinstance(extra, dict):
+                            builtin_details.update(extra)
+                        status = status_map.get(
+                            str(observed.get("status", "unknown")).lower(),
+                            CheckStatus.UNKNOWN,
+                        )
+                        code = str(observed.get("code") or "capability_runtime_observed")
+                        evidence_token = fingerprint(_strip_volatile_countdowns(builtin_details))
+                        return status, code, builtin_details, context.scope, evidence_token
+                    if not used_fallback and isinstance(observed.get("details"), dict):
+                        absent_details.update(observed["details"])
+                return CheckStatus.NOT_APPLICABLE, result.failure.code, absent_details, context.scope, fingerprint(absent_details)
             require(result)
         projection = result.unwrap()
         installation, role, settings = projection.installation, projection.role_selection, projection.settings
@@ -144,6 +415,26 @@ class DiagnosticService:
                 require(consent)
             details["consent"] = consent.failure.code if consent.failure else "active"
             details["consent_revision"] = consent.value.revision if consent.value else None
+        probe = self._capability_probes.get(query.extension_id)
+        if probe is not None:
+            try:
+                observed = probe(context, query)
+            except Exception:
+                observed = None
+            if isinstance(observed, dict):
+                status_map = {
+                    "pass": CheckStatus.PASS,
+                    "warn": CheckStatus.WARN,
+                    "fail": CheckStatus.FAIL,
+                    "unknown": CheckStatus.UNKNOWN,
+                    "not_applicable": CheckStatus.NOT_APPLICABLE,
+                }
+                extra = observed.get("details")
+                if isinstance(extra, dict):
+                    details.update(extra)
+                status = status_map.get(str(observed.get("status", "unknown")).lower(), CheckStatus.UNKNOWN)
+                code = str(observed.get("code") or "capability_runtime_observed")
+                return status, code, details, context.scope, fingerprint(details)
         return CheckStatus.UNKNOWN, "capability_runtime_unobserved", details, context.scope, fingerprint(details)
 
     def _storage(self, context: DiagnosticContext, query: DiagnosticQuery, now: datetime):
@@ -231,7 +522,14 @@ class DiagnosticService:
                     if details["conversation"]["unresolved_parts"]:
                         status = CheckStatus.UNKNOWN
                 return status, "local_task_observed", details, context.scope, fingerprint(details)
+            details["provider"] = "not_inspected_without_task_id"
+            details["sender"] = "not_inspected_without_task_id"
+            details["detail"] = "route_overview_only"
             return CheckStatus.UNKNOWN, "execution_partially_connected", details, context.scope, fingerprint(details)
+        if query.execution_task_id is None:
+            details["provider"] = "not_inspected_without_task_id"
+            details["sender"] = "not_inspected_without_task_id"
+            details["detail"] = "route_overview_only"
         return CheckStatus.UNKNOWN, "execution_unobserved", details, context.scope, fingerprint(details)
 
     def collect(self, context: DiagnosticContext, query: DiagnosticQuery) -> tuple[tuple[CheckResult, ...], str]:
@@ -287,7 +585,8 @@ class DiagnosticService:
                 actor_tier,
                 actor_grants,
                 shared_identities,
-                [(r.check.check_id, r.check.version, r.status.value, r.code, r.details_json,
+                [(r.check.check_id, r.check.version, r.status.value, r.code,
+                  _stable_details_for_digest(r.details_json),
                   [asdict(e) for e in r.evidence]) for r in results],
             ])
         return tuple(results), token

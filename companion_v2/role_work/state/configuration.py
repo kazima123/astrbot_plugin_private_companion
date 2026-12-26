@@ -7,17 +7,32 @@ from companion_v2.foundation.refs import ScopeKind
 from companion_v2.identity_policy.models import AuthorizationTier, GrantState
 from companion_v2.identity_policy.personas import PersonaDirectory
 from companion_v2.identity_policy.repository import PersistentIdentityDirectory
+from companion_v2.storage.read_cache import RevisionReadCache
 from .cycle import DEFAULTS as CYCLE_DEFAULTS, validate_settings
 from .humanized import DEFAULTS as HUMANIZED_DEFAULTS, LIMITS as HUMANIZED_LIMITS
 from .humanized import validate_settings as validate_humanized
+from .projection_policy import (
+    DEFAULT_STATE_PROJECTION_STYLE,
+    STATE_PROJECTION_STYLES,
+)
 from .settings_scope import PRESENCE_FIELDS, PhysicalSettingsOwner, role_preference
+from ..background_gate import (
+    DEFAULT_BACKGROUND_GATE_ENGINE,
+    validate_gate_engine as validate_background_gate_engine,
+)
+
+from companion_v2.conversation.context_budgets import (
+    HARD_CAP_STATE_DIALOGUE_CHARS,
+    HARD_CAP_STATE_DIALOGUE_ITEMS,
+    HARD_CAP_STATE_DIALOGUE_LOOKBACK_DAYS,
+)
 
 DEFAULT_DIALOGUE_LOOKBACK_DAYS = 3
-MAX_DIALOGUE_LOOKBACK_DAYS = 14
+MAX_DIALOGUE_LOOKBACK_DAYS = HARD_CAP_STATE_DIALOGUE_LOOKBACK_DAYS
 DEFAULT_DIALOGUE_LIMIT = 32
-MAX_DIALOGUE_LIMIT = 64
+MAX_DIALOGUE_LIMIT = HARD_CAP_STATE_DIALOGUE_ITEMS
 DEFAULT_DIALOGUE_MAX_CHARS = 10000
-MAX_DIALOGUE_MAX_CHARS = 20000
+MAX_DIALOGUE_MAX_CHARS = HARD_CAP_STATE_DIALOGUE_CHARS
 from companion_v2.agenda.planning_config import DEFAULTS as PLANNING_DEFAULTS, MAXIMUMS as PLANNING_MAXIMUMS
 from companion_v2.agenda.planning_config import WEATHER_MAX_AGE_MINIMUM
 from companion_v2.agenda.planning_config import validate_settings as validate_planning
@@ -32,10 +47,19 @@ DEFAULT_GRANT_SCOPE = "role"
 GRANT_SCOPES = frozenset({"window", "role"})
 DEFAULT_PRESENCE_PRIORITY = "custom_first"
 PRESENCE_PRIORITIES = frozenset({"custom_first", "online_first"})
+DEFAULT_STATE_INJECTION_MODE = "full"
+STATE_INJECTION_MODES = frozenset({"full", "feeling_only"})
+DEFAULT_REPLY_CYCLE_HINT_MODE = "default"
+REPLY_CYCLE_HINT_MODES = frozenset({"default", "phase_preference", "off"})
 DEFAULTS = {"enabled": False, "maintenance_grant_scope": DEFAULT_GRANT_SCOPE,
+    "background_gate_engine": DEFAULT_BACKGROUND_GATE_ENGINE,
     "maintenance_minutes": 30, "hunger_enabled": True,
     "health_enabled": True, "cycle_enabled": False, "calendar_enabled": True,
     "energy_enabled": True, "sleep_enabled": True, "busy_enabled": True, "location_enabled": True,
+    "reply_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
+    "proactive_state_injection_mode": DEFAULT_STATE_INJECTION_MODE,
+    "state_projection_style": DEFAULT_STATE_PROJECTION_STYLE,
+    "reply_cycle_hint_mode": DEFAULT_REPLY_CYCLE_HINT_MODE,
     "energy_expression_prompt": "", "hunger_expression_prompt": "", "health_expression_prompt": "",
     "home_show_energy": True, "home_show_health": True, "home_show_hunger": True,
     "home_show_sleep": True, "home_show_cycle": True, "home_show_busy": True,
@@ -88,6 +112,34 @@ def validate_presence_priority(values):
     if priority not in PRESENCE_PRIORITIES:
         raise ConfigurationError("state_presence_priority_invalid",
             "presence_priority must be 'custom_first' or 'online_first'")
+
+
+def validate_injection_modes(values):
+    for name in ("reply_state_injection_mode", "proactive_state_injection_mode"):
+        mode = values.get(name, DEFAULT_STATE_INJECTION_MODE)
+        if type(mode) is not str or mode not in STATE_INJECTION_MODES:
+            raise ConfigurationError(
+                "state_injection_mode_invalid",
+                f"{name} must be 'full' or 'feeling_only'",
+            )
+
+
+def validate_reply_cycle_hint_mode(values):
+    mode = values.get("reply_cycle_hint_mode", DEFAULT_REPLY_CYCLE_HINT_MODE)
+    if type(mode) is not str or mode not in REPLY_CYCLE_HINT_MODES:
+        raise ConfigurationError(
+            "state_cycle_hint_mode_invalid",
+            "reply_cycle_hint_mode must be 'default', 'phase_preference', or 'off'",
+        )
+
+
+def validate_state_projection_style(values):
+    style = values.get("state_projection_style", DEFAULT_STATE_PROJECTION_STYLE)
+    if type(style) is not str or style not in STATE_PROJECTION_STYLES:
+        raise ConfigurationError(
+            "state_projection_style_invalid",
+            "state_projection_style must be 'structured' or 'embodied_prose'",
+        )
 
 
 def validate_maintenance_context(values):
@@ -145,24 +197,83 @@ def migrate_presence_to_role(runtime):
     return promote_values_to_role(runtime, fields)
 
 
+_GRANT_MEMO_MAIN_TABLES = frozenset({
+    "identity_grants",
+    "identity_policy_metadata",
+    "identity_bindings",
+    "role_bindings",
+})
+_GRANT_MEMO_CONFIG_TABLES = frozenset({
+    "configuration_values",
+    "configuration_targets",
+})
+_GRANT_MEMO_MAX_ENTRIES = 256
+
+
+def _grants_memo_token(runtime):
+    main_cache = getattr(runtime, "_read_cache", None)
+    if not isinstance(main_cache, RevisionReadCache):
+        return None
+    config_store = getattr(runtime, "configuration_store", None)
+    if config_store is None:
+        config_store = getattr(runtime, "_configuration_store", None)
+    if config_store is None or config_store is runtime:
+        return main_cache.epoch_token(_GRANT_MEMO_MAIN_TABLES | _GRANT_MEMO_CONFIG_TABLES)
+    cfg_cache = getattr(config_store, "_read_cache", None)
+    if not isinstance(cfg_cache, RevisionReadCache):
+        return None
+    main_tok = main_cache.epoch_token(_GRANT_MEMO_MAIN_TABLES)
+    cfg_tok = cfg_cache.epoch_token(_GRANT_MEMO_CONFIG_TABLES)
+    if main_tok is None or cfg_tok is None:
+        return None
+    return (main_tok, cfg_tok)
+
+
+def _grants_memo_store(runtime):
+    memo = getattr(runtime, "_state_grants_memo", None)
+    if not isinstance(memo, dict):
+        memo = {}
+        try:
+            setattr(runtime, "_state_grants_memo", memo)
+        except Exception:
+            return None
+    return memo
+
+
 def ensure_window_presentation_grants(runtime, context, observed_at):
     """Issue missing grants for a private window after role-level presence changes."""
     if context.scope.kind is not ScopeKind.PRIVATE:
         return
+    memo_token = _grants_memo_token(runtime)
+    memo = _grants_memo_store(runtime) if memo_token is not None else None
+    subject = context.actor.subject
+    memo_key = ("presentation", context.key, subject.kind.value, subject.subject_id)
+    if memo is not None:
+        cached = memo.get(memo_key)
+        if cached is not None and cached[0] == memo_token and observed_at >= cached[1]:
+            return
     target = target_for(context)
     fields = configuration_fields()
     snapshot = StateConfigurationOwner(runtime).read(target, fields)
     settings = {name: snapshot.fields[GROUP + "." + name].value for name in DEFAULTS}
     identity = PersistentIdentityDirectory(runtime)
-    subject = context.actor.subject
     by_action = {}
     for option in ("typing_enabled", "presence_enabled", "online_status_enabled"):
         for action in PERMISSIONS[option]:
             by_action.setdefault(action, set()).add(option)
+    has_time_bounded = False
     for action, options in by_action.items():
         prefix = "state-grant:" + digest([target.key, subject, action]) + ":"
-        matching = tuple(grant for grant in identity.grants_for_subject(subject)
+        subject_grants = (
+            identity.grants_for_subject_capability(subject, action)
+            if callable(getattr(identity, "grants_for_subject_capability", None))
+            else identity.grants_for_subject(subject)
+        )
+        matching = tuple(grant for grant in subject_grants
                          if grant.grant_id.startswith(prefix) and grant.scope == target.scope)
+        for grant in matching:
+            if grant.expires_at is not None or grant.valid_from > observed_at:
+                has_time_bounded = True
         active = tuple(grant for grant in matching if grant.state is GrantState.ACTIVE
                        and grant.valid_from <= observed_at
                        and (grant.expires_at is None or grant.expires_at > observed_at))
@@ -176,6 +287,12 @@ def ensure_window_presentation_grants(runtime, context, observed_at):
         identity.issue_grant(grant_id=prefix + str(identity.revision), subject=subject,
             scope=target.scope, capability=action, tier=AuthorizationTier.STANDARD,
             valid_from=observed_at, expected_revision=identity.revision)
+    if memo is not None and not has_time_bounded:
+        post_token = _grants_memo_token(runtime)
+        if post_token is not None:
+            if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                memo.clear()
+            memo[memo_key] = (post_token, observed_at)
 
 
 def ensure_role_state_grants(runtime, context, observed_at):
@@ -190,24 +307,52 @@ def ensure_role_state_grants(runtime, context, observed_at):
     """
     if context.scope.kind is not ScopeKind.PRIVATE:
         return
+    memo_token = _grants_memo_token(runtime)
+    memo = _grants_memo_store(runtime) if memo_token is not None else None
+    subject = context.actor.subject
+    memo_key = ("role_state", context.key, subject.kind.value, subject.subject_id)
+    if memo is not None and memo.get(memo_key) == memo_token:
+        return
     target = target_for(context)
     fields = configuration_fields()
     snapshot = StateConfigurationOwner(runtime).read(target, fields)
     if snapshot.fields[GROUP + ".maintenance_grant_scope"].value != "role":
+        if memo is not None:
+            post_token = _grants_memo_token(runtime)
+            if post_token is not None:
+                if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                    memo.clear()
+                memo[memo_key] = post_token
         return
     if not bool(snapshot.fields[GROUP + ".enabled"].value):
+        if memo is not None:
+            post_token = _grants_memo_token(runtime)
+            if post_token is not None:
+                if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                    memo.clear()
+                memo[memo_key] = post_token
         return
     identity = PersistentIdentityDirectory(runtime)
-    subject = context.actor.subject
     for action in PERMISSIONS["enabled"]:
         prefix = "state-grant:" + digest([target.key, subject, action]) + ":"
-        matching = tuple(grant for grant in identity.grants_for_subject(subject)
+        subject_grants = (
+            identity.grants_for_subject_capability(subject, action)
+            if callable(getattr(identity, "grants_for_subject_capability", None))
+            else identity.grants_for_subject(subject)
+        )
+        matching = tuple(grant for grant in subject_grants
                          if grant.grant_id.startswith(prefix) and grant.scope == target.scope)
         if matching:
             continue
         identity.issue_grant(grant_id=prefix + str(identity.revision), subject=subject,
             scope=target.scope, capability=action, tier=AuthorizationTier.STANDARD,
             valid_from=observed_at, expected_revision=identity.revision)
+    if memo is not None:
+        post_token = _grants_memo_token(runtime)
+        if post_token is not None:
+            if len(memo) >= _GRANT_MEMO_MAX_ENTRIES:
+                memo.clear()
+            memo[memo_key] = post_token
 
 
 def role_target_for(context):
@@ -257,7 +402,11 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
         validate_mood_settings(values)
         validate_humanized(values)
         validate_grant_scope(values)
+        validate_background_gate_engine(values)
         validate_presence_priority(values)
+        validate_injection_modes(values)
+        validate_state_projection_style(values)
+        validate_reply_cycle_hint_mode(values)
         validate_maintenance_context(values)
         return result
 
@@ -283,7 +432,11 @@ class StateConfigurationOwner(PhysicalSettingsOwner):
             validate_mood_settings(proposed)
             validate_humanized(proposed)
             validate_grant_scope(proposed)
+            validate_background_gate_engine(proposed)
             validate_presence_priority(proposed)
+            validate_injection_modes(proposed)
+            validate_state_projection_style(proposed)
+            validate_reply_cycle_hint_mode(proposed)
             validate_maintenance_context(proposed)
             saved = super().write(target, fields, changes=changes, reset=reset,
                                   expected_revision=expected_revision, observed_at=observed_at)

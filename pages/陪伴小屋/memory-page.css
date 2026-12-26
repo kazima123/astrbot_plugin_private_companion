@@ -328,7 +328,7 @@
   display:inline-flex;align-items:center;gap:var(--sp-1);
   padding:var(--sp-1) var(--sp-2);font:inherit;font-size:var(--fs-micro);line-height:1.5;cursor:pointer;
   color:var(--t-text-soft);background:var(--t-surface);
-  border:1px solid var(--t-line);border-radius:var(--r-pill);
+  border:1px solid var(--t-line);border-radius:var(--r-sm);
   transition:background var(--dur-fast) ease,border-color var(--dur-fast) ease,color var(--dur-fast) ease;
 }
 .mem-chip:hover{border-color:var(--t-line-firm);color:var(--t-text-strong)}
@@ -487,6 +487,17 @@
 #homeShell[data-away="true"] .mem-detail :is(.mem-edit-card,.mem-source-card,.mem-revisions-card,.mem-identifiers,input,textarea,button){
   scroll-margin-bottom:calc(var(--shell-pip-h,calc(var(--sp-8) * 2)) + var(--sp-6));
 }
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .mem-main{
+  padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-5));
+  scroll-padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-6));
+}
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .mem-detail{
+  padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-7));
+  scroll-padding-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-7));
+}
+#homeShell[data-away="true"]:has(.stage-region[data-role-card-collapsed="true"]) .mem-detail :is(.mem-edit-card,.mem-source-card,.mem-revisions-card,.mem-identifiers,input,textarea,button){
+  scroll-margin-bottom:calc(var(--shell-pip-avoid-h,56px) + var(--sp-6));
+}
 .mem-detail.is-updating{opacity:.72}
 .mem-detail-empty{padding:var(--sp-7) var(--sp-5);text-align:center;color:var(--t-text-faint);font-size:var(--fs-body);line-height:1.8}
 
@@ -629,7 +640,7 @@
 }
 .mem-form textarea{resize:vertical;min-height:76px}
 .mem-form-actions{display:flex;align-items:center;gap:var(--sp-2);flex-wrap:wrap}
-#homeShell[data-away="true"] .mem-form-actions{padding-right:calc(var(--shell-pip-w,0px) + var(--sp-4))}
+#homeShell[data-away="true"] .mem-form-actions{padding-right:calc(var(--shell-pip-avoid-w,var(--shell-pip-w,0px)) + var(--sp-4))}
 
 /* ===== 修订时间轴（紧贴动作条下方的结构化抽屉卡） ===== */
 .mem-revisions-card{
@@ -687,8 +698,12 @@
 }
 .mem-stages li.is-now{color:var(--t-text-strong);font-weight:600}
 @container (max-width:480px){
-  .mem-stages{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));row-gap:var(--sp-3)}
-  .mem-stages li:nth-child(3n + 1)::after{display:none}
+  .mem-stages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--sp-3)}
+  .mem-stages li:nth-child(odd)::after{display:none}
+}
+@media (max-width:480px){
+  .mem-stages{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));row-gap:var(--sp-3)}
+  .mem-stages li:nth-child(odd)::after{display:none}
 }
 
 /* 诊断信息栈 */
@@ -884,7 +899,7 @@
   .mem-list-pane{border-right:0}
   .mem-corpus{max-height:none}
   .mem-detail{
-    position:fixed;z-index:40;inset:0;max-height:100dvh;overflow-y:auto;
+    position:fixed;z-index:var(--z-drawer,40);inset:0;max-height:100dvh;overflow-y:auto;
     background:var(--t-surface-raised);border-radius:0;border:0;
     opacity:0;transform:translate3d(100%,0,0);
     transition:transform 220ms cubic-bezier(0.4,0,1,1),opacity 200ms ease-in,visibility 0s linear 220ms;
@@ -917,8 +932,9 @@
   .mem-block-body,.mem-detail{padding:var(--sp-3)}
   .mem-block-head,.mem-filters,.mem-workbench-bar,.mem-refl-bar{padding:var(--sp-3)}
   .mem-stages li{font-size:var(--fs-micro)}
-  .mem-btn{min-height:40px}
-  .mem-actions .mem-btn{min-height:38px}
+  .mem-btn{min-height:44px}
+  .mem-actions .mem-btn{min-height:44px}
+  .mem-refl-pager .mem-btn{min-height:44px;padding:var(--sp-1) var(--sp-3)}
   .mem-actions-end{margin-left:0}
   .mem-overview-grid{grid-template-columns:repeat(2,minmax(0,1fr));padding:var(--sp-3)}
   .mem-linkage{margin:0 var(--sp-3) var(--sp-3);padding:var(--sp-3)}

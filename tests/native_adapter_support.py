@@ -150,6 +150,7 @@ class FakeEvent:
         self.created_at = NOW.timestamp()
         self._extra = {}
         self._has_send_oper = False
+        self.response_handled = False
         self.sent = []
 
     def get_extra(self, key, default=None):
@@ -157,6 +158,9 @@ class FakeEvent:
 
     def set_extra(self, key, value):
         self._extra[key] = value
+
+    def get_ui_interaction(self):
+        return None
 
     async def send(self, message):
         self.sent.append(message)

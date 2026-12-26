@@ -4,23 +4,23 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import io
 import json
 from pathlib import Path
 import sqlite3
 
-from companion_v2.foundation.refs import ScopeKind, ScopeRef
-from companion_v2.screen.share import MANAGED_PEEK_PREFIX, session_id_from_task_id
-
-from .screen_source import ScreenSourceSettings, ShareUnavailable, capture_remote, fetch_share_session
+from .screen_source import ScreenSourceSettings, capture_remote
 
 
 SCHEMA = "companion.native-provider.v1"
 PLUGIN_ID = "astrbot_plugin_private_companion.screen"
 ACTION = "screen.capture"
 MAX_BYTES = 5 * 1024 * 1024
+BUSY_TIMEOUT_MS = 5000
+DEFAULT_ARTIFACT_TTL_SECONDS = 7 * 86400
+MAX_STORED_OPERATIONS = 200
 
 
 def screen_package_hash():
@@ -66,7 +66,18 @@ class NativeScreenProvider:
         with self._connect() as connection:
             connection.execute("""CREATE TABLE IF NOT EXISTS operations (
                 invocation_id TEXT PRIMARY KEY, request_json TEXT NOT NULL,
-                state TEXT NOT NULL, result_json TEXT, content BLOB)""")
+                state TEXT NOT NULL, result_json TEXT, content BLOB,
+                created_at TEXT NOT NULL DEFAULT '')""")
+            columns = {
+                row[1] for row in connection.execute("PRAGMA table_info(operations)").fetchall()
+            }
+            if "created_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE operations ADD COLUMN created_at TEXT NOT NULL DEFAULT ''"
+                )
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_operations_created_at ON operations(created_at)"
+            )
 
     @staticmethod
     def _required(value, field):
@@ -76,12 +87,89 @@ class NativeScreenProvider:
 
     @contextmanager
     def _connect(self):
-        connection = sqlite3.connect(self.database)
+        connection = sqlite3.connect(self.database, timeout=BUSY_TIMEOUT_MS / 1000.0)
         try:
+            connection.execute(f"PRAGMA busy_timeout={BUSY_TIMEOUT_MS}")
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
             with connection:
                 yield connection
         finally:
             connection.close()
+
+    def _prune_expired_on_conn(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        now_dt: datetime | None = None,
+        ttl_seconds: int = DEFAULT_ARTIFACT_TTL_SECONDS,
+        max_rows: int = MAX_STORED_OPERATIONS,
+    ) -> int:
+        now_utc = (now_dt or self.now()).astimezone(timezone.utc)
+        cutoff = (now_utc - timedelta(seconds=max(60, int(ttl_seconds)))).isoformat()
+        deleted = 0
+        cur = connection.execute(
+            "DELETE FROM operations WHERE state != 'pending' AND created_at != '' AND created_at < ?",
+            (cutoff,),
+        )
+        deleted += max(0, cur.rowcount or 0)
+        cap = max(1, int(max_rows))
+        cur2 = connection.execute(
+            """DELETE FROM operations WHERE state != 'pending' AND rowid NOT IN (
+                   SELECT rowid FROM operations ORDER BY rowid DESC LIMIT ?
+               )""",
+            (cap,),
+        )
+        deleted += max(0, cur2.rowcount or 0)
+        return deleted
+
+    def prune_expired(
+        self,
+        *,
+        ttl_seconds: int = DEFAULT_ARTIFACT_TTL_SECONDS,
+        max_rows: int = MAX_STORED_OPERATIONS,
+    ) -> int:
+        with self._connect() as connection:
+            return self._prune_expired_on_conn(
+                connection, ttl_seconds=ttl_seconds, max_rows=max_rows,
+            )
+
+    def _admit_or_replay(self, invocation_id: str, original: str, created_at: str):
+        with self._connect() as connection:
+            row = connection.execute(
+                "SELECT request_json, state, result_json FROM operations WHERE invocation_id = ?",
+                (invocation_id,),
+            ).fetchone()
+            if row is not None:
+                return row
+            connection.execute(
+                "INSERT INTO operations(invocation_id, request_json, state, result_json, content, created_at) "
+                "VALUES (?, ?, 'pending', NULL, NULL, ?)",
+                (invocation_id, original, created_at),
+            )
+            return None
+
+    def _store_succeeded(self, invocation_id: str, result_json: str, content: bytes) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE operations SET state='succeeded', result_json=?, content=? WHERE invocation_id=?",
+                (result_json, content, invocation_id),
+            )
+            self._prune_expired_on_conn(connection)
+
+    def _mark_unknown(self, invocation_id: str) -> None:
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE operations SET state='unknown' WHERE invocation_id=? AND state='pending'",
+                (invocation_id,),
+            )
+
+    def _load_artifact_row(self, invocation_id: str):
+        with self._connect() as connection:
+            return connection.execute(
+                "SELECT request_json, state, result_json, content FROM operations WHERE invocation_id=?",
+                (invocation_id,),
+            ).fetchone()
 
     def manifest(self):
         if self._closed:
@@ -113,28 +201,11 @@ class NativeScreenProvider:
         context = request.get("context")
         scope = context.get("audience", {}).get("scope", {}) if type(context) is dict else {}
         # 会话范围不是权限边界：V2 已在调用前按主体完成授权，这里只校验请求完整性。
-        if (type(scope) is not dict or type(request.get("parent_task_id", "")) is not str
+        if (type(scope) is not dict
                 or not all(isinstance(request.get(key), str) and request[key]
                            for key in ("invocation_id", "origin_key", "arguments_hash"))):
             raise ValueError("screen_native_context_invalid")
-        return scope
-
-    def source_allows(self, scope_key):
-        try:
-            settings = self.source.read()
-        except (OSError, ValueError):
-            return False
-        owner = settings["owner_scope_key"] if settings["mode"] == "remote" else ""
-        return not owner or owner == scope_key
-
-    def share_state(self, scope_key):
-        """Called from a worker thread because probing a collector can block."""
-        try:
-            settings = self.source.read()
-        except (OSError, ValueError):
-            return True, None
-        managed = settings["mode"] == "remote" and bool(settings["owner_scope_key"])
-        return managed, fetch_share_session(settings) if managed and settings["owner_scope_key"] == scope_key else None
+        return context
 
     @staticmethod
     def _result(request, state, *, result=None, content=None):
@@ -153,50 +224,23 @@ class NativeScreenProvider:
                 "artifacts": [artifact] if artifact else []}
 
     async def execute(self, request, *, before_dispatch):
-        scope = self._request(request)
+        self._request(request)
         original = _json(request)
+        invocation_id = request["invocation_id"]
+        created_at = self.now().astimezone(timezone.utc).isoformat()
         async with self._lock:
-            # Pin the source before admission; failures never select another device.
+            row = await asyncio.to_thread(self._admit_or_replay, invocation_id, original, created_at)
+            if row is not None:
+                if row[0] != original:
+                    raise ValueError("screen_native_original_changed")
+                if row[1] == "succeeded":
+                    return json.loads(row[2])
+                return self._result(request, "unknown")
             try:
-                settings = self.source.read()
-            except (OSError, ValueError):
-                return self._result(request, "failed")
-            owner = settings["owner_scope_key"] if settings["mode"] == "remote" else ""
-            parent = request.get("parent_task_id", "")
-            managed_peek = parent.startswith(MANAGED_PEEK_PREFIX)
-            session_id = session_id_from_task_id(parent) if managed_peek else None
-            if owner:
-                capture_scope = ScopeRef.restore(scope)
-                if capture_scope.kind is not ScopeKind.PRIVATE or capture_scope.key != owner:
-                    return self._result(request, "failed")
-                if parent.startswith("screen-peek-") and session_id is None:
-                    return self._result(request, "failed")
-            if managed_peek and (not owner or session_id is None):
-                return self._result(request, "failed")
-            with self._connect() as connection:
-                row = connection.execute("SELECT request_json, state, result_json FROM operations WHERE invocation_id = ?",
-                                         (request["invocation_id"],)).fetchone()
-                if row is not None:
-                    if row[0] != original:
-                        raise ValueError("screen_native_original_changed")
-                    if row[1] == "succeeded":
-                        return json.loads(row[2])
-                    if row[1] == "failed":
-                        return self._result(request, "failed")
-                    return self._result(request, "unknown")
-                connection.execute("INSERT INTO operations VALUES (?, ?, 'pending', NULL, NULL)",
-                                   (request["invocation_id"], original))
-            dispatched = False
-            try:
-                if owner and session_id is None:
-                    session = await asyncio.to_thread(fetch_share_session, settings)
-                    if session is None:
-                        raise ShareUnavailable("desktop sharing is closed")
-                    session_id = session.session_id
+                # Pin the source before admission; failures never select another device.
+                settings = await asyncio.to_thread(self.source.read)
                 before_dispatch()
-                dispatched = True
-                remote = (await asyncio.to_thread(capture_remote, settings, request["invocation_id"],
-                                                  now=self.now(), expected_session_id=session_id)
+                remote = (await asyncio.to_thread(capture_remote, settings, invocation_id, now=self.now())
                           if settings["mode"] == "remote" else None)
                 content = remote.content if remote is not None else await asyncio.to_thread(self.capture)
                 if type(content) is not bytes or not 0 < len(content) <= MAX_BYTES:
@@ -209,32 +253,24 @@ class NativeScreenProvider:
                             "window_title": remote.window_title if remote is not None else None,
                             "gaps": remote.gaps if remote is not None else
                                 ["other displays or obscured areas may be unseen"]})
-                with self._connect() as connection:
-                    connection.execute("UPDATE operations SET state='succeeded', result_json=?, content=? WHERE invocation_id=?",
-                                       (_json(result), content, request["invocation_id"]))
+                await asyncio.to_thread(self._store_succeeded, invocation_id, _json(result), content)
                 return result
             except asyncio.CancelledError:
+                try:
+                    self._mark_unknown(invocation_id)
+                except Exception:
+                    pass
                 raise
-            except Exception as error:
-                state = "failed" if isinstance(error, ShareUnavailable) or owner and not dispatched else "unknown"
-                with self._connect() as connection:
-                    connection.execute("UPDATE operations SET state=? WHERE invocation_id=?",
-                                       (state, request["invocation_id"]))
-                return self._result(request, state)
+            except Exception:
+                await asyncio.to_thread(self._mark_unknown, invocation_id)
+                return self._result(request, "unknown")
 
     async def read_artifact(self, request, *, before_dispatch):
-        scope = self._request(request)
-        settings = self.source.read()
-        if settings["mode"] == "remote" and settings["owner_scope_key"]:
-            capture_scope = ScopeRef.restore(scope)
-            if capture_scope.kind is not ScopeKind.PRIVATE or capture_scope.key != settings["owner_scope_key"]:
-                raise ValueError("screen_share_scope_denied")
+        self._request(request)
         before_dispatch()
         original = {key: value for key, value in request.items()
                     if key not in ("operation_id", "artifact_id", "content_hash")}
-        with self._connect() as connection:
-            row = connection.execute("SELECT request_json, state, result_json, content FROM operations WHERE invocation_id=?",
-                                     (request["invocation_id"],)).fetchone()
+        row = await asyncio.to_thread(self._load_artifact_row, request["invocation_id"])
         if row is None or row[0] != _json(original) or row[1] != "succeeded":
             raise ValueError("screen_native_artifact_unavailable")
         result = json.loads(row[2])

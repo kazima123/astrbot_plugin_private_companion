@@ -1747,10 +1747,17 @@ window.CompanionPricingWorkbench = (() => {
       return;
     }
     if (nextMode === "per_tier") {
-      const baseIn = rule.mode === "per_token" && rule.input !== "" ? rule.input : (fbSrc?.input != null ? String(fbSrc.input) : "");
-      const baseCached = rule.mode === "per_token" && rule.input_cached !== "" ? rule.input_cached : (fbSrc?.input_cached != null ? String(fbSrc.input_cached) : "");
-      const baseCreate = rule.mode === "per_token" && rule.cache_creation !== "" ? rule.cache_creation : (fbSrc?.cache_creation != null ? String(fbSrc.cache_creation) : "");
-      const baseOut = rule.mode === "per_token" && rule.output !== "" ? rule.output : (fbSrc?.output != null ? String(fbSrc.output) : "");
+      const baseCur = baseRule?.currency === "CNY" ? "CNY" : "USD";
+      const usdCny = p.data?.exchange_rate?.effective_usd_cny;
+      const seedFromFallback = raw => {
+        if (raw == null || raw === "") return "";
+        const converted = convertRateCurrency(raw, baseCur, prevCurrency, usdCny);
+        return converted == null ? "" : String(converted);
+      };
+      const baseIn = rule.mode === "per_token" && rule.input !== "" ? rule.input : seedFromFallback(fbSrc?.input);
+      const baseCached = rule.mode === "per_token" && rule.input_cached !== "" ? rule.input_cached : seedFromFallback(fbSrc?.input_cached);
+      const baseCreate = rule.mode === "per_token" && rule.cache_creation !== "" ? rule.cache_creation : seedFromFallback(fbSrc?.cache_creation);
+      const baseOut = rule.mode === "per_token" && rule.output !== "" ? rule.output : seedFromFallback(fbSrc?.output);
       p.draft.pricing_rules[targetKey] = {
         mode: "per_tier",
         currency: prevCurrency,
@@ -1941,7 +1948,7 @@ window.CompanionPricingWorkbench = (() => {
           </div>
           ${manualMode ? `<div class="pw-fx-manual">
             <span class="pw-inline-cap">手动汇率 (1 USD =)</span>
-            <span class="pw-unit-input"><input type="number" min="1" max="100" step="0.0001" data-pricing-manual-rate value="${esc(draft.exchange_rate.manual_usd_cny)}" placeholder="${effectiveRate.toFixed(4)}" ${locked ? "disabled" : ""}><i>CNY</i></span>
+            <span class="pw-unit-input"><input type="number" min="1" max="100" step="any" data-pricing-manual-rate value="${esc(draft.exchange_rate.manual_usd_cny)}" placeholder="${effectiveRate.toFixed(4)}" ${locked ? "disabled" : ""}><i>CNY</i></span>
           </div>` : ""}
           <p class="pw-ctrl-help">${esc(fxSourceLabel)}${esc(fxUpdated)}${fx.stale && !manualMode ? " · 已超过刷新周期，可手动刷新" : ""}</p>
         </div>
@@ -2076,7 +2083,7 @@ window.CompanionPricingWorkbench = (() => {
         ${[["input", "输入"], ["input_cached", "缓存命中"], ["output", "输出"], ["cache_creation", "缓存写入"]].map(([f, lbl]) => `
           <div class="pw-field">
             <span class="pw-label">${lbl} (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-sched-ovr-field="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule[f] ?? "")}" placeholder="留空继承" ${locked ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-sched-ovr-field="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule[f] ?? "")}" placeholder="留空继承" ${locked ? "disabled" : ""}>
           </div>`).join("")}
       </div>`;
     } else if (mode === "per_tier") {
@@ -2085,7 +2092,7 @@ window.CompanionPricingWorkbench = (() => {
         ${[["input", "基础输入"], ["input_cached", "基础缓存命中"], ["output", "基础输出"], ["cache_creation", "基础缓存写入"]].map(([f, lbl]) => `
           <div class="pw-field">
             <span class="pw-label">${lbl} (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-sched-ovr-base="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(base[f] ?? "")}" placeholder="必填" ${locked ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-sched-ovr-base="${f}" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(base[f] ?? "")}" placeholder="必填" ${locked ? "disabled" : ""}>
           </div>`).join("")}
       </div>`;
     } else if (mode === "tiered_expr") {
@@ -2096,7 +2103,7 @@ window.CompanionPricingWorkbench = (() => {
     } else {
       body = `<div class="pw-field">
         <span class="pw-label">${mode === "per_request" ? "每次请求单价" : "每次调用单价"} (${sym})</span>
-        <input type="number" min="0" max="1000000" step="0.0001" data-pricing-sched-ovr-price data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule.price ?? "")}" placeholder="0.01" ${locked ? "disabled" : ""}>
+        <input type="number" min="0" max="1000000" step="any" data-pricing-sched-ovr-price data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(rule.price ?? "")}" placeholder="0.01" ${locked ? "disabled" : ""}>
       </div>`;
     }
     return `<div class="pw-nested-override">
@@ -2163,7 +2170,7 @@ window.CompanionPricingWorkbench = (() => {
             <button type="button" data-pricing-sched-mode="${esc(pid)}" data-idx="${idx}" data-mode="override" aria-pressed="${isOverride}" class="${isOverride ? "on" : ""}" ${locked ? "disabled" : ""}>替换定价规则</button>
           </div>
           ${!isOverride ? `<div class="pw-inline-mult">
-            <span class="pw-unit-input"><input type="number" min="0" max="100" step="0.01" data-pricing-sched-mult data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(period.multiplier ?? "0.5")}" ${locked ? "disabled" : ""}><i>×</i></span>
+            <span class="pw-unit-input"><input type="number" min="0" max="100" step="any" data-pricing-sched-mult data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(period.multiplier ?? "0.5")}" ${locked ? "disabled" : ""}><i>×</i></span>
             <span class="pw-muted">填 0 表示该时段免费</span>
           </div>` : ""}
         </div>
@@ -2234,10 +2241,17 @@ window.CompanionPricingWorkbench = (() => {
       const candDualAttrs = candParts.dual
         ? ` data-pw-dual-src="${esc(candCustom.sourceId)}" data-pw-fiat="${esc(candParts.fiatText)}" data-pw-native="${esc(candParts.nativeText)}"`
         : "";
+      const srcLabel = String(c.source_label || c.source_id || "");
+      const vendorText = String(c.vendor || "").trim();
+      const showVendor = Boolean(
+        vendorText
+        && vendorText.toLowerCase() !== srcLabel.trim().toLowerCase()
+        && !srcLabel.toLowerCase().includes(vendorText.toLowerCase())
+      );
       return `<tr class="${isSelected ? "is-selected" : ""}">
         <td>
-          <span class="pw-cand-src">${esc(c.source_label || c.source_id)}</span>
-          ${c.is_own_gateway ? ' <span class="pw-badge is-ok">本网关</span>' : ""}
+          <span class="pw-cand-src">${esc(srcLabel)}</span>${showVendor ? ` <span class="pw-muted">· ${esc(vendorText)}</span>` : ""}
+          ${c.is_own_gateway ? ' <span class="pw-badge is-ok">本网关</span>' : ""}${c.official_match ? ' <span class="pw-badge is-ok">官方源</span>' : ""}
         </td>
         <td class="pw-mono">${esc(c.model_id)}</td>
         <td class="pw-num"${candDualAttrs}>${renderDualSummaryInner(c.rule, candCustom, candViewMode)}</td>
@@ -2281,24 +2295,24 @@ window.CompanionPricingWorkbench = (() => {
         <div class="pw-rate-grid">
           <div class="pw-field">
             <span class="pw-label">输入 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="input" data-pid="${esc(pid)}" value="${esc(activeRule.input ?? "")}" placeholder="${esc(ph.input || "例如 3.00")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="input" data-pid="${esc(pid)}" value="${esc(activeRule.input ?? "")}" placeholder="${esc(ph.input || "例如 3.00")}" ${disabledRate ? "disabled" : ""}>
           </div>
           <div class="pw-field">
             <span class="pw-label">缓存命中 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="input_cached" data-pid="${esc(pid)}" value="${esc(activeRule.input_cached ?? "")}" placeholder="${esc(ph.input_cached || "例如 0.30")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="input_cached" data-pid="${esc(pid)}" value="${esc(activeRule.input_cached ?? "")}" placeholder="${esc(ph.input_cached || "例如 0.30")}" ${disabledRate ? "disabled" : ""}>
           </div>
           <div class="pw-field">
             <span class="pw-label">输出 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="output" data-pid="${esc(pid)}" value="${esc(activeRule.output ?? "")}" placeholder="${esc(ph.output || "例如 15.00")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="output" data-pid="${esc(pid)}" value="${esc(activeRule.output ?? "")}" placeholder="${esc(ph.output || "例如 15.00")}" ${disabledRate ? "disabled" : ""}>
           </div>
           <div class="pw-field">
             <span class="pw-label">缓存写入 (${sym}/1M)</span>
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rate-field="cache_creation" data-pid="${esc(pid)}" value="${esc(activeRule.cache_creation ?? "")}" placeholder="${esc(ph.cache_creation || "默认同输入价")}" ${disabledRate ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rate-field="cache_creation" data-pid="${esc(pid)}" value="${esc(activeRule.cache_creation ?? "")}" placeholder="${esc(ph.cache_creation || "默认同输入价")}" ${disabledRate ? "disabled" : ""}>
           </div>
         </div>
         ${hasCustomRuleMult ? `<div class="pw-inline-row">
           <span class="pw-label">单条规则倍率</span>
-          <span class="pw-unit-input"><input type="number" min="0" max="100" step="0.01" data-pricing-rate-field="multiplier" data-pid="${esc(pid)}" value="${esc(activeRule.multiplier)}" ${locked ? "disabled" : ""}><i>×</i></span>
+          <span class="pw-unit-input"><input type="number" min="0" max="100" step="any" data-pricing-rate-field="multiplier" data-pid="${esc(pid)}" value="${esc(activeRule.multiplier)}" ${locked ? "disabled" : ""}><i>×</i></span>
           <span class="pw-muted">建议优先使用供应商聚类倍率；此处保留兼容。</span>
         </div>` : ""}
         <p class="pw-ctrl-help">留空自动继承目录或内置参考价；填 <code>0</code> 表示显式免费；缓存写入留空默认按输入单价计。</p>
@@ -2308,21 +2322,21 @@ window.CompanionPricingWorkbench = (() => {
     if (mode === "per_tier") {
       const base = activeRule.base || {};
       const ctxRows = (activeRule.context_tiers || []).map((t, idx) => `<div class="pw-tier-row">
-        <div class="pw-field"><span class="pw-label">上下文阈值 &gt; (Token)</span><input type="number" min="1" max="1000000000" step="1000" data-pricing-ctx-field="threshold_tokens" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.threshold_tokens)}" placeholder="如 128000" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输入</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">缓存命中</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="input_cached" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输出</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">缓存写入</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-ctx-field="cache_creation" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.cache_creation)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">上下文阈值 &gt; (Token)</span><input type="number" min="1" max="1000000000" step="1" data-pricing-ctx-field="threshold_tokens" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.threshold_tokens)}" placeholder="如 128000" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输入</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">缓存命中</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="input_cached" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输出</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">缓存写入</span><input type="number" min="0" max="1000000" step="any" data-pricing-ctx-field="cache_creation" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.cache_creation)}" placeholder="沿用基础" ${locked ? "disabled" : ""}></div>
         <button type="button" class="button small" data-pricing-del-ctx-tier="${esc(pid)}" data-idx="${idx}" ${locked ? "disabled" : ""}>删除</button>
       </div>`).join("");
 
       const svcRows = (activeRule.service_tiers || []).map((t, idx) => `<div class="pw-tier-row pw-tier-row--svc">
         <div class="pw-field"><span class="pw-label">服务档位 match</span><input type="text" data-pricing-svc-field="match" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.match)}" placeholder="如 priority / flex" maxlength="64" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输入倍率 ×</span><input type="number" min="0" max="100" step="0.05" data-pricing-svc-field="input_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">缓存读倍率 ×</span><input type="number" min="0" max="100" step="0.05" data-pricing-svc-field="input_cached_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached_multiplier)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">输出倍率 ×</span><input type="number" min="0" max="100" step="0.05" data-pricing-svc-field="output_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">绝对输入 (${sym})</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-svc-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
-        <div class="pw-field"><span class="pw-label">绝对输出 (${sym})</span><input type="number" min="0" max="1000000" step="0.0001" data-pricing-svc-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输入倍率 ×</span><input type="number" min="0" max="100" step="any" data-pricing-svc-field="input_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">缓存读倍率 ×</span><input type="number" min="0" max="100" step="any" data-pricing-svc-field="input_cached_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input_cached_multiplier)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">输出倍率 ×</span><input type="number" min="0" max="100" step="any" data-pricing-svc-field="output_multiplier" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output_multiplier)}" placeholder="如 2" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">绝对输入 (${sym})</span><input type="number" min="0" max="1000000" step="any" data-pricing-svc-field="input" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.input)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
+        <div class="pw-field"><span class="pw-label">绝对输出 (${sym})</span><input type="number" min="0" max="1000000" step="any" data-pricing-svc-field="output" data-pid="${esc(pid)}" data-idx="${idx}" value="${esc(t.output)}" placeholder="可选" ${locked ? "disabled" : ""}></div>
         <button type="button" class="button small" data-pricing-del-svc-tier="${esc(pid)}" data-idx="${idx}" ${locked ? "disabled" : ""}>删除</button>
       </div>`).join("");
 
@@ -2333,7 +2347,7 @@ window.CompanionPricingWorkbench = (() => {
             ${[["input", "基础输入 *"], ["input_cached", "基础缓存命中"], ["output", "基础输出 *"], ["cache_creation", "基础缓存写入"]].map(([f, lbl]) => `
               <div class="pw-field">
                 <span class="pw-label">${lbl}</span>
-                <input type="number" min="0" max="1000000" step="0.0001" data-pricing-tier-base="${f}" data-pid="${esc(pid)}" value="${esc(base[f] ?? "")}" placeholder="${f === "input" || f === "output" ? "必填" : "可选"}" ${locked ? "disabled" : ""}>
+                <input type="number" min="0" max="1000000" step="any" data-pricing-tier-base="${f}" data-pid="${esc(pid)}" value="${esc(base[f] ?? "")}" placeholder="${f === "input" || f === "output" ? "必填" : "可选"}" ${locked ? "disabled" : ""}>
               </div>`).join("")}
           </div>
         </div>
@@ -2420,7 +2434,7 @@ window.CompanionPricingWorkbench = (() => {
         <div class="pw-field">
           <span class="pw-label">${isReq ? "每次请求单价" : "每次调用单价"}</span>
           <span class="pw-unit-input">
-            <input type="number" min="0" max="1000000" step="0.0001" data-pricing-rule-price="${esc(pid)}" value="${esc(activeRule.price ?? "")}" placeholder="例如 0.01" ${locked ? "disabled" : ""}>
+            <input type="number" min="0" max="1000000" step="any" data-pricing-rule-price="${esc(pid)}" value="${esc(activeRule.price ?? "")}" placeholder="例如 0.01" ${locked ? "disabled" : ""}>
             <i>${esc(cur)} / ${isReq ? "次请求" : "次调用"}</i>
           </span>
         </div>
@@ -2679,7 +2693,7 @@ window.CompanionPricingWorkbench = (() => {
             <div class="pw-dual-rate-editor">
               <span class="pw-label">换算率</span>
               <span class="pw-unit-input">
-                <input type="number" min="0.0001" max="100000" step="0.01" data-pricing-custom-rate-input="${esc(linkedSrc.source_id)}" value="${esc(rateInputVal)}" aria-label="自定义币种折算率" ${locked ? "disabled" : ""}>
+                <input type="number" min="0.0001" max="100000" step="any" data-pricing-custom-rate-input="${esc(linkedSrc.source_id)}" value="${esc(rateInputVal)}" aria-label="自定义币种折算率" ${locked ? "disabled" : ""}>
                 <i>${esc(linkedCustomInfo.symbol)} = ${esc(linkedCustomInfo.fiatSym)}1</i>
               </span>
               <button type="button" class="button small" data-pricing-custom-rate-apply="${esc(linkedSrc.source_id)}" ${locked ? "disabled" : ""}>应用</button>
@@ -2742,7 +2756,7 @@ window.CompanionPricingWorkbench = (() => {
         <div class="pw-cluster-actions">
           <div class="pw-mult-editor">
             <span class="pw-label">聚类倍率</span>
-            <span class="pw-unit-input"><input type="number" min="0" max="100" step="0.01" data-pricing-cluster-mult-input="${esc(cid)}" value="${esc(multInputVal)}" aria-label="设置聚类倍率" ${locked ? "disabled" : ""}><i>×</i></span>
+            <span class="pw-unit-input"><input type="number" min="0" max="100" step="any" data-pricing-cluster-mult-input="${esc(cid)}" value="${esc(multInputVal)}" aria-label="设置聚类倍率" ${locked ? "disabled" : ""}><i>×</i></span>
             <button type="button" class="button small primary" data-pricing-cluster-mult-apply="${esc(cid)}" ${locked ? "disabled" : ""}>应用</button>
             ${mult !== 1 ? `<button type="button" class="button small" data-pricing-cluster-mult-reset="${esc(cid)}" ${locked ? "disabled" : ""}>恢复 1×</button>` : ""}
           </div>
@@ -2878,24 +2892,31 @@ window.CompanionPricingWorkbench = (() => {
 
   function handleInput(ctx, event) {
     const {p, render, root} = ctx;
+    const renderOnChange = typeof ctx.renderAfterChange === "function" ? ctx.renderAfterChange : render;
     const t = event.target;
     if (!t || !p.data || !p.draft || p.loading || isBusy(p)) return;
     const isChange = event.type === "change";
 
     if (t.matches("[data-pricing-search]")) {
-      p.search = t.value || "";
+      if (event.isComposing) return;
+      const nextVal = t.value || "";
+      if (isChange && nextVal === (p.search || "")) return;
+      const selStart = typeof t.selectionStart === "number" ? t.selectionStart : nextVal.length;
+      const selEnd = typeof t.selectionEnd === "number" ? t.selectionEnd : selStart;
+      p.search = nextVal;
       render();
       try {
         const next = root()?.querySelector?.("[data-pricing-search]");
         if (next && typeof next.focus === "function") {
           next.focus();
-          next.setSelectionRange?.(next.value.length, next.value.length);
+          next.setSelectionRange?.(selStart, selEnd);
         }
       } catch {}
       return;
     }
 
     if (t.matches("[data-pricing-builtin-presets]")) {
+      if (!isChange) return;
       p.draft.use_builtin_presets = Boolean(t.checked);
       p.bad = false; p.notice = "";
       render();
@@ -2903,6 +2924,7 @@ window.CompanionPricingWorkbench = (() => {
     }
 
     if (t.matches("[data-pricing-auto-daily]")) {
+      if (!isChange) return;
       p.draft.price_sync.auto_daily = Boolean(t.checked);
       p.bad = false; p.notice = "";
       render();
@@ -2912,19 +2934,20 @@ window.CompanionPricingWorkbench = (() => {
     if (t.matches("[data-pricing-manual-rate]")) {
       p.draft.exchange_rate.manual_usd_cny = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
     const multInputCid = t.dataset?.pricingClusterMultInput;
     if (multInputCid) {
       p.clusterMultDraft[multInputCid] = t.value;
-      if (isChange) render();
+      if (isChange) renderOnChange();
       return;
     }
 
     const groupSelectCid = t.dataset?.pricingGroupSelect;
     if (groupSelectCid) {
+      if (!isChange) return;
       if (t.value !== "") {
         p.clusterMultDraft[groupSelectCid] = t.value;
         p.bad = false;
@@ -2936,6 +2959,7 @@ window.CompanionPricingWorkbench = (() => {
 
     const srcCurId = t.dataset?.pricingSourceCurrency;
     if (srcCurId) {
+      if (!isChange) return;
       if (p.sourceRateDraft) delete p.sourceRateDraft[srcCurId];
       void updateSourceCurrency(ctx, srcCurId, t.value, {fiatPerBaseUnit: null});
       return;
@@ -2951,6 +2975,7 @@ window.CompanionPricingWorkbench = (() => {
     // Rule currency select (enabled for all 5 modes including tiered_expr)
     const curPid = t.dataset?.pricingRuleCurrency;
     if (curPid) {
+      if (!isChange) return;
       const item = findProvider(p.data, curPid);
       if (!item) return;
       const {key, rule} = ensureDraftRule(p, item, activeModelFor(p, item));
@@ -2964,6 +2989,7 @@ window.CompanionPricingWorkbench = (() => {
     // Rule free toggle
     const freePid = t.dataset?.pricingRuleFree;
     if (freePid) {
+      if (!isChange) return;
       const item = findProvider(p.data, freePid);
       if (!item) return;
       const model = activeModelFor(p, item);
@@ -2996,7 +3022,7 @@ window.CompanionPricingWorkbench = (() => {
       const {rule} = ensureDraftRule(p, item, activeModelFor(p, item));
       rule[rateField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3009,7 +3035,7 @@ window.CompanionPricingWorkbench = (() => {
       rule.base ||= {input: "", input_cached: "", cache_creation: "", output: ""};
       rule.base[tierBaseField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3022,7 +3048,7 @@ window.CompanionPricingWorkbench = (() => {
       const idx = Number(t.dataset.idx);
       if (rule.context_tiers?.[idx]) rule.context_tiers[idx][ctxField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3035,7 +3061,7 @@ window.CompanionPricingWorkbench = (() => {
       const idx = Number(t.dataset.idx);
       if (rule.service_tiers?.[idx]) rule.service_tiers[idx][svcField] = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3048,7 +3074,7 @@ window.CompanionPricingWorkbench = (() => {
       rule[exprField] = t.value;
       delete p.exprResults[key];
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3062,7 +3088,7 @@ window.CompanionPricingWorkbench = (() => {
       if (rule.tiers?.[idx]) rule.tiers[idx][exprTierField] = t.value;
       delete p.exprResults[key];
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3074,13 +3100,14 @@ window.CompanionPricingWorkbench = (() => {
       const {rule} = ensureDraftRule(p, item, activeModelFor(p, item));
       rule.price = t.value;
       p.bad = false; p.notice = "";
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
     // Schedule enabled toggle
     const schedEnabledPid = t.dataset?.pricingSchedEnabled;
     if (schedEnabledPid) {
+      if (!isChange) return;
       const item = findProvider(p.data, schedEnabledPid);
       if (!item) return;
       const model = activeModelFor(p, item);
@@ -3102,6 +3129,7 @@ window.CompanionPricingWorkbench = (() => {
     // Schedule timezone select/custom
     const tzSelectPid = t.dataset?.pricingSchedTzSelect;
     if (tzSelectPid) {
+      if (!isChange) return;
       const item = findProvider(p.data, tzSelectPid);
       if (!item) return;
       const {schedule} = ensureDraftSchedule(p, item, activeModelFor(p, item));
@@ -3115,7 +3143,7 @@ window.CompanionPricingWorkbench = (() => {
       if (!item) return;
       const {schedule} = ensureDraftSchedule(p, item, activeModelFor(p, item));
       schedule.timezone = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
 
@@ -3131,10 +3159,11 @@ window.CompanionPricingWorkbench = (() => {
 
     if (t.matches("[data-pricing-sched-name]")) {
       period.name = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-allday]")) {
+      if (!isChange) return;
       period.all_day = Boolean(t.checked);
       if (period.all_day) { period.start = "00:00"; period.end = "24:00"; }
       else if (period.end === "24:00") { period.start = "23:00"; period.end = "07:00"; }
@@ -3143,20 +3172,21 @@ window.CompanionPricingWorkbench = (() => {
     }
     if (t.matches("[data-pricing-sched-start]")) {
       period.start = t.value || "00:00";
-      render();
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-end]")) {
       period.end = t.value || "24:00";
-      render();
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-mult]")) {
       period.multiplier = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-mode]")) {
+      if (!isChange) return;
       const nextMode = t.value;
       const prevCur = period.override?.currency === "CNY" ? "CNY" : "USD";
       period.override = cloneRuleForDraft(
@@ -3169,6 +3199,7 @@ window.CompanionPricingWorkbench = (() => {
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-currency]")) {
+      if (!isChange) return;
       period.override ||= cloneRuleForDraft({mode: "per_token", currency: "USD"});
       period.override.currency = t.value === "CNY" ? "CNY" : "USD";
       render();
@@ -3177,26 +3208,26 @@ window.CompanionPricingWorkbench = (() => {
     if (t.dataset?.pricingSchedOvrField) {
       period.override ||= cloneRuleForDraft({mode: "per_token", currency: "USD"});
       period.override[t.dataset.pricingSchedOvrField] = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.dataset?.pricingSchedOvrBase) {
       period.override ||= cloneRuleForDraft({mode: "per_tier", currency: "USD", base: {}});
       period.override.base ||= {};
       period.override.base[t.dataset.pricingSchedOvrBase] = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-expr]")) {
       period.override ||= cloneRuleForDraft({mode: "tiered_expr", currency: "USD", expr: ""});
       period.override.expr = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
       return;
     }
     if (t.matches("[data-pricing-sched-ovr-price]")) {
       period.override ||= cloneRuleForDraft({mode: "per_turn", currency: "USD", price: ""});
       period.override.price = t.value;
-      if (isChange) render(); else syncSaveButtonsInPlace(ctx);
+      if (isChange) { syncSaveButtonsInPlace(ctx); renderOnChange(); } else syncSaveButtonsInPlace(ctx);
     }
   }
 

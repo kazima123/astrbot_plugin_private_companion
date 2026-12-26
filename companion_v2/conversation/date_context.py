@@ -42,7 +42,14 @@ _ALMANAC_YI = ("整理房间", "写字", "散步", "读书", "听歌", "轻度�
 _ALMANAC_JI = ("熬夜", "冲动发言", "硬撑", "反复纠结", "过度解释", "临时加压", "情绪化决定")
 
 CALENDAR_INSTRUCTION = (
-    "日历材料只表示按指定时区从本轮时间计算出的环境背景，不是用户事实证据。本轮问候与时间措辞以 local_calendar_context 的 local_date、local_time 和 period 为准，不沿用历史消息里的时段；下午不说早安或早上好，拿不准时省略时段问候。若含 interaction_gap（距上次互动的时间跨度：in_flow、same_day_pause、overnight、days_apart），将其作为重逢与承接节奏的自然体感：隔夜或隔了几天再聊时先自然打招呼或顺手带过时隔，不把几天前的话头当成上一秒刚说完直接硬接；同一对话流（in_flow）内则保持连贯不重复寒暄。同一对话流里不要压缩真实耗时：刚说去煮饭、洗澡、出门、取快递等需要时间的事，下一轮不能只隔一两分钟就宣称已经做好、洗完或到了；先看 interaction_gap.elapsed_minutes 和 local_time，按常识耗时推进（例如煮饭通常至少二十分钟），时间不够就继续说在忙或快好了，只有间隔足够或用户明确说时间过去了才承接完成。用户询问“今天/明天是什么日子”或类似日期概览时，先检查同一作用域中明确的个人日期参考，再补充星期、农历、节气和节日；不要让通用日历标签遮住已明确配置的生日。固定节日名不代表放假、调休、节气或现实事件；农历不可用时不猜测或补全。角色年度日历只说明配置中明确列出的当天放假、调休、节气及未来三日节气；未列日期和未配置年份均为未知，不推断为没有，也不用这份材料改写可信身份、权限、来源或用户经历。"
+    "日历材料只表示按指定时区从本轮时间计算出的环境背景。"
+    "local_calendar_context 的 local_date、local_time 和 period 是本轮日期、时间与时段。"
+    "interaction_gap 描述与上次互动的间隔，elapsed_minutes 是实际经过的分钟数。"
+    "结合活动记录和实际经过的时间理解进度。只有材料支持时，才说煮饭、出门等活动已经完成。"
+    "询问“今天或明天是什么日子”时，可参考当前作用域的个人日期以及星期、农历、节气和节日。"
+    "固定节日名不代表放假、调休、节气或现实事件。农历不可用时不补全。"
+    "角色年度日历只提供配置中明确列出的放假、调休、当天及未来三日节气。未列日期和未配置年份均为未知。"
+    "用户经历、身份与权限以对应的可信记录为准。"
 )
 PERSONAL_DATE_INSTRUCTION = (
     "personal_date_context 只来自当前角色档案、当前私聊对象资料中明确填写且能可靠解析的生日，"
@@ -148,8 +155,15 @@ ALMANAC_INSTRUCTION = (
 )
 
 
-def project_interaction_gap(at: datetime, previous_at: datetime | str | None,
-                            timezone_name: str = "Asia/Shanghai") -> dict[str, object] | None:
+def project_interaction_gap(
+    at: datetime,
+    previous_at: datetime | str | None,
+    timezone_name: str = "Asia/Shanghai",
+    *,
+    awaiting_proactive_reply: bool = False,
+    intervening_messages: int | None = None,
+    thread_state: str | None = None,
+) -> dict[str, object] | None:
     """Classify the elapsed gap since the previous turn in this conversation window."""
     if previous_at is None:
         return None
@@ -181,11 +195,16 @@ def project_interaction_gap(at: datetime, previous_at: datetime | str | None,
         band = "same_day_pause"
     else:
         band = "in_flow"
-    return {
+    result: dict[str, object] = {
         "band": band,
         "elapsed_minutes": elapsed_minutes,
         "days_apart": max(0, day_diff),
     }
+    if awaiting_proactive_reply or thread_state is not None:
+        result["thread_state"] = thread_state or "awaiting_reply_to_proactive"
+        result["last_proactive_sent_local"] = local_prev.strftime("%Y-%m-%d %H:%M")
+        result["intervening_messages"] = 0 if intervening_messages is None else max(0, int(intervening_messages))
+    return result
 
 
 def _format_lunar(year: object, month: object, lunar_day: object, leap: object = False) -> str | None:
@@ -240,7 +259,7 @@ def period_label(hour: int) -> str:
     return "夜里"
 
 
-def _holiday_projection(day: date, country: str, configured_day=None) -> dict[str, object]:
+def holiday_projection(day: date, country: str, configured_day=None) -> dict[str, object]:
     if configured_day is not None and configured_day.makeup_workday is not None:
         return {"kind": "makeup_workday", "label": configured_day.makeup_workday,
                 "source": "operator_configured_annual_calendar"}
@@ -290,7 +309,7 @@ def project_local_date(at: datetime, timezone_name: str = "Asia/Shanghai",
         "local_time": local.strftime("%H:%M"),
         "period": period_label(local.hour),
         "fixed_gregorian_holiday": FIXED_HOLIDAYS.get((local.month, local.day)),
-        "holiday": ({"status": "available", **_holiday_projection(local.date(), holiday_country)}
+        "holiday": ({"status": "available", **holiday_projection(local.date(), holiday_country)}
                     if holiday_enabled else {"status": "disabled"}),
         "lunar_date": lunar,
         "lunar_status": ("available" if lunar is not None else "unavailable") if lunar_enabled else "disabled",
@@ -323,7 +342,7 @@ def project_local_date(at: datetime, timezone_name: str = "Asia/Shanghai",
         }
     if holiday_enabled and annual_calendars is not None and calendar is not None:
         if configured_day.holiday is not None or configured_day.makeup_workday is not None:
-            result["holiday"] = {"status": "available", **_holiday_projection(
+            result["holiday"] = {"status": "available", **holiday_projection(
                 local.date(), holiday_country, configured_day)}
     automatic = {"status": "disabled", "today": [], "upcoming": [], "source": "host_solar_term_port"}
     if automatic_solar_terms_enabled:

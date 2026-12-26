@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import replace
+import hashlib
 import inspect
 import logging
 from pathlib import Path
@@ -23,7 +24,7 @@ from .settings import ExtensionSettings
 IMAGE_EXTENSION_ID = "image"
 SCREEN_EXTENSION_ID = "companion.screen.native"
 LEGACY_SCREEN_EXTENSION_ID = "companion.screen"
-MANAGED_EXTENSIONS = frozenset({"content", "reality", "together", "game", "live",
+MANAGED_EXTENSIONS = frozenset({"content", "reality", "together", "live",
     IMAGE_EXTENSION_ID, SCREEN_EXTENSION_ID, LEGACY_SCREEN_EXTENSION_ID})
 
 
@@ -150,14 +151,37 @@ def _configure_screen_provider_sqlite(provider, *, busy_timeout_ms: int = 5000):
     return provider
 
 
+def _bundled_module_hash(name: str) -> str:
+    """Return the runtime artifact hash for a bundled non-image/screen module."""
+    if name == "content":
+        from companion_v2.content.provider import package_hash
+        return package_hash()
+    if name == "together":
+        from companion_v2.together.provider import _package_hash
+        return _package_hash()
+    if name == "reality":
+        from companion_v2.reality.provider import _package_hash
+        return _package_hash()
+    if name == "live":
+        from companion_v2.live import provider as live_provider
+        return hashlib.sha256(Path(live_provider.__file__).read_bytes()).hexdigest()
+    raise ValueError(f"unsupported bundled module hash target: {name}")
+
+
+def _bundled_module_version(name: str) -> str:
+    """Derive SemVer build-metadata version so in-release updates keep old descriptors immutable."""
+    return f"{PRODUCT_VERSION}+{name}.{_bundled_module_hash(name)[:12]}"
+
+
 def create_bundled_extension(data_root, name, *, now=None, context=None, controller=None):
     root = Path(data_root).resolve()
     factory = lambda: create_bundled_extension(root, name, now=now, context=context, controller=controller)
     if name == "content":
         from companion_v2.content.assembly import build_provider
         from companion_v2.content.provider import PLUGIN_ID
-        port = build_provider(root / "extensions" / name, version=PRODUCT_VERSION, live=lambda: None)
-        return BundledNativeLease(PLUGIN_ID, port, factory=factory,
+        version = _bundled_module_version(name)
+        port = build_provider(root / "extensions" / name, version=version, live=lambda: None)
+        return BundledNativeLease(PLUGIN_ID, port, factory=factory, package_version=version,
             furniture=FurnitureDescriptor(name, name, "创作书架", name))
     if name == "image":
         # Rebuilt transports can differ within one public release. Keep each
@@ -177,13 +201,11 @@ def create_bundled_extension(data_root, name, *, now=None, context=None, control
         return BundledNativeLease(SCREEN_PACKAGE_ID, port, factory=factory, package_version=version,
             furniture=FurnitureDescriptor(name, SCREEN_EXTENSION_ID, "屏幕台", name))
     from importlib import import_module
-    labels = {"reality": "现实设备台", "together": "共处电话", "game": "游戏棋桌", "live": "直播与表演"}
+    labels = {"reality": "现实设备台", "together": "共处电话", "live": "直播与表演"}
     config = ExtensionSettings(root, name)
     module = import_module("." + name + ".runtime", __package__)
     runtime = getattr(module, name.title() + "Runtime")(context, config, config.root, controller)
-    # Local game maintenance is a new immutable descriptor, retaining 7.1.3
-    # and its grants as the predecessor rather than replacing its artifact.
-    version = PRODUCT_VERSION + "+game.20261109.2" if name == "game" else PRODUCT_VERSION
+    version = _bundled_module_version(name)
     return BundledNativeLease("astrbot_plugin_private_companion." + name,
         runtime.build_native(version), api=runtime, factory=factory, package_version=version,
         furniture=FurnitureDescriptor(name, name, labels[name], name))
@@ -194,7 +216,7 @@ def create_bundled_extensions(data_root: Path, *, now=None, context=None, contro
     leases, issues = [], []
     names = ["content", "image", "screen"]
     if context is not None and controller is not None:
-        names.extend(("reality", "together", "game", "live"))
+        names.extend(("reality", "together", "live"))
     for name in names:
         try:
             leases.append(create_bundled_extension(root, name, now=now, context=context, controller=controller))

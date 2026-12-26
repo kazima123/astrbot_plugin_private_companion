@@ -17,6 +17,8 @@ import it without creating a configuration-layer cycle.
 """
 
 from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal, Protocol
 
 
 GROUP = "conversation.humanized"
@@ -26,6 +28,18 @@ PROMPT_FIELD = "humanized_expression_prompt"
 MAX_PROMPT_CHARS = 4000
 PROMPT_STYLE_MODES = frozenset(("constraint", "free", "guided"))
 DEFAULT_PROMPT_STYLE = "free"
+
+ReplyLengthPreference = Literal["compact_chat", "concise", "balanced", "detailed", "custom"]
+REPLY_LENGTH_PREFERENCES = frozenset(("compact_chat", "concise", "balanced", "detailed", "custom"))
+DEFAULT_REPLY_LENGTH_PREFERENCE: ReplyLengthPreference = "balanced"
+
+AttentionDriftLevel = Literal["off", "subtle", "lively", "scattered"]
+ATTENTION_DRIFT_LEVELS = frozenset(("off", "subtle", "lively", "scattered"))
+DEFAULT_ATTENTION_DRIFT_LEVEL: AttentionDriftLevel = "off"
+
+AttentionAnchorPolicy = Literal["strict", "balanced", "loose"]
+ATTENTION_ANCHOR_POLICIES = frozenset(("strict", "balanced", "loose"))
+DEFAULT_ATTENTION_ANCHOR_POLICY: AttentionAnchorPolicy = "balanced"
 GUIDED_PROMPT = "沿用当前人格与关系，结合本轮语境自然回应；像熟悉的真实伙伴那样接住话头、带着当下情绪与生活气息回应，语气、篇幅、结构和表达方式由你自行判断，不必套用固定模板。"
 DEFAULT_PROMPT = """沿用当前人格的用词、性格和关系距离；这些要求只影响表达，不改变事实、来源、权限或本轮任务。
 日常聊天先回应对方此刻最想说的一点，再给出自己的具体反应；需要确认理解时简短核对，平常不要先复述或总结对方的话。可以好奇、打趣、护短、偏心、认真或安静，情绪有来由，也可顺手带出自己刚经历的小事或想法，不把每句话改写成摘要、安慰模板或说明文。
@@ -93,3 +107,208 @@ def instruction(values=None):
 def block(values=None):
     text = instruction(values)
     return "\n" + text if text else ""
+
+
+@dataclass(frozen=True)
+class ReplyLengthSpec:
+    """Static Zone A guidance & passive cadence essay-drift thresholds for one length tier."""
+
+    preference: str
+    zone_a_instruction: str
+    essay_assistant_min_chars: int
+    essay_assistant_latest_min_chars: int
+    essay_comfort_extreme_chars: int
+    single_turn_casual_trigger: bool = False
+
+
+class ReplyLengthPolicy(Protocol):
+    def spec(self) -> ReplyLengthSpec: ...
+
+
+@dataclass(frozen=True)
+class _StaticReplyLengthPolicy:
+    _spec: ReplyLengthSpec
+
+    def spec(self) -> ReplyLengthSpec:
+        return self._spec
+
+
+REPLY_LENGTH_POLICY_REGISTRY: MappingProxyType[str, ReplyLengthPolicy] = MappingProxyType({
+    "compact_chat": _StaticReplyLengthPolicy(ReplyLengthSpec(
+        preference="compact_chat",
+        zone_a_instruction=(
+            "日常回复篇幅倾向（碎片短聊）：日常闲聊顺手短碎、无字数下限——"
+            "能 1 个字、一个语气词或一个标点接住（如“嗯”“行”“？”等贴合自身口吻的极短反应）就直接一条停住，无需硬凑字数或强补第二条；"
+            "日常短句多在十来字以内，一泡只说一个短念头，少用逗号把多个意思焊成长句，"
+            "直接抛反应或判断、不先复述对方原话；"
+            "当话题本身需要说清来龙去脉、对方认真求助或倾诉，或聊到角色真正上心想多说几句的事时，"
+            "顺着角色性格自然放开展开，别机械截断。"
+        ),
+        essay_assistant_min_chars=55,
+        essay_assistant_latest_min_chars=55,
+        essay_comfort_extreme_chars=180,
+        single_turn_casual_trigger=True,
+    )),
+    "concise": _StaticReplyLengthPolicy(ReplyLengthSpec(
+        preference="concise",
+        zone_a_instruction=(
+            "日常回复篇幅倾向（简短聊天感）：轻松闲聊优先收敛在 1–2 句、约 30–80 字，"
+            "顺着自身口吻直接接话，话说到位就停，免去寒暄铺垫、复述来意与句尾反问总结；"
+            "遇到对方明确提问、请教步骤、排障或希望展开的话题，则自然放宽把话说透，不生硬截断。"
+        ),
+        essay_assistant_min_chars=90,
+        essay_assistant_latest_min_chars=90,
+        essay_comfort_extreme_chars=220,
+        single_turn_casual_trigger=True,
+    )),
+    "balanced": _StaticReplyLengthPolicy(ReplyLengthSpec(
+        preference="balanced",
+        zone_a_instruction="",
+        essay_assistant_min_chars=180,
+        essay_assistant_latest_min_chars=160,
+        essay_comfort_extreme_chars=320,
+        single_turn_casual_trigger=False,
+    )),
+    "detailed": _StaticReplyLengthPolicy(ReplyLengthSpec(
+        preference="detailed",
+        zone_a_instruction=(
+            "日常回复篇幅倾向（细致展开）：日常交流与分享时，可顺着角色自身口吻更从容地铺开眼前细节、"
+            "具体感受或想法脉络，保持连贯自然的口语叙事，不列提纲，也不套用客套收尾。"
+        ),
+        essay_assistant_min_chars=360,
+        essay_assistant_latest_min_chars=320,
+        essay_comfort_extreme_chars=520,
+        single_turn_casual_trigger=False,
+    )),
+    "custom": _StaticReplyLengthPolicy(ReplyLengthSpec(
+        preference="custom",
+        zone_a_instruction="",
+        essay_assistant_min_chars=180,
+        essay_assistant_latest_min_chars=160,
+        essay_comfort_extreme_chars=320,
+        single_turn_casual_trigger=False,
+    )),
+})
+
+
+def resolve_reply_length_policy(preference: str | None) -> ReplyLengthPolicy:
+    """Resolve reply length preference strategy from ``REPLY_LENGTH_POLICY_REGISTRY``."""
+    key = str(preference or DEFAULT_REPLY_LENGTH_PREFERENCE).strip().lower()
+    return REPLY_LENGTH_POLICY_REGISTRY.get(key, REPLY_LENGTH_POLICY_REGISTRY[DEFAULT_REPLY_LENGTH_PREFERENCE])
+
+
+def reply_length_instruction(preference: str | None) -> str:
+    """Return static Zone A instruction for ``reply_length_preference`` (empty for balanced/custom)."""
+    return resolve_reply_length_policy(preference).spec().zone_a_instruction
+
+
+class AttentionDriftPolicy(Protocol):
+    def instruction(self) -> str: ...
+
+
+@dataclass(frozen=True)
+class _StaticAttentionDriftPolicy:
+    _instruction: str
+
+    def instruction(self) -> str:
+        return self._instruction
+
+
+ATTENTION_DRIFT_POLICY_REGISTRY: MappingProxyType[str, AttentionDriftPolicy] = MappingProxyType({
+    "off": _StaticAttentionDriftPolicy(""),
+    "subtle": _StaticAttentionDriftPolicy(
+        "话题联想延伸（轻度）：闲聊触及眼熟的细节或意象时，可顺着角色性情偶尔带出半句自然联想或即时感触，"
+        "单轮最多自然拐弯一次；遇到直接提问、求助、排障或认真倾诉时绝不无视，先稳稳回应正事、绝不跑偏。"
+    ),
+    "lively": _StaticAttentionDriftPolicy(
+        "话题联想延伸（灵动）：轻松闲聊时可顺着角色脾气捕捉话里的小趣味，自然发散一句贴合人设的联想或打趣切口，"
+        "单轮最多自然拐弯一次；遇到直接提问、求助、办正事或低落倾诉时立刻收心，绝不无视对方的核心意思。"
+    ),
+    "scattered": _StaticAttentionDriftPolicy(
+        "话题联想延伸（跳跃）：漫无目的闲聊时可像真人思绪微飘那样，顺着某个词眼跳到眼前小事或脑海碎片，"
+        "但单轮最多自然拐弯一次，绝不无视对方的直接提问、求助或明确话头。"
+    ),
+})
+
+ATTENTION_ANCHOR_POLICY_INSTRUCTIONS: MappingProxyType[str, str] = MappingProxyType({
+    "strict": "收束方式（严格）：联想点到即止，半句之后立刻落回对方刚聊的核心话题。",
+    "balanced": "收束方式（均衡）：顺口带出联想后，自然轻巧地把话头绕回当下语境。",
+    "loose": "收束方式（松弛）：纯闲聊时不必刻意总结拉回，可顺着话风自然流淌；若有直接提问仍须先答清。",
+})
+
+
+@dataclass(frozen=True)
+class AttentionDriftConfig:
+    """Two-axis attention drift (``drift_level`` x ``anchor_policy``) with optional group override."""
+
+    drift_level: AttentionDriftLevel = DEFAULT_ATTENTION_DRIFT_LEVEL
+    anchor_policy: AttentionAnchorPolicy = DEFAULT_ATTENTION_ANCHOR_POLICY
+    group_drift_level: AttentionDriftLevel | None = None
+    group_anchor_policy: AttentionAnchorPolicy | None = None
+
+    def __post_init__(self) -> None:
+        if self.drift_level not in ATTENTION_DRIFT_LEVELS:
+            raise ValueError(f"unsupported attention drift level: {self.drift_level!r}")
+        if self.anchor_policy not in ATTENTION_ANCHOR_POLICIES:
+            raise ValueError(f"unsupported attention anchor policy: {self.anchor_policy!r}")
+        if self.group_drift_level is not None and self.group_drift_level not in ATTENTION_DRIFT_LEVELS:
+            raise ValueError(f"unsupported group attention drift level: {self.group_drift_level!r}")
+        if self.group_anchor_policy is not None and self.group_anchor_policy not in ATTENTION_ANCHOR_POLICIES:
+            raise ValueError(f"unsupported group attention anchor policy: {self.group_anchor_policy!r}")
+
+    def for_scope(self, scope: str = "private") -> tuple[str, str]:
+        """Resolve effective ``(drift_level, anchor_policy)`` for ``'group'`` or ``'private'``."""
+        is_group = str(scope or "").strip().lower() == "group"
+        level = (self.group_drift_level if is_group and self.group_drift_level is not None else self.drift_level)
+        anchor = (
+            self.group_anchor_policy
+            if is_group and self.group_anchor_policy is not None
+            else self.anchor_policy
+        )
+        return level, anchor
+
+    def instruction(self, *, scope: str = "private") -> str:
+        level, anchor = self.for_scope(scope)
+        return attention_drift_instruction(level, anchor_policy=anchor)
+
+
+def resolve_attention_drift_policy(level: str | None) -> AttentionDriftPolicy:
+    """Resolve attention drift strategy from ``ATTENTION_DRIFT_POLICY_REGISTRY``."""
+    key = str(level or DEFAULT_ATTENTION_DRIFT_LEVEL).strip().lower()
+    return ATTENTION_DRIFT_POLICY_REGISTRY.get(key, ATTENTION_DRIFT_POLICY_REGISTRY[DEFAULT_ATTENTION_DRIFT_LEVEL])
+
+
+def resolve_attention_anchor_policy(anchor_policy: str | None) -> str:
+    """Validate and normalize ``anchor_policy`` (defaults to ``'balanced'``)."""
+    key = str(anchor_policy or DEFAULT_ATTENTION_ANCHOR_POLICY).strip().lower()
+    return key if key in ATTENTION_ANCHOR_POLICIES else DEFAULT_ATTENTION_ANCHOR_POLICY
+
+
+def attention_drift_instruction(
+    level: str | None,
+    *,
+    anchor_policy: str | None = None,
+    scope: str = "private",
+    group_level: str | None = None,
+    group_anchor_policy: str | None = None,
+) -> str:
+    """Return static Zone A instruction for 2-axis attention drift (empty when effective level is ``off``)."""
+    is_group = str(scope or "").strip().lower() == "group"
+    eff_level = (
+        group_level
+        if is_group and isinstance(group_level, str) and group_level.strip()
+        else level
+    )
+    base = resolve_attention_drift_policy(eff_level).instruction()
+    if not base:
+        return ""
+    eff_anchor_raw = (
+        group_anchor_policy
+        if is_group and isinstance(group_anchor_policy, str) and group_anchor_policy.strip()
+        else anchor_policy
+    )
+    if eff_anchor_raw is None or not str(eff_anchor_raw).strip():
+        return base
+    anchor = resolve_attention_anchor_policy(eff_anchor_raw)
+    anchor_line = ATTENTION_ANCHOR_POLICY_INSTRUCTIONS.get(anchor, "")
+    return f"{base}{anchor_line}" if anchor_line else base

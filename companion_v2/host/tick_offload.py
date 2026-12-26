@@ -13,6 +13,9 @@ from dataclasses import replace
 from datetime import datetime, timedelta, timezone as utc_timezone
 import inspect
 import json
+from logging import getLogger
+from threading import Event
+from time import monotonic
 from zoneinfo import ZoneInfo
 
 from companion_v2.host.tick_budget import StagedOffload
@@ -43,10 +46,12 @@ from companion_v2.execution.models import (
 from companion_v2.execution.runner import CAPACITY_REFUSALS
 from companion_v2.foundation.outcome import Outcome
 from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.memory.checkpoints import MemoryCheckpointRecovery
 from companion_v2.memory.reflection_jobs import MemoryReflectionJobs
 from companion_v2.memory.scheduling import MemorySchedule, next_due as memory_next_due
+from companion_v2.model_gateway.failures import is_permanent_model_config_error
 from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.role_work.growth.progress import (
     GrowthProgressService,
@@ -60,18 +65,16 @@ from companion_v2.role_work.journal.self_review_service import (
     retry_delay as self_review_retry_delay,
 )
 from companion_v2.role_work.life.calendar_work import (
-    require_window as life_require_window,
     reserve_routine_slot as life_reserve_routine_slot,
     routine_for as life_routine_for,
 )
 from companion_v2.role_work.life.configuration import GROUP as LIFE_GROUP, target_for as life_target_for
 from companion_v2.role_work.life.coordinator import RoleLifeCoordinator
-from companion_v2.role_work.life.physiology import nap_ready
+from companion_v2.role_work.life.physiology import in_nap_window, nap_ready
 from companion_v2.role_work.life.runtime import RoleLifeRuntime
 from companion_v2.role_work.models import RoleActivityState as LifeState
 from companion_v2.role_work.reader import READ_KIND
 from companion_v2.role_work.state.maintenance import KIND as STATE_KIND, StateMaintenance
-from companion_v2.role_work.state.ownership import role_schedule_key
 from companion_v2.screen.interpretation import (
     MAX_CONCURRENCY as SCREEN_INTERP_CONCURRENCY,
     ScreenInterpretationService,
@@ -242,13 +245,21 @@ def stage_background(bg: BackgroundCoordinator, *, planners: bool = True) -> Sta
             ):
                 return None
     failed_cancels = []
-    for task_id, worker in tuple(bg._workers.items()):
-        if worker.done():
-            del bg._workers[task_id]
-            if not worker.cancelled():
-                result = worker.result()
-                if result.failure:
-                    failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_result(task_id, _worker, result):
+        if result.failure:
+            failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_error(task_id, _worker, exc):
+        failed_cancels.append((task_id, getattr(exc, "code", None) or "background_worker_failed"))
+
+    reap_done_workers(
+        bg._workers,
+        on_result=_on_bg_result,
+        on_error=_on_bg_error,
+        log=logger,
+        label="background_delivery",
+    )
 
     offload_planners = []
     if planners:
@@ -260,28 +271,22 @@ def stage_background(bg: BackgroundCoordinator, *, planners: bool = True) -> Sta
                 and uses_default_method(planner, GroupImageReviewService, "submit")
             ):
                 if not (planner.closed or planner.app is None or planner.review is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
-                            planner.pending.pop(task_id, None)
+                    reap_done_workers(
+                        planner._workers,
+                        on_result=lambda task_id, _w, _r, p=planner: p.pending.pop(task_id, None),
+                        on_error=lambda task_id, _w, _e, p=planner: p.pending.pop(task_id, None),
+                        on_cancelled=lambda task_id, _w, p=planner: p.pending.pop(task_id, None),
+                        log=logger,
+                        label="image_review",
+                    )
                     offload_planners.append(("image_review", planner))
             elif uses_default_method(planner, ScreenInterpretationService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_interpretation")
                     offload_planners.append(("screen_interp", planner))
             elif uses_default_method(planner, ScreenPeekService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_peek")
                     offload_planners.append(("screen_peek", planner))
 
     available = bg.tasks.limits.background_slots - len(bg._workers)
@@ -368,13 +373,21 @@ async def advance_background_async(bg: BackgroundCoordinator, *, planners: bool 
     if bg._closed:
         return False
     failed_cancels = []
-    for task_id, worker in tuple(bg._workers.items()):
-        if worker.done():
-            del bg._workers[task_id]
-            if not worker.cancelled():
-                result = worker.result()
-                if result.failure:
-                    failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_result(task_id, _worker, result):
+        if result.failure:
+            failed_cancels.append((task_id, result.failure.code))
+
+    def _on_bg_error(task_id, _worker, exc):
+        failed_cancels.append((task_id, getattr(exc, "code", None) or "background_worker_failed"))
+
+    reap_done_workers(
+        bg._workers,
+        on_result=_on_bg_result,
+        on_error=_on_bg_error,
+        log=logger,
+        label="background_delivery",
+    )
 
     # Reap completed planner workers on the event loop before the batched SQLite scan.
     custom_planners = []
@@ -388,28 +401,22 @@ async def advance_background_async(bg: BackgroundCoordinator, *, planners: bool 
                 and uses_default_method(planner, GroupImageReviewService, "submit")
             ):
                 if not (planner.closed or planner.app is None or planner.review is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
-                            planner.pending.pop(task_id, None)
+                    reap_done_workers(
+                        planner._workers,
+                        on_result=lambda task_id, _w, _r, p=planner: p.pending.pop(task_id, None),
+                        on_error=lambda task_id, _w, _e, p=planner: p.pending.pop(task_id, None),
+                        on_cancelled=lambda task_id, _w, p=planner: p.pending.pop(task_id, None),
+                        log=logger,
+                        label="image_review",
+                    )
                     offload_planners.append(("image_review", planner))
             elif uses_default_method(planner, ScreenInterpretationService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_interpretation")
                     offload_planners.append(("screen_interp", planner))
             elif uses_default_method(planner, ScreenPeekService, "advance"):
                 if not (planner._closed or planner.app is None or planner.runner is None):
-                    for task_id, worker in tuple(planner._workers.items()):
-                        if worker.done():
-                            if not worker.cancelled():
-                                worker.exception()
-                            del planner._workers[task_id]
+                    reap_done_workers(planner._workers, log=logger, label="screen_peek")
                     offload_planners.append(("screen_peek", planner))
             else:
                 custom_planners.append(planner)
@@ -508,20 +515,22 @@ def stage_memory_schedule(ms: MemorySchedule) -> StagedOffload | None:
         return None
     if not recovery_running:
         ms._schedule_configuration_refresh()
-    for key, worker in tuple(ms.workers.items()):
-        if worker.done():
-            del ms.workers[key]
-            if not worker.cancelled():
-                error = worker.exception()
-                ms.results[key] = (
-                    {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
-                )
+    reap_done_workers(
+        ms.workers,
+        on_result=lambda key, _w, result: ms.results.__setitem__(key, result),
+        on_error=lambda key, _w, _e: ms.results.__setitem__(
+            key, {"state": "failed", "code": "memory_schedule_failed"}
+        ),
+        log=logger,
+        label="memory_schedule",
+    )
     if not cont.closed:
-        for job_id, (_, worker) in tuple(cont.workers.items()):
-            if worker.done():
-                if not worker.cancelled():
-                    worker.exception()
-                del cont.workers[job_id]
+        reap_done_workers(
+            cont.workers,
+            extract=lambda pair: pair[1],
+            log=logger,
+            label="memory_reflection_continuation",
+        )
     capacity = ms.reflection.tasks.limits.background_slots - len(ms.workers)
     cont_active_batches = {batch_id for batch_id, _ in cont.workers.values()}
     cont_workers_count = len(cont.workers)
@@ -631,24 +640,26 @@ async def advance_memory_schedule_async(ms: MemorySchedule) -> None:
         if ms.recovery.state == "running":
             return
     ms._schedule_configuration_refresh()
-    for key, worker in tuple(ms.workers.items()):
-        if worker.done():
-            del ms.workers[key]
-            if not worker.cancelled():
-                error = worker.exception()
-                ms.results[key] = (
-                    {"state": "failed", "code": "memory_schedule_failed"} if error else worker.result()
-                )
+    reap_done_workers(
+        ms.workers,
+        on_result=lambda key, _w, result: ms.results.__setitem__(key, result),
+        on_error=lambda key, _w, _e: ms.results.__setitem__(
+            key, {"state": "failed", "code": "memory_schedule_failed"}
+        ),
+        log=logger,
+        label="memory_schedule",
+    )
     capacity = ms.reflection.tasks.limits.background_slots - len(ms.workers)
     cont = ms.continuations
     offload_continuations = uses_default_method(cont, MemoryReflectionJobs, "advance")
     if offload_continuations:
         if not cont.closed:
-            for job_id, (_, worker) in tuple(cont.workers.items()):
-                if worker.done():
-                    if not worker.cancelled():
-                        worker.exception()
-                    del cont.workers[job_id]
+            reap_done_workers(
+                cont.workers,
+                extract=lambda pair: pair[1],
+                log=logger,
+                label="memory_reflection_continuation",
+            )
     else:
         cont.advance(capacity)
 
@@ -741,10 +752,12 @@ def _scan_life_routine_sync(
     routine: RoleLifeRuntime,
     active_workers: frozenset[str],
     writing_active: bool,
+    known_dreams: frozenset[str],
     *,
     check_config: bool,
 ):
     to_launch = []
+    handled_dreams = []
     try:
         if check_config:
             snapshot = require(
@@ -756,26 +769,26 @@ def _scan_life_routine_sync(
                 )
             )
             if snapshot.resolution_token != routine._revision:
-                return "needs_refresh", (), False
+                return "needs_refresh", (), (), False
         if not routine.settings or not routine.settings["enabled"]:
-            return "ok", (), False
+            return "ok", (), (), False
         routine.authorize()
         now = routine.app.now()
-        routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
+        resumed = routine.app.role_state.body_clock.resume_due(routine.context, observed_at=now)
+        if any(item.state is LifeState.COMPLETED for item in resumed):
+            routine._schedule_wake_state_refresh(routine.context, now)
+        routine.sync_active_sleep_alarm(routine.context, now)
         for sleeping in routine.app.role_state.body_clock.active(routine.context, "sleep"):
             wake_key = routine.wake_key(sleeping)
-            if (
-                sleeping.work.due_at <= now
-                and wake_key not in active_workers
-                and wake_key not in routine.results
-            ):
-                to_launch.append((wake_key, routine._wake_shared_due, 30))
-        records = routine.activities()
-        for activity in records:
+            if sleeping.work.due_at <= now and routine.should_attempt_wake(wake_key, now, active_workers):
+                to_launch.append(("wake", wake_key, routine._wake_shared_due, 30))
+        active_records = routine.active_activities()
+        for activity in active_records:
             if (
                 activity.work.kind == "reading"
                 and activity.state is LifeState.ACTIVE
                 and activity.activity_id not in active_workers
+                and not routine.reading_in_flight(activity.activity_id)
             ):
                 routine.app.role_life.transition_activity(
                     activity.activity_id,
@@ -786,82 +799,105 @@ def _scan_life_routine_sync(
                     observed_at=now,
                     checkpoint="interrupted; inspect the original model result before retrying",
                 )
-            elif (
-                activity.work.kind == "sleep"
-                and activity.state is LifeState.COMPLETED
-                and activity.activity_id not in routine._dreams
-            ):
-                routine._dreams.add(activity.activity_id)
-                to_launch.append((activity.activity_id, lambda a=activity: routine.dream(a), None))
+        for activity in routine.recent_completed_sleeps(now=now):
+            if activity.activity_id in known_dreams:
+                continue
+            if routine.dream_already_handled(activity):
+                handled_dreams.append(activity.activity_id)
+                continue
+            to_launch.append(("dream", activity.activity_id, lambda a=activity: routine.dream(a), None))
         pending_sleep = routine.app.role_state.body_clock.pending_sleep(routine.context)
         busy = (
             bool(active_workers)
             or bool(to_launch)
-            or any(a.state is LifeState.ACTIVE for a in records)
+            or bool(active_records)
             or pending_sleep
         )
         if not busy and routine._start_due_night_sleep(now):
-            return "ok", to_launch, False
-        local_now = now.astimezone(ZoneInfo(routine.settings["sleep_timezone"]))
-        profile = routine.app.role_state.body_clock.profile(routine.context, now=now)
-        if routine.settings["sleep_enabled"] and not busy and nap_ready(
-            profile, local_minutes=local_now.hour * 60 + local_now.minute
-        ):
-            today = local_now.date().isoformat()
-            if not any(
-                item.sleep
-                and item.sleep.kind == "nap"
-                and item.started_at.astimezone(ZoneInfo(routine.settings["sleep_timezone"])).date().isoformat()
-                == today
-                for item in routine.app.role_state.body_clock.episodes(routine.context)
-            ):
-                routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
-                return "ok", to_launch, False
-        if not busy:
-            _scan_calendar_work(routine, records, now, writing_active, to_launch)
-        return "ok", to_launch, False
+            return "ok", to_launch, handled_dreams, False
+        if routine.settings["sleep_enabled"] and not busy:
+            local_now = now.astimezone(ZoneInfo(routine.settings["sleep_timezone"]))
+            local_minutes = local_now.hour * 60 + local_now.minute
+            if in_nap_window(local_minutes):
+                profile = routine.app.role_state.body_clock.profile(routine.context, now=now)
+                if nap_ready(profile, local_minutes=local_minutes):
+                    today = local_now.date().isoformat()
+                    if not any(
+                        item.sleep
+                        and item.sleep.kind == "nap"
+                        and item.started_at.astimezone(ZoneInfo(routine.settings["sleep_timezone"])).date().isoformat()
+                        == today
+                        for item in routine.app.role_state.body_clock.episodes(routine.context)
+                    ):
+                        routine.start_sleep("daily-nap-" + today, 25, label="角色短暂午休", sleep_kind="nap")
+                        return "ok", to_launch, handled_dreams, False
+        if not busy and not routine.in_bedtime_quiet_window(now):
+            _scan_calendar_work(routine, None, now, writing_active, to_launch)
+        return "ok", to_launch, handled_dreams, False
     except (TaskError, ValueError, KeyError) as error:
         routine.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
-        return "cancel", (), True
+        return "cancel", (), (), True
 
 
 def _reap_and_snapshot_life_routine(routine: RoleLifeRuntime):
     if routine.context is None or routine._closed:
         return None
-    for key, worker in tuple(routine._workers.items()):
-        if worker.done():
-            if not worker.cancelled():
-                routine.results[key] = worker.result()
-            del routine._workers[key]
+    reap_done_workers(
+        routine._workers,
+        on_result=lambda key, _w, result: routine._record_worker_result(key, result),
+        on_error=lambda key, _w, exc: routine._record_worker_error(key, exc),
+        log=logger,
+        label="life_routine",
+    )
     if routine.instruction is None or routine._retired:
         return None
     active_workers = frozenset(routine._workers)
+    known_dreams = frozenset(routine._dreams)
     writing_active = any(
         key.startswith("writing:")
         for other in routine.app.life_runtime.routines.values()
         if other.owner == routine.owner
         for key in other._workers
     )
-    return (routine, active_workers, writing_active)
+    return (routine, active_workers, writing_active, known_dreams)
 
 
-async def _advance_life_routine_batch_async(batch: list[tuple[RoleLifeRuntime, frozenset[str], bool]]) -> None:
+def _apply_life_routine_launches(routine: RoleLifeRuntime, to_launch, handled_dreams) -> None:
+    if handled_dreams:
+        routine._dreams.update(handled_dreams)
+    for item in to_launch:
+        if len(item) == 4:
+            kind, key, factory, timeout_seconds = item
+        else:
+            kind, (key, factory, timeout_seconds) = "generic", item
+        if kind == "wake":
+            routine.prepare_wake_retry(key)
+        elif kind == "dream":
+            if key in routine._dreams:
+                continue
+            routine._dreams.add(key)
+        routine.launch(key, factory, timeout_seconds=timeout_seconds)
+
+
+async def _advance_life_routine_batch_async(
+    batch: list[tuple[RoleLifeRuntime, frozenset[str], bool, frozenset[str]]]
+) -> None:
     if not batch:
         return
 
     def scan_batch(items, *, check_config: bool):
         return [
-            (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, check_config=check_config))
-            for routine, active_workers, writing_active in items
+            (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, known_dreams, check_config=check_config))
+            for routine, active_workers, writing_active, known_dreams in items
         ]
 
     outcomes = await asyncio.to_thread(scan_batch, batch, check_config=True)
     refreshed_items = []
     final_actions = []
-    for routine, status, to_launch, cancel_needed in outcomes:
+    for routine, status, to_launch, handled_dreams, cancel_needed in outcomes:
         if status == "needs_refresh":
             try:
-                routine.refresh()
+                await asyncio.to_thread(routine.refresh)
             except (TaskError, ValueError, KeyError) as error:
                 routine.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
                 routine.cancel_running()
@@ -872,22 +908,23 @@ async def _advance_life_routine_batch_async(batch: list[tuple[RoleLifeRuntime, f
             if snap is not None:
                 refreshed_items.append(snap)
         else:
-            final_actions.append((routine, to_launch, cancel_needed))
+            final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
 
     if refreshed_items:
         refreshed_outcomes = await asyncio.to_thread(scan_batch, refreshed_items, check_config=False)
-        for routine, _status, to_launch, cancel_needed in refreshed_outcomes:
-            final_actions.append((routine, to_launch, cancel_needed))
+        for routine, _status, to_launch, handled_dreams, cancel_needed in refreshed_outcomes:
+            final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
 
-    for routine, to_launch, cancel_needed in final_actions:
+    for routine, to_launch, handled_dreams, cancel_needed in final_actions:
         if cancel_needed:
             routine.cancel_running()
         elif not routine._closed:
-            for key, factory, timeout_seconds in to_launch:
-                routine.launch(key, factory, timeout_seconds=timeout_seconds)
+            _apply_life_routine_launches(routine, to_launch, handled_dreams)
 
 
 def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: bool, to_launch: list) -> None:
+    if routine.in_bedtime_quiet_window(now):
+        return
     if routine._next_calendar_work is not None and now < routine._next_calendar_work:
         return
     routine._next_calendar_work = now + timedelta(seconds=20)
@@ -900,7 +937,8 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
         return
     pending = {}
     if routine.settings["reading_enabled"] and READ_KIND in routine.app.gateway.router.profiles:
-        for activity in sorted(records, key=lambda a: (a.started_at, a.activity_id)):
+        candidate_records = routine.pending_reading_activities() if records is None else records
+        for activity in sorted(candidate_records, key=lambda a: (a.started_at, a.activity_id)):
             if activity.work.kind != "reading" or activity.state not in (LifeState.PLANNED, LifeState.PAUSED):
                 continue
             source = activity.work.source
@@ -990,13 +1028,13 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
         ):
             continue
         try:
-            saved = _prepare_scheduled_reading(
-                routine,
-                queued.activity_id,
-                expected_revision=queued.revision,
-                request_id="scheduled-read-" + digest([queued.activity_id, queued.revision]),
-                window=item,
-            )
+            with routine.runtime.transaction():
+                saved = routine.prepare_reading(
+                    queued.activity_id,
+                    expected_revision=queued.revision,
+                    request_id="scheduled-read-" + digest([queued.activity_id, queued.revision]),
+                    window=item,
+                )
             to_launch.append(
                 (queued.activity_id, lambda r=routine, s=saved, w=item: r._read(s, window=w), None)
             )
@@ -1016,47 +1054,12 @@ def _scan_calendar_work(routine: RoleLifeRuntime, records, now, writing_active: 
             )
         return
     if routine.next_reading_at is None and not page["scan_truncated"] and not page["occurrences_truncated"]:
+        from companion_v2.role_work.life.timezone_policy import effective_planning_timezone
+        effective_tz = effective_planning_timezone(routine.app.runtime, settings["planning_timezone"], context=context)
         routine.next_reading_at = life_reserve_routine_slot(
-            calendar, context, routine="reading", timezone=settings["planning_timezone"],
+            calendar, context, routine="reading", timezone=effective_tz,
             now=now, items=page["items"], sleep_plan=(routine._next_sleep, routine._next_wake),
         )
-
-
-def _prepare_scheduled_reading(routine: RoleLifeRuntime, identifier, *, expected_revision, request_id, window):
-    routine.authorize()
-    if window is not None:
-        life_require_window(routine.app.calendar, routine.context, window, routine.app.now())
-    activity = routine.activity(identifier)
-    if activity.work.kind != "reading":
-        raise TaskError("life_reading_invalid", "select a reading activity")
-    if activity.state is LifeState.PAUSED and routine.reading_unsettled(activity, scheduled=window is not None):
-        raise TaskError("life_reading_unresolved", "the original reading must settle before another attempt")
-    if routine.app.role_state.body_clock.active(routine.context, "sleep"):
-        raise TaskError("life_sleeping", "wake the role before reading")
-    if routine.app.role_state.body_clock.active(routine.context, "reading"):
-        raise TaskError("life_reading_active", "another reading is already running")
-    record = require(
-        routine.app.role_journal.sources.read(
-            activity.work.source,
-            resolved=routine.context.actor,
-            capability="role.reading.record",
-            observed_at=routine.app.now(),
-            authorizer=routine.app.tasks.identity,
-        )
-    )
-    if record.content_hash != activity.work.content_hash or digest(record.payload) != activity.work.content_hash:
-        raise TaskError("reading_source_changed", "reading must retain its original text")
-    work = replace(activity.work, request_id=request_id)
-    return routine.app.role_life.transition_activity(
-        identifier,
-        owner=routine.owner,
-        expected_revision=expected_revision,
-        state=LifeState.ACTIVE,
-        operation_id="read-start-" + digest([routine.context.key, request_id]),
-        observed_at=routine.app.now(),
-        work=work,
-        checkpoint="正在阅读实际提供的片段",
-    )
 
 
 def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | None:
@@ -1065,10 +1068,10 @@ def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | Non
         return None
     if life_runtime._closed:
         return StagedOffload("skip")
-    routines = tuple(life_runtime.routines.values())
+    routines = tuple(dict.fromkeys(life_runtime.routines.values()))
     if any(not _routine_uses_defaults(routine) for routine in routines):
         return None
-    batch: list[tuple[RoleLifeRuntime, frozenset[str], bool]] = []
+    batch: list[tuple[RoleLifeRuntime, frozenset[str], bool, frozenset[str]]] = []
     for routine in routines:
         snap = _reap_and_snapshot_life_routine(routine)
         if snap is not None:
@@ -1077,18 +1080,19 @@ def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | Non
         return StagedOffload("skip")
 
     def scan_batch():
-        return [
-            (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, check_config=True))
-            for routine, active_workers, writing_active in batch
-        ]
+        with life_runtime.election_tick():
+            return [
+                (routine, *_scan_life_routine_sync(routine, active_workers, writing_active, known_dreams, check_config=True))
+                for routine, active_workers, writing_active, known_dreams in batch
+            ]
 
     async def apply_batch(outcomes):
         refreshed_items = []
         final_actions = []
-        for routine, status, to_launch, cancel_needed in outcomes:
+        for routine, status, to_launch, handled_dreams, cancel_needed in outcomes:
             if status == "needs_refresh":
                 try:
-                    routine.refresh()
+                    await asyncio.to_thread(routine.refresh)
                 except (TaskError, ValueError, KeyError) as error:
                     routine.failure_code = error.code if isinstance(error, TaskError) else "life_configuration_invalid"
                     routine.cancel_running()
@@ -1099,22 +1103,21 @@ def stage_life_runtime(life_runtime: RoleLifeCoordinator) -> StagedOffload | Non
                 if snap is not None:
                     refreshed_items.append(snap)
             else:
-                final_actions.append((routine, to_launch, cancel_needed))
+                final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
         if refreshed_items:
             refreshed_outcomes = await asyncio.to_thread(
                 lambda: [
-                    (routine, *_scan_life_routine_sync(routine, aw, wa, check_config=False))
-                    for routine, aw, wa in refreshed_items
+                    (routine, *_scan_life_routine_sync(routine, aw, wa, kd, check_config=False))
+                    for routine, aw, wa, kd in refreshed_items
                 ]
             )
-            for routine, _status, to_launch, cancel_needed in refreshed_outcomes:
-                final_actions.append((routine, to_launch, cancel_needed))
-        for routine, to_launch, cancel_needed in final_actions:
+            for routine, _status, to_launch, handled_dreams, cancel_needed in refreshed_outcomes:
+                final_actions.append((routine, to_launch, handled_dreams, cancel_needed))
+        for routine, to_launch, handled_dreams, cancel_needed in final_actions:
             if cancel_needed:
                 routine.cancel_running()
             elif not routine._closed:
-                for key, factory, timeout_seconds in to_launch:
-                    routine.launch(key, factory, timeout_seconds=timeout_seconds)
+                _apply_life_routine_launches(routine, to_launch, handled_dreams)
 
     return StagedOffload("offload", scan=scan_batch, apply=apply_batch)
 
@@ -1170,6 +1173,10 @@ async def advance_phone_actions_async(pa: PhoneActionService):
     return await _run_staged(stage_phone_actions(pa), pa.advance)
 
 
+_STATE_BINDING_BOOT_GRACE_SECONDS = 2.0
+logger = getLogger(__name__)
+
+
 def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
     """Prepare state patrol, schedule sweep, and preflight SQLite IO for off-loop execution."""
     if not uses_default_method(sm, StateMaintenance, "advance"):
@@ -1178,12 +1185,32 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         return StagedOffload("skip")
     reaped_updates = sm.collect_reaped_workers()
     reaped_persisted = [False]
-    has_active_workers = bool(sm.workers)
+    claimed_cycle = [None]
+    abandoned = Event()
+    has_active_workers = bool(sm.workers or sm.pending)
     active_worker_keys = frozenset(sm.workers)
+    started_monotonic = getattr(getattr(sm, "app", None), "_started_monotonic", None)
+
+    def _restore_claimed_cycle() -> None:
+        claimed = claimed_cycle[0]
+        if claimed is None:
+            return
+        claimed_cycle[0] = None
+        row, claim, review = claimed
+        try:
+            sm._restore_cycle_claim(row, claim, review)
+        except Exception as error:
+            logger.warning(
+                "[CompanionV2] 状态维护计划时间回滚跳过 schedule=%s error_type=%s",
+                row["context_key"][:12],
+                type(error).__name__,
+            )
 
     def scan_state():
         from companion_v2.external_ownership import registry_for
 
+        if abandoned.is_set():
+            return None, False
         try:
             if registry_for(sm.runtime.installation_id).active("state") is not None:
                 return None, False
@@ -1202,14 +1229,45 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             ORDER BY next_at, context_key LIMIT 16""",
             (after[0], after[0], after[0], after[1]) if after else (None, None, None, None),
         )
+        in_boot_grace = (
+            not sm.bindings
+            and isinstance(started_monotonic, (int, float))
+            and (monotonic() - started_monotonic) < _STATE_BINDING_BOOT_GRACE_SECONDS
+        )
+        current_sig = sm._routing_signature()
         for row in rows:
             sm._scan_after = (row["next_at"], row["context_key"])
             now = sm.tasks.now()
+            if sm._config_backoff.detect_recovery(row["context_key"], signature=current_sig):
+                sm._preflight_checks.pop(row["context_key"], None)
+                now_stamp = stamp(now)
+                if row["next_at"] > now_stamp:
+                    with sm.runtime.transaction() as connection:
+                        connection.execute(
+                            """UPDATE role_state_schedules SET next_at = ?
+                            WHERE context_key = ? AND revision = ?""",
+                            (now_stamp, row["context_key"], row["revision"]),
+                        )
+                    row = sm.runtime.read_one(
+                        "SELECT * FROM role_state_schedules WHERE context_key = ?",
+                        (row["context_key"],),
+                    )
+                    if row is None:
+                        continue
             if sm._preflight_checks.get(row["context_key"], now) > now:
                 continue
-            context = TaskContext.restore(json.loads(row["context_json"]))
+            context = sm._restore_schedule_context(row)
+            if context is None:
+                continue
             active_binding = sm._current_role_binding(context)
             if active_binding is None:
+                if in_boot_grace:
+                    sm._scan_after = None
+                    logger.debug(
+                        "[CompanionV2] 启动宽限期内暂缓状态维护上下文预检 schedule=%s",
+                        row["context_key"][:12],
+                    )
+                    return None, False
                 sm._record_preflight(
                     row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
                 )
@@ -1220,13 +1278,12 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
             stage = "schedule_refresh"
             try:
                 sm.bind(context, instruction, guard=guard)
-                row = sm.runtime.read_one(
-                    "SELECT * FROM role_state_schedules WHERE context_key = ?",
-                    (role_schedule_key(context),),
-                )
+                row = sm._read_scheduled_cycle(context)
                 if row is None:
                     continue
-                context = TaskContext.restore(json.loads(row["context_json"]))
+                context = sm._restore_schedule_context(row)
+                if context is None:
+                    continue
                 if context.key not in sm.bindings:
                     sm._record_preflight(
                         row, context, state="waiting", code="state_role_context_unavailable", stage="binding"
@@ -1237,46 +1294,45 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                 sm.service.access.check(context, STATE_KIND)
                 stage = "settings"
                 settings, token = sm.service.settings(context)
+                now = sm.tasks.now()
+                periodic, review = sm._review_cycle(row, now)
                 if (
                     not settings["enabled"]
                     or token != saved["token"]
-                    or row["next_at"] > stamp(sm.tasks.now())
+                    or (not periodic and review is None)
                     or sm.foreground_busy(context)
                     or context.key in active_worker_keys
                 ):
                     continue
-                now = sm.tasks.now()
-                deferred_until = sm._sleep_wake_at(context, now)
+                manual_queued = sm._is_manual_queued(row)
+                deferred_until = None
+                if not manual_queued:
+                    deferred_until = sm._sleep_wake_at(context, now)
+                if deferred_until is None and not manual_queued:
+                    deferred_until = sm._life_lease_defer_until(context, now)
+                if deferred_until is None and not manual_queued:
+                    deferred_until = sm._dialogue_debounce_until(context, now)
                 if deferred_until is not None:
-                    with sm.runtime.transaction() as connection:
-                        connection.execute(
-                            """UPDATE role_state_schedules SET next_at = ?
-                            WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
-                            (stamp(deferred_until), row["context_key"], row["next_at"], row["revision"]),
-                        )
+                    if periodic:
+                        sm._defer_periodic(row, deferred_until)
                     continue
-                if not sm._is_manual_queued(row):
-                    quiet_until = sm._dialogue_debounce_until(context, now)
-                    if quiet_until is not None:
-                        with sm.runtime.transaction() as connection:
-                            connection.execute(
-                                """UPDATE role_state_schedules SET next_at = ?
-                                WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
-                                (stamp(quiet_until), row["context_key"], row["next_at"], row["revision"]),
-                            )
-                        continue
                 context, instruction, guard = sm._conversation_anchor((context, instruction, guard), now)
                 sm._clear_preflight(context)
-                idle_reason = sm._idle_skip_reason(context, settings, token, now)
+                idle_reason = (
+                    sm._idle_skip_reason(context, settings, token, now)
+                    if (review is None and not manual_queued)
+                    else None
+                )
                 if idle_reason is not None:
                     skipped = {"state": "skipped", "reason": idle_reason, "checked_at": stamp(now)}
+                    next_due = sm._next_periodic_due(context, settings["maintenance_minutes"], now)
                     with sm.runtime.transaction() as connection:
                         connection.execute(
                             """UPDATE role_state_schedules
                             SET next_at = ?, result_json = ?
                             WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1""",
                             (
-                                stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
+                                stamp(next_due),
                                 encode(skipped),
                                 row["context_key"],
                                 row["next_at"],
@@ -1299,23 +1355,21 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
                             )
                     continue
                 sm._budget_checks.pop(context.key, None)
-                with sm.runtime.transaction() as connection:
-                    updated = connection.execute(
-                        "UPDATE role_state_schedules SET next_at = ? "
-                        "WHERE context_key = ? AND next_at = ? AND revision = ? AND enabled = 1",
-                        (
-                            stamp(now + timedelta(minutes=settings["maintenance_minutes"])),
-                            row["context_key"],
-                            row["next_at"],
-                            row["revision"],
-                        ),
-                    )
-                    if not updated.rowcount:
-                        continue
-                request_id = "state-period-" + digest([context.key, row["revision"], row["next_at"]])
-                return (context, instruction, request_id, row["context_key"], row["revision"]), False
+                if sm.workers or sm.pending or abandoned.is_set():
+                    return None, False
+                claim = sm._claim_cycle(row, now, interval=settings["maintenance_minutes"],
+                                        periodic=periodic, review=review, context=context)
+                if claim is None:
+                    continue
+                claimed_cycle[0] = (row, claim, review)
+                if abandoned.is_set():
+                    _restore_claimed_cycle()
+                    return None, False
+                return (context, instruction, row, claim, review), False
             except TaskError as error:
-                sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage)
+                if is_supervisor_fencing_error(error):
+                    raise
+                sm._record_preflight(row, context, state="blocked", code=error.code, stage=stage, error=error)
                 continue
         if len(rows) < 16:
             sm._scan_after = None
@@ -1326,18 +1380,21 @@ def stage_state_maintenance(sm: StateMaintenance) -> StagedOffload | None:
         if reaped_updates and not reaped_persisted[0]:
             sm.requeue_reaped_workers(reaped_updates)
         launch_spec, notify_more = scanned
-        if launch_spec is not None and not sm.closed and not sm.workers:
-            context, instruction, request_id, schedule_key, schedule_revision = launch_spec
-            worker = asyncio.create_task(sm.run(context, instruction, request_id))
-            sm.workers[context.key] = worker
-            sm.worker_schedules[context.key] = (schedule_key, schedule_revision)
-            worker.add_done_callback(lambda done: sm.app.notify())
+        if launch_spec is not None and not sm.closed and not sm.workers and not sm.pending:
+            sm._launch_cycle(*launch_spec)
+            claimed_cycle[0] = None
+        elif launch_spec is not None:
+            _restore_claimed_cycle()
+            if not sm.closed:
+                sm.app.notify()
         elif notify_more:
             sm.app.notify()
 
     def cleanup_state():
+        abandoned.set()
         if reaped_updates and not reaped_persisted[0]:
             sm.requeue_reaped_workers(reaped_updates)
+        _restore_claimed_cycle()
 
     return StagedOffload("offload", scan=scan_state, apply=apply_state, cleanup=cleanup_state)
 
@@ -1353,26 +1410,44 @@ def stage_calendar_planning(cp: CalendarPlanning) -> StagedOffload | None:
         return None
     if cp.closed:
         return StagedOffload("skip")
-    for key, worker in tuple(cp.workers.items()):
-        if worker.done():
-            if not worker.cancelled():
-                worker.result()
-            del cp.workers[key]
-    if cp.workers or PLANNING_KIND not in cp.gateway.router.profiles or not cp.app.state_maintenance.bindings:
+    reap_done_workers(
+        cp.workers,
+        on_error=lambda key, _w, exc: cp.results.__setitem__(
+            key,
+            {"state": "failed", "code": getattr(exc, "code", None) or "planning_worker_failed"},
+        ),
+        log=logger,
+        label="calendar_planning",
+    )
+    if not getattr(getattr(cp, "app", None), "state_maintenance", None) or not cp.app.state_maintenance.bindings:
         return StagedOffload("skip")
     groups = cp._role_bindings()
     if not groups:
         return StagedOffload("skip")
     roles = sorted(groups.items())
     at_check = cp.tasks.now()
-    if not any(
+    weekly_due = any(
+        cp._weekly_sync_due(
+            roles[(cp.cursor + offset) % len(roles)][0],
+            roles[(cp.cursor + offset) % len(roles)][1],
+            at_check,
+        )
+        for offset in range(min(16, len(roles)))
+    )
+    llm_ready = not cp.workers and PLANNING_KIND in cp.gateway.router.profiles
+    llm_due = llm_ready and any(
         (cp._next_check(roles[(cp.cursor + offset) % len(roles)][0], roles[(cp.cursor + offset) % len(roles)][1]) or at_check)
         <= at_check
         for offset in range(min(16, len(roles)))
-    ):
+    )
+    if not weekly_due and not llm_due:
         return StagedOffload("skip")
 
     def scan_planning():
+        if weekly_due:
+            cp._sync_due_weekly_schedules(roles)
+        if not llm_ready:
+            return None
         for offset in range(min(16, len(roles))):
             index = (cp.cursor + offset) % len(roles)
             role_key, role_bindings = roles[index]
@@ -1548,11 +1623,24 @@ def stage_growth_progress(gp: GrowthProgressService) -> StagedOffload | None:
     def apply_growth(chosen):
         if chosen is not None and not gp.closed and not gp.workers:
             context, instruction, selected = chosen
+            burst = getattr(gp.app, "night_burst", None)
+            role_key = str(getattr(getattr(context, "role_binding", None), "role_key", "") or context.key)
+            if burst is not None:
+                acquired, _ = burst.try_acquire(role_key, GROWTH_PROGRESS_KIND, at=gp.tasks.now())
+                if not acquired:
+                    gp.next_checks[context.key] = gp.tasks.now()
+                    return
             worker = asyncio.create_task(
                 gp.run(context, instruction, *selected), name="companion:growth-progress"
             )
             gp.workers[context.key] = worker
-            worker.add_done_callback(lambda done: gp.app.notify())
+
+            def _on_done(_done, _burst=burst, _rk=role_key):
+                if _burst is not None:
+                    _burst.release(_rk, GROWTH_PROGRESS_KIND, at=gp.tasks.now())
+                gp.app.notify()
+
+            worker.add_done_callback(_on_done)
 
     return StagedOffload("offload", scan=scan_growth, apply=apply_growth)
 
@@ -1568,6 +1656,8 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
         return None
     if sr.closed:
         return StagedOffload("skip")
+    now = sr.tasks.now()
+    backoff = sr._backoff()
     for key, worker in tuple(sr.workers.items()):
         if worker.done():
             del sr.workers[key]
@@ -1576,15 +1666,29 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
                 if error:
                     code = self_review_failure_code(error)
                     sr.results[key] = {"state": "failed", "code": code}
-                    sr.next_checks[key] = sr.tasks.now() + timedelta(seconds=self_review_retry_delay(code))
+                    if is_permanent_model_config_error(error):
+                        sr._record_config_backoff(key, now, code)
+                    else:
+                        sr.next_checks[key] = now + timedelta(seconds=self_review_retry_delay(code))
+                else:
+                    result_payload = sr.results.get(key)
+                    if isinstance(result_payload, dict) and is_permanent_model_config_error(result_payload):
+                        sr._record_config_backoff(key, now, str(result_payload.get("code") or ""))
+                    else:
+                        backoff.record_success(key)
     if sr.workers or SELF_REVIEW_KIND not in sr.gateway.router.profiles:
         return StagedOffload("skip")
     bindings = tuple(sr.app.state_maintenance.bindings.values())
     if not bindings:
         sr.next_checks.clear()
         return StagedOffload("skip")
+    current_sig = sr._routing_signature()
     at_check = sr.tasks.now()
     step_count = min(16, len(bindings))
+    for offset in range(step_count):
+        cand_ctx = bindings[(sr.cursor + offset) % len(bindings)][0]
+        if backoff.detect_recovery(cand_ctx.key, signature=current_sig):
+            sr.next_checks.pop(cand_ctx.key, None)
     if not any(
         bindings[(sr.cursor + offset) % len(bindings)][0].scope.kind is ScopeKind.PRIVATE
         and sr.next_checks.get(bindings[(sr.cursor + offset) % len(bindings)][0].key, at_check) <= at_check
@@ -1598,6 +1702,8 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
             context, instruction, _ = bindings[sr.cursor % len(bindings)]
             sr.cursor += 1
             at = sr.tasks.now()
+            if backoff.detect_recovery(context.key, signature=current_sig):
+                sr.next_checks.pop(context.key, None)
             if context.scope.kind is not ScopeKind.PRIVATE or sr.next_checks.get(context.key, at) > at:
                 continue
             sr.next_checks[context.key] = at + timedelta(seconds=30)
@@ -1609,19 +1715,38 @@ def stage_self_review(sr: SelfReviewService) -> StagedOffload | None:
                     sr.next_checks[context.key] = at + timedelta(hours=1)
                     continue
                 key, _ = sr._cursor(context)
-                return context, instruction, key, at
+                return context, instruction, key, at, job
             except TaskError as error:
                 sr.results[context.key] = {"state": "blocked", "code": error.code}
                 sr._record_failure(context, "blocked", error.code, at)
+                if is_permanent_model_config_error(error):
+                    sr._record_config_backoff(context.key, at, error.code)
+                else:
+                    sr.next_checks[context.key] = at + timedelta(seconds=self_review_retry_delay(error.code))
         return None
 
     def apply_self_review(chosen):
         if chosen is not None and not sr.closed and not sr.workers:
-            context, instruction, key, at = chosen
-            sr.workers[context.key] = asyncio.create_task(
-                sr._run_scheduled(context, instruction, key, at), name="companion:self-review"
+            context, instruction, key, at, job = chosen
+            burst = getattr(sr.app, "night_burst", None)
+            role_key = str(getattr(getattr(context, "role_binding", None), "role_key", "") or context.key)
+            if burst is not None:
+                acquired, _ = burst.try_acquire(role_key, SELF_REVIEW_KIND, at=sr.tasks.now())
+                if not acquired:
+                    sr.next_checks[context.key] = sr.tasks.now()
+                    return
+            worker = asyncio.create_task(
+                sr._run_scheduled(context, instruction, key, at, prepared_job=job),
+                name="companion:self-review",
             )
-            sr.workers[context.key].add_done_callback(lambda done: sr.app.notify())
+            sr.workers[context.key] = worker
+
+            def _on_done(_done, _burst=burst, _rk=role_key):
+                if _burst is not None:
+                    _burst.release(_rk, SELF_REVIEW_KIND, at=sr.tasks.now())
+                sr.app.notify()
+
+            worker.add_done_callback(_on_done)
 
     return StagedOffload("offload", scan=scan_self_review, apply=apply_self_review)
 
@@ -1738,11 +1863,19 @@ def stage_journal_schedule(js: JournalScheduleDriver) -> StagedOffload | None:
     """Prepare due daily journal schedule calculations for off-loop execution."""
     if not uses_default_method(js, JournalScheduleDriver, "advance"):
         return None
-    for key, worker in tuple(js._workers.items()):
-        if worker.done():
-            del js._workers[key]
-            if not worker.cancelled():
-                js.results[key] = worker.result()
+    reap_done_workers(
+        js._workers,
+        on_result=lambda key, _w, result: js.results.__setitem__(key, result),
+        on_error=lambda key, _w, exc: js.results.__setitem__(
+            key,
+            Outcome.failed(
+                getattr(exc, "code", None) or "journal_schedule_failed",
+                "daily invocation stopped; no implicit replay is scheduled",
+            ),
+        ),
+        log=logger,
+        label="journal_schedule",
+    )
     capacity = js.triggers.tasks.limits.background_slots - len(js._workers)
     if capacity <= 0 or not js._schedules:
         return StagedOffload("skip", barrier_before=True)
@@ -1755,39 +1888,57 @@ def stage_journal_schedule(js: JournalScheduleDriver) -> StagedOffload | None:
     if not due_items:
         return StagedOffload("skip", barrier_before=True)
 
+    from companion_v2.role_work.journal.scheduling import next_daily, resolve_due_run_day
+
     def prepare_due():
         planned = []
         remaining = capacity
         for key, schedule in due_items:
             if remaining <= 0:
                 break
-            zone = ZoneInfo(schedule.timezone)
-            local_now = now.astimezone(zone)
-            due_day = schedule.next_at.astimezone(zone).date()
+            run_day = resolve_due_run_day(schedule, now)
             updated = replace(
                 schedule,
                 next_at=next_daily(now + timedelta(microseconds=1), schedule.timezone, schedule.local_time),
             )
-            run_day = local_now.date().isoformat()
-            if due_day != local_now.date():
-                today = datetime.combine(local_now.date(), schedule.local_time, zone)
-                if today.astimezone(utc_timezone.utc) > now:
-                    planned.append((key, schedule, updated, None))
-                    continue
+            if run_day is None:
+                planned.append((key, schedule, updated, None))
+                continue
             planned.append((key, schedule, updated, run_day))
             remaining -= 1
         return planned
 
     def apply_journal(planned):
+        burst = getattr(js, "night_burst", None)
         for key, original, updated, run_day in planned:
-            if js._schedules.get(key) == original:
-                js._schedules[key] = updated
             if run_day is not None and key not in js._workers:
+                kind_value = getattr(getattr(original, "kind", None), "value", getattr(original, "kind", ""))
+                burst_kind = f"role.journal.{kind_value}" if kind_value in ("diary", "dream") else ""
+                ctx_obj = getattr(original, "context", None)
+                role_key = str(
+                    getattr(getattr(ctx_obj, "role_binding", None), "role_key", "")
+                    or getattr(ctx_obj, "key", "")
+                    or key
+                )
+                if burst is not None and burst_kind:
+                    acquired, _ = burst.try_acquire(role_key, burst_kind, at=js.triggers.tasks.now())
+                    if not acquired:
+                        continue
+                if js._schedules.get(key) == original:
+                    js._schedules[key] = updated
                 worker = asyncio.create_task(
                     js._run(original, run_day), name="companion:journal-daily:" + key
                 )
                 js._workers[key] = worker
-                worker.add_done_callback(lambda done: js.notify())
+
+                def _on_done(_done, _burst=burst, _rk=role_key, _bk=burst_kind):
+                    if _burst is not None and _bk:
+                        _burst.release(_rk, _bk, at=js.triggers.tasks.now())
+                    js.notify()
+
+                worker.add_done_callback(_on_done)
+            elif js._schedules.get(key) == original:
+                js._schedules[key] = updated
 
     return StagedOffload("offload", scan=prepare_due, apply=apply_journal, barrier_before=True)
 

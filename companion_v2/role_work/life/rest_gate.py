@@ -33,22 +33,35 @@ or unknown judgement always keeps the role asleep.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta, timezone
 import json
+import logging
 import random
 import re
+from typing import Any
 import zoneinfo
 
 from companion_v2.configuration.models import ConfigurationError
+from companion_v2.decision.turn_intent_bundle import coerce_turn_intent_bundle, has_hard_crisis_signal
 from companion_v2.execution.models import digest, encode, stamp
-from companion_v2.foundation.refs import normalize_utc
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
 from companion_v2.role_work.codec import activity_from_json
 from companion_v2.role_work.models import RoleActivityState as ActivityState
 from companion_v2.role_work.state.ownership import role_owner
+from .rest_actions import (
+    DEFAULT_REST_SLEEP_ACTION,
+    REST_SLEEP_ACTION_HOLD,
+    REST_SLEEP_ACTIONS,
+    normalize_rest_sleep_action,
+)
+
+logger = logging.getLogger(__name__)
 
 
 GROUP = "role.life"
 OWNER = "role.life.settings"
+GROUP_SLEEP_MUTE_WAKE_MODES = ("none", "mention", "urgent_mention")
+GROUP_SLEEP_MUTE_REASON = "role_sleeping_group_muted"
 # One durable wait per accepted batch. The value is the same ceiling
 # ``ConversationFlow.accept`` validates and ``deadline_for_deferral`` extends by,
 # so a rest deferral is always expressible and never outlives its own deadline.
@@ -57,6 +70,7 @@ MAX_DEFER_SECONDS = 900
 # upper bound also caps the stored document.
 MAX_BACKLOG_ENTRIES = 32
 MAX_BACKLOG_TEXT_CHARS = 180
+BACKLOG_TTL = timedelta(hours=18)
 MAX_SLEEP_RECEIPTS = 8
 MODES = ("probability", "llm")
 # V1 ``plugin_bootstrap`` accepted these aliases for the model-judgement mode.
@@ -71,6 +85,7 @@ PREFIX = "role.life.rest_gate.v1:"
 # (``_conf_schema.json`` + ``plugin_bootstrap.py``).
 DEFAULTS = {
     "enable_rest_reply_simulation": False,
+    "rest_sleep_action": DEFAULT_REST_SLEEP_ACTION,
     "rest_reply_mode": "probability",
     "rest_reply_probability": 18,
     "rest_reply_llm_threshold": 65,
@@ -82,7 +97,7 @@ DEFAULTS = {
 BOOLEAN_FIELDS = ("enable_rest_reply_simulation", "enable_rest_backlog_reply")
 INTEGER_FIELDS = ("rest_reply_probability", "rest_reply_llm_threshold",
                   "rest_reply_awake_grace_minutes", "rest_backlog_max_messages")
-TEXT_FIELDS = ("rest_reply_mode", "rest_reply_active_windows")
+TEXT_FIELDS = ("rest_sleep_action", "rest_reply_mode", "rest_reply_active_windows")
 LIMITS = {
     "rest_reply_probability": (0, 100),
     "rest_reply_llm_threshold": (0, 100),
@@ -90,28 +105,6 @@ LIMITS = {
     "rest_backlog_max_messages": (1, MAX_BACKLOG_ENTRIES),
 }
 REST_FIELDS = frozenset(DEFAULTS)
-# V1 ``_rest_reply_boundary_score``: a negative score means "do not reply", a
-# score at or above the wake threshold means "this is worth waking up for", and
-# everything else falls through to the probability or model decision.
-NO_REPLY_BOUNDARY = (r"(?:了|啦|吧|我|这(?:个|条|句|段)(?:消息|话|话题|内容|问题)?|这(?:条)?消息|本条消息|消息|哈|噢|哦|$|[，。！？,.!?])")
-NO_REPLY_PATTERN = re.compile(
-    r"(?:不用|不必|无需|别|不要|先别|暂时别|今晚别|今天别)(?:再)?(?:回(?:复)?|理我|搭理我|接话|说话|出声)"
-    + NO_REPLY_BOUNDARY)
-PROACTIVE_ONLY_PATTERN = re.compile(
-    r"(?:别|不要|先别|暂时别|今晚别|今天别).{0,10}主动.{0,8}(?:打扰|吵|发消息|找我|回(?:复)?|理我|搭理我|接话|说话)")
-CORRECTION_PATTERN = re.compile(
-    r"你.{0,6}(没睡|没在睡|不是在睡|不是睡|不在睡|还没睡|醒着|清醒|没休息|没在休息|不是在休息|不是休息|不在休息)"
-    r"|别装睡|别装休息|装睡|装睡觉|明明醒着|明明没睡|明明没休息|又没睡|又没休息")
-WAKEUP_PATTERN = re.compile(
-    r"快醒|醒醒|醒一醒|醒来|醒过来|别睡了?|别睡啦|别睡嘛|先别睡|别睡别睡|起床|起来|快起|回我一下|快回|马上回")
-QUIET_PATTERN = re.compile(
-    r"(?:不用|不必|无需|别|不要|先别|暂时别|今晚别|今天别)(?:再)?(?:回(?:复)?|理我|搭理我|接话|说话|出声)"
-    + NO_REPLY_BOUNDARY
-    + r"|(?:别|不要|先别|暂时别|今晚别|今天别).{0,10}(?:打扰|吵我|叫我|主动|发消息|找我)"
-    r"|(?:安静点|闭嘴|别说话|不要说话|别醒|继续睡)")
-GOODNIGHT_PATTERN = re.compile(r"(?:晚安|好梦|早点睡|早点休息|睡个好觉)")
-URGENT_PATTERN = re.compile(r"救命|出事|急|紧急|重要|不舒服|难受|害怕|崩溃|报警|医院|摔|痛")
-SOFT_WAKEUP_PATTERN = re.compile(r"醒了吗|睡了吗|在吗|能不能回|可以回吗|想你|陪我|听我说|还睡吗|还在睡吗")
 BACKLOG_INSTRUCTION = (
     "下面是角色休息期间到达、当时没有回复的私聊，按到达顺序列出，只作为醒来后的补看材料：不声称当时已经回过，不把整段休息说成没有收到消息，也不把它当成新请求重复索取信息。"
 )
@@ -186,8 +179,15 @@ def _active_window_instance(settings, *, now):
     for start, end in windows:
         for candidate in (minutes, minutes + 24 * 60):
             if start <= candidate < end:
-                wake_at = now + timedelta(minutes=end - candidate)
                 origin_date = local.date() - timedelta(days=1 if candidate >= 24 * 60 else 0)
+                end_day = origin_date + timedelta(days=end // (24 * 60))
+                end_minute = end % (24 * 60)
+                wake_local = datetime.combine(
+                    end_day,
+                    time(end_minute // 60, end_minute % 60),
+                    tzinfo=local.tzinfo,
+                )
+                wake_at = wake_local.astimezone(timezone.utc)
                 return wake_at, f"rest_window:{origin_date.isoformat()}:{start}-{end}"
     return None
 
@@ -209,28 +209,46 @@ def local_minutes(now, timezone):
     return local.hour * 60 + local.minute
 
 
-def boundary_score(text):
-    """V1 ``_rest_reply_boundary_score``: ``(score, reason)`` on compacted text."""
+def boundary_score(
+    text,
+    *,
+    turn_intent_bundle=None,
+    prototype_router=None,
+    query_vector=None,
+):
+    """Return ``(score, reason)`` for rest/sleep boundary urgency.
+
+    1. Class-A hard safety guardrail: acute self-harm / crisis signals ALWAYS
+       return ``(100, "hard_safety_crisis")`` regardless of bundle or router state.
+    2. Authoritative ``TurnIntentBundle`` (Laya or offline ``prototype_router``)
+       evaluating ``wake_urgency``.
+    3. Direct zero-LLM ``<0.3ms`` ``SemanticPrototypeRouter`` fallback when a
+       query embedding vector is available (Fail-Open below ``tau=0.62``).
+    4. Strict Fail-Open ``(0, "normal")`` — zero regex keyword guessing so
+       colloquial "急着买奶茶" or third-party "我妈叫我别说话" never mis-trigger.
+    """
+    if has_hard_crisis_signal(text):
+        return 100, "hard_safety_crisis"
+    bundle = coerce_turn_intent_bundle(turn_intent_bundle)
+    if bundle is not None and bundle.is_authoritative and bundle.has_head("wake_urgency"):
+        prefix = "laya" if bundle.is_laya_bundle else "prototype"
+        if bundle.wake_urgency == "urgent":
+            return 100, f"{prefix}_wake_urgent"
+        if bundle.wake_urgency == "quiet_respect":
+            return -100, f"{prefix}_quiet_respect"
+        return 0, f"{prefix}_normal"
     compact = re.sub(r"\s+", "", str(text or ""))
     if not compact:
         return 0, "empty"
-    if NO_REPLY_PATTERN.search(compact):
-        return -100, "user_asks_no_reply"
-    proactive_only_quiet = bool(PROACTIVE_ONLY_PATTERN.search(compact))
-    if CORRECTION_PATTERN.search(compact):
-        return 100, "user_corrects_not_resting"
-    if WAKEUP_PATTERN.search(compact):
-        return 100, "explicit_wakeup_request"
-    if not proactive_only_quiet and QUIET_PATTERN.search(compact):
-        return -100, "user_asks_quiet"
-    if GOODNIGHT_PATTERN.search(compact):
-        return 100, "goodnight_ack"
-    if proactive_only_quiet:
-        return 0, "user_asks_no_proactive"
-    if URGENT_PATTERN.search(compact):
-        return 100, "urgent_or_explicit_wakeup"
-    if SOFT_WAKEUP_PATTERN.search(compact):
-        return 72, "soft_wakeup_request"
+    if prototype_router is not None and query_vector is not None:
+        route_fn = getattr(prototype_router, "route_vector", None)
+        if callable(route_fn):
+            match = route_fn(query_vector)
+            if getattr(match, "matched", False):
+                if match.route == "urgent":
+                    return 100, "prototype_wake_urgent"
+                if match.route == "quiet_respect":
+                    return -100, "prototype_quiet_respect"
     return 0, "normal"
 
 
@@ -251,6 +269,7 @@ class Settings:
     rest_reply_awake_grace_minutes: int
     enable_rest_backlog_reply: bool
     rest_backlog_max_messages: int
+    rest_sleep_action: str = DEFAULT_REST_SLEEP_ACTION
     sleep_timezone: str = DEFAULT_TIMEZONE
     sleep_enabled: bool = False
     sleep_time: str = "00:30"
@@ -269,6 +288,11 @@ class Settings:
                                          f"{name} must be an integer from {minimum} to {maximum}")
         if type(self.rest_reply_mode) is not str or self.rest_reply_mode not in MODES:
             raise ConfigurationError("rest_gate_settings_invalid", "rest_reply_mode must be probability or llm")
+        if type(self.rest_sleep_action) is not str or self.rest_sleep_action not in REST_SLEEP_ACTIONS:
+            raise ConfigurationError(
+                "rest_gate_settings_invalid",
+                "rest_sleep_action must be 'defer_15m' or 'hold_until_wake'",
+            )
         if type(self.rest_reply_active_windows) is not str:
             raise ConfigurationError("rest_gate_settings_invalid", "rest_reply_active_windows requires text")
         parse_windows(self.rest_reply_active_windows)
@@ -298,6 +322,10 @@ class Settings:
                 "enable_rest_backlog_reply", DEFAULTS["enable_rest_backlog_reply"]),
             rest_backlog_max_messages=values.get(
                 "rest_backlog_max_messages", DEFAULTS["rest_backlog_max_messages"]),
+            rest_sleep_action=normalize_rest_sleep_action(
+                values.get("rest_sleep_action", DEFAULTS["rest_sleep_action"]),
+                strict=False,
+            ),
             sleep_timezone=str(values.get("sleep_timezone") or DEFAULT_TIMEZONE),
             sleep_enabled=values.get("sleep_enabled", False),
             sleep_time=str(sleep_time) if isinstance(sleep_time, str) and sleep_time.strip() else "00:30",
@@ -346,6 +374,14 @@ def validate_changes(changes, reset=()):
         text = " ".join(str(mode).split()).strip().lower()
         if MODE_ALIASES.get(text, text) not in MODES:
             raise ConfigurationError("rest_gate_settings_invalid", "rest_reply_mode must be probability or llm")
+    if "rest_sleep_action" in normalized:
+        raw_action = normalized["rest_sleep_action"]
+        if type(raw_action) is not str:
+            raise ConfigurationError(
+                "rest_gate_settings_invalid",
+                "rest_sleep_action must be 'defer_15m' or 'hold_until_wake'",
+            )
+        normalized["rest_sleep_action"] = normalize_rest_sleep_action(raw_action, strict=True)
     Settings.from_values({**DEFAULTS, **normalized})
     return changes
 
@@ -353,11 +389,16 @@ def validate_changes(changes, reset=()):
 def read_settings(runtime, context):
     """One window read of this group; unusable stored values fall back to defaults."""
     from .configuration import LifeConfigurationOwner, configuration_fields, target_for, values
+    from .timezone_policy import effective_sleep_settings
+    store = getattr(runtime, "configuration_store", None)
+    if store is None:
+        return Settings.from_values(DEFAULTS)
     try:
-        snapshot = LifeConfigurationOwner(runtime.configuration_store).read(
+        snapshot = LifeConfigurationOwner(store).read(
             target_for(context), configuration_fields())
-        return Settings.from_values(values(snapshot))
-    except (ValueError, TypeError, KeyError):
+        effective, _ = effective_sleep_settings(runtime, context, values(snapshot), life_snapshot=snapshot)
+        return Settings.from_values(effective)
+    except (ValueError, TypeError, KeyError, AttributeError):
         return Settings.from_values(DEFAULTS)
 
 
@@ -410,6 +451,127 @@ def active_sleep_execution(runtime, context, *, now):
     until = None if wake_at is None else max(0.0, (wake_at - now).total_seconds())
     return {"resting": True, "reason": "sleep_execution", "sleep": activity.activity_id,
             "wake_at": wake_at, "until_seconds": until}
+
+
+def group_sleep_wake_urgency(
+    text,
+    *,
+    turn_intent_bundle=None,
+    prototype_router=None,
+    query_vector=None,
+):
+    """Only actionable requests and urgent signals can interrupt group silence."""
+    score, reason = boundary_score(
+        text,
+        turn_intent_bundle=turn_intent_bundle,
+        prototype_router=prototype_router,
+        query_vector=query_vector,
+    )
+    if score >= 100 and reason not in {
+        "hard_safety_crisis",
+        "laya_wake_urgent",
+        "prototype_wake_urgent",
+        "explicit_wakeup_request",
+        "urgent_or_explicit_wakeup",
+    }:
+        return 0, reason
+    return score, reason
+
+
+def group_sleep_mute_decision(
+    runtime,
+    context,
+    *,
+    now,
+    mute_enabled: bool,
+    allow_wake: str = "none",
+    mentioned: bool = False,
+    text: str = "",
+    turn_intent_bundle=None,
+) -> dict[str, Any]:
+    """Pure sleep-mute decision for group outbound paths.
+
+    1. First consults ``active_sleep_execution`` so an actively sleeping role is
+       muted automatically and resumes immediately upon natural wake or PAUSED
+       interruption from private chat.
+    2. When automatic sleep is disabled (``sleep_enabled=False``) and the role is
+       not currently in an active interrupted-sleep pause, smoothly falls back to
+       the rest window configured for this group.
+    3. Enforces the three wake tiers: ``none``, ``mention`` (explicit @bot only,
+       excluding @all), and ``urgent_mention`` (explicit @bot plus
+       an urgent request or a request to wake up).
+    """
+    mode = allow_wake if isinstance(allow_wake, str) and allow_wake in GROUP_SLEEP_MUTE_WAKE_MODES else "none"
+    if not mute_enabled:
+        return {
+            "muted": False,
+            "resting": False,
+            "reason": "disabled",
+            "allow_wake": mode,
+            "sleep_source": None,
+            "sleep": None,
+            "wake_at": None,
+        }
+    utc_now = normalize_utc(now, field="rest gate time")
+    sleep = active_sleep_execution(runtime, context, now=utc_now)
+    sleep_source: str | None = "sleep_execution" if sleep.get("resting") else None
+    if not sleep.get("resting"):
+        wake_at = sleep.get("wake_at")
+        actively_interrupted = (
+            sleep.get("reason") == "sleep_interrupted"
+            and (wake_at is None or wake_at > utc_now)
+        )
+        if not actively_interrupted:
+            try:
+                life_settings = read_settings(runtime, context)
+            except Exception:
+                life_settings = Settings.from_values(DEFAULTS)
+            if not life_settings.sleep_enabled and life_settings.enable_rest_reply_simulation:
+                fallback_sleep = sleep_context(runtime, context, now=utc_now, settings=life_settings)
+                if fallback_sleep.get("resting"):
+                    sleep = fallback_sleep
+                    sleep_source = fallback_sleep.get("reason") or "rest_window"
+    if not sleep.get("resting"):
+        return {
+            "muted": False,
+            "resting": False,
+            "reason": sleep.get("reason") or "not_sleeping",
+            "allow_wake": mode,
+            "sleep_source": None,
+            "sleep": sleep.get("sleep"),
+            "wake_at": sleep.get("wake_at"),
+        }
+    base = {
+        "resting": True,
+        "allow_wake": mode,
+        "sleep_source": sleep_source,
+        "sleep": sleep.get("sleep"),
+        "wake_at": sleep.get("wake_at"),
+    }
+    if mode == "none":
+        return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
+    if mode == "mention":
+        if mentioned is True:
+            return {"muted": False, "reason": "sleep_mute_mention_wake", **base}
+        return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
+    if mentioned is True:
+        score, boundary_reason = group_sleep_wake_urgency(text, turn_intent_bundle=turn_intent_bundle)
+        if score >= 100:
+            return {
+                "muted": False,
+                "reason": "sleep_mute_urgent_mention_wake",
+                "boundary_score": score,
+                "boundary_reason": boundary_reason,
+                **base,
+            }
+        return {
+            "muted": True,
+            "reason": GROUP_SLEEP_MUTE_REASON,
+            "boundary_score": score,
+            "boundary_reason": boundary_reason,
+            **base,
+        }
+    return {"muted": True, "reason": GROUP_SLEEP_MUTE_REASON, **base}
 
 
 def sleep_context(runtime, context, *, now, settings=None):
@@ -499,7 +661,7 @@ def sleep_grace_key(sleep):
     return None
 
 
-def judgement(settings, *, now, sleep, text="", grace=None, judge=None):
+def judgement(settings, *, now, sleep, text="", grace=None, judge=None, turn_intent_bundle=None):
     """The whole decision as a plain mapping; no storage and no model call.
 
     ``judge`` is an optional synchronous callable
@@ -523,8 +685,11 @@ def judgement(settings, *, now, sleep, text="", grace=None, judge=None):
         # V1: a role called awake once is not re-judged for the next messages.
         result["reason"] = "awake_grace"
         return result
-    score, reason = boundary_score(text)
+    score, reason = boundary_score(text, turn_intent_bundle=turn_intent_bundle)
     result["score"], result["boundary"] = score, reason
+    if reason == "hard_safety_crisis":
+        result["reason"] = reason
+        return result
     threshold = settings.rest_reply_llm_threshold
     if score < 0:
         result.update(action="hold", reason=reason, defer=hold_defer(sleep, now=now))
@@ -612,11 +777,124 @@ def backlog_entry(*, now, reason, source=None, capability="", sleep=None):
             "source": _source_document(source), "capability": str(capability or "")[:64], "sleep": sleep}
 
 
+def _parse_entry_time(entry):
+    raw = entry.get("at") if isinstance(entry, dict) else None
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return normalize_utc(parsed, field="rest gate time")
+
+
+def _latest_sleep_activity(runtime, context):
+    """Return the active/paused sleep receipt, else the most recent completed sleep."""
+    try:
+        row = runtime.read_one(
+            """SELECT record_json FROM role_activities
+               WHERE owner_key = ?
+                 AND state IN ('active', 'paused', 'completed')
+                 AND json_extract(record_json, '$.scope.kind') = 'private'
+                 AND json_extract(record_json, '$.work.kind') = 'sleep'
+               ORDER BY CASE WHEN state IN ('active', 'paused') THEN 0 ELSE 1 END,
+                        updated_at DESC, activity_id DESC
+               LIMIT 1""",
+            (digest(role_owner(context)),),
+        )
+    except Exception:
+        return None
+    if row is None:
+        return None
+    try:
+        return activity_from_json(row["record_json"])
+    except (ValueError, TypeError, KeyError):
+        return None
+
+
+def _filter_backlog_entries(entries, *, now=None, latest_sleep=None, target_sleep=None):
+    """Drop backlog items older than BACKLOG_TTL or bound to a superseded sleep session."""
+    valid_items = []
+    for item in entries or ():
+        if type(item) is not dict:
+            continue
+        item_at = _parse_entry_time(item)
+        if item_at is None:
+            continue
+        valid_items.append((item, item_at))
+    if not valid_items:
+        return []
+
+    if now is not None:
+        anchor_now = normalize_utc(now, field="rest gate time")
+    else:
+        anchor_candidates = [item_at for _, item_at in valid_items]
+        if latest_sleep is not None:
+            for ts in (getattr(latest_sleep, "updated_at", None), getattr(latest_sleep, "started_at", None)):
+                if isinstance(ts, datetime) and ts.tzinfo is not None:
+                    anchor_candidates.append(normalize_utc(ts, field="rest gate time"))
+        anchor_now = max(anchor_candidates)
+
+    resolved_sleep_id = None
+    if isinstance(target_sleep, str) and target_sleep:
+        resolved_sleep_id = target_sleep
+    elif (latest_sleep is not None
+          and isinstance(getattr(latest_sleep, "activity_id", None), str)
+          and latest_sleep.activity_id):
+        resolved_sleep_id = latest_sleep.activity_id
+    else:
+        newest_sleep = None
+        newest_at = None
+        for item, item_at in valid_items:
+            sid = item.get("sleep")
+            if isinstance(sid, str) and sid and (newest_at is None or item_at >= newest_at):
+                newest_sleep = sid
+                newest_at = item_at
+        resolved_sleep_id = newest_sleep
+
+    latest_sleep_started_at = None
+    if latest_sleep is not None and isinstance(getattr(latest_sleep, "started_at", None), datetime):
+        if latest_sleep.started_at.tzinfo is not None:
+            latest_sleep_started_at = normalize_utc(latest_sleep.started_at, field="rest gate time")
+
+    kept = []
+    for item, item_at in valid_items:
+        if anchor_now - item_at > BACKLOG_TTL:
+            continue
+        item_sleep = item.get("sleep")
+        if resolved_sleep_id is not None:
+            if isinstance(item_sleep, str) and item_sleep:
+                if item_sleep != resolved_sleep_id:
+                    continue
+            elif latest_sleep_started_at is not None and item_at < latest_sleep_started_at:
+                continue
+        kept.append(item)
+    return kept
+
+
+def _can_write_cleanup(runtime) -> bool:
+    current = getattr(runtime, "current_read_snapshot", None)
+    if callable(current):
+        try:
+            diagnostic = current()
+        except Exception:
+            diagnostic = None
+        if isinstance(diagnostic, dict) and not diagnostic.get("writer_owned"):
+            return False
+    return True
+
+
 def append_backlog(state, *, now, settings, entry):
-    """Newest last, deduplicated by original source, bounded by the configured N."""
+    """Newest last, deduplicated by original source, session- & TTL-bounded."""
     if not settings.enable_rest_backlog_reply:
         return state
-    backlog = [item for item in state.get("backlog", ()) if type(item) is dict]
+    backlog = _filter_backlog_entries(
+        state.get("backlog", ()),
+        now=now,
+        target_sleep=entry.get("sleep") if isinstance(entry, dict) else None,
+    )
     source = entry.get("source")
     if source is not None:
         backlog = [item for item in backlog if item.get("source") != source]
@@ -628,9 +906,22 @@ def append_backlog(state, *, now, settings, entry):
     return state
 
 
-def pending(runtime, context):
-    """The recorded wake-after backlog, oldest first; read-only."""
-    return tuple(document(runtime, context)["backlog"])
+def pending(runtime, context, *, now=None, persist_cleanup=True):
+    """The recorded wake-after backlog, oldest first, auto-pruning stale/old-session entries."""
+    state = document(runtime, context)
+    raw_backlog = state["backlog"]
+    if not raw_backlog:
+        return ()
+    latest_sleep = _latest_sleep_activity(runtime, context)
+    filtered = _filter_backlog_entries(raw_backlog, now=now, latest_sleep=latest_sleep)
+    if persist_cleanup and len(filtered) != len(raw_backlog) and _can_write_cleanup(runtime):
+        try:
+            cleaned = dict(state)
+            cleaned["backlog"] = filtered
+            save(runtime, context, cleaned)
+        except Exception as error:
+            logger.debug("V2 rest backlog read-path cleanup skipped: %s", type(error).__name__)
+    return tuple(filtered)
 
 
 def mark_awake(state, *, now, settings, sleep):
@@ -647,7 +938,7 @@ def mark_awake(state, *, now, settings, sleep):
 
 
 def deferral(runtime, context, *, text="", now, event_key="", source=None, capability="",
-             settings=None, judge=None, body_clock=None):
+             settings=None, judge=None, body_clock=None, turn_intent_bundle=None):
     """The one accept-path entry: judge once, record it, return a bounded delay.
 
     The host calls this immediately before ``flow.accept`` so the delay it returns
@@ -655,10 +946,14 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
     repeated call for the same inbound returns the original answer instead of
     drawing again (V1's "same batch is judged once").
     """
+    scope_kind = getattr(getattr(context, "scope", None), "kind", None)
+    if scope_kind is not None and scope_kind is not ScopeKind.PRIVATE:
+        return 0.0
     settings = settings or read_settings(runtime, context)
     sleep = sleep_context(runtime, context, now=now, settings=settings)
     if not settings.enable_rest_reply_simulation:
-        if body_clock is not None and sleep.get("resting") and sleep.get("reason") == "sleep_window" and sleep.get("sleep"):
+        if (body_clock is not None and sleep.get("sleep")
+                and sleep.get("reason") in ("sleep_window", "outside_active_window")):
             body_clock.interrupt(context, sleep["sleep"], observed_at=now,
                                  grace_minutes=settings.rest_reply_awake_grace_minutes)
         return 0.0
@@ -668,13 +963,15 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
         value = last.get("defer")
         return float(value) if type(value) in (int, float) else 0.0
     decision = judgement(settings, now=now, sleep=sleep, text=text,
-                         grace=awake_grace(state, now=now), judge=judge)
+                         grace=awake_grace(state, now=now), judge=judge,
+                         turn_intent_bundle=turn_intent_bundle)
     if decision["action"] == "hold":
         state = append_backlog(state, now=now, settings=settings,
                                entry=backlog_entry(now=now, reason=decision["reason"], source=source,
                                                    capability=capability, sleep=sleep.get("sleep")))
     else:
-        if body_clock is not None and sleep.get("resting") and sleep.get("reason") == "sleep_window" and sleep.get("sleep"):
+        if (body_clock is not None and sleep.get("sleep")
+                and sleep.get("reason") in ("sleep_window", "outside_active_window")):
             body_clock.interrupt(context, sleep["sleep"], observed_at=now,
                                  grace_minutes=settings.rest_reply_awake_grace_minutes)
         if sleep.get("resting") and decision["reason"] != "awake_grace":
@@ -686,22 +983,28 @@ def deferral(runtime, context, *, text="", now, event_key="", source=None, capab
     return float(decision["defer"])
 
 
-def consume(runtime, context, *, now, settings=None):
+def consume(runtime, context, *, now, settings=None, force: bool = False):
     """Take the backlog for the first reply after the role actually woke up."""
     settings = settings or read_settings(runtime, context)
     state = document(runtime, context)
     if not state["backlog"]:
         return ()
-    if sleep_context(runtime, context, now=now, settings=settings)["resting"]:
-        return ()  # Still asleep: keep it for the wake, never surface it early.
-    entries = tuple(state["backlog"])
+    if not force:
+        if settings.sleep_enabled or settings.rest_sleep_action == REST_SLEEP_ACTION_HOLD:
+            still_resting = active_sleep_execution(runtime, context, now=now)["resting"]
+        else:
+            still_resting = sleep_context(runtime, context, now=now, settings=settings)["resting"]
+        if still_resting:
+            return ()  # Still asleep: keep it for the wake, never surface it early.
+    latest_sleep = _latest_sleep_activity(runtime, context)
+    entries = tuple(_filter_backlog_entries(state["backlog"], now=now, latest_sleep=latest_sleep))
     state = dict(state)
     state["backlog"] = []
     save(runtime, context, state)
     return entries
 
 
-def backlog_prompt(entries, texts, *, timezone=DEFAULT_TIMEZONE, max_messages=4):
+def backlog_prompt(entries, texts, *, timezone=DEFAULT_TIMEZONE, max_messages=4, now=None):
     """V1 ``_take_rest_reply_backlog_prompt`` shape, over re-read originals.
 
     ``texts`` is positional: one already-authorized payload per entry, or ``None``
@@ -716,13 +1019,28 @@ def backlog_prompt(entries, texts, *, timezone=DEFAULT_TIMEZONE, max_messages=4)
     except Exception:
         zone = zoneinfo.ZoneInfo(DEFAULT_TIMEZONE)
     paired = tuple((entry, texts[i] if i < len(texts) else None) for i, entry in enumerate(entries))
-    lines = []
-    for index, (entry, raw) in enumerate(paired[-limit:] if limit else (), 1):
-        moment = "刚才"
+    selected = paired[-limit:] if limit else ()
+    parsed_locals = []
+    for entry, _ in selected:
+        local_dt = None
         try:
-            moment = datetime.fromisoformat(entry["at"]).astimezone(zone).strftime("%H:%M")
+            local_dt = datetime.fromisoformat(entry["at"]).astimezone(zone)
         except (KeyError, TypeError, ValueError):
             pass
+        parsed_locals.append(local_dt)
+    if now is not None:
+        ref_date = normalize_utc(now, field="rest gate time").astimezone(zone).date()
+    else:
+        dated = [dt.date() for dt in parsed_locals if dt is not None]
+        ref_date = max(dated) if dated else None
+    lines = []
+    for index, ((_entry, raw), local_dt) in enumerate(zip(selected, parsed_locals), 1):
+        moment = "刚才"
+        if local_dt is not None:
+            if ref_date is not None and local_dt.date() != ref_date:
+                moment = local_dt.strftime("%m-%d %H:%M")
+            else:
+                moment = local_dt.strftime("%H:%M")
         body = " ".join(str(raw).split())[:MAX_BACKLOG_TEXT_CHARS] if raw else "发来了一条消息"
         lines.append(f"{index}. {moment}｜{body}")
     if not lines:

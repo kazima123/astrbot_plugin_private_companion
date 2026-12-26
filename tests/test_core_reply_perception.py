@@ -1,9 +1,14 @@
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
-from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart, dump_messages_with_checkpoints
+from astrbot.core.agent.message import AudioURLPart, ImageURLPart, Message, TextPart
+try:
+    from astrbot.core.agent.message import dump_messages_with_checkpoints
+except ImportError:
+    from astrbot.core.agent.message import dump_messages as dump_messages_with_checkpoints
+from astrbot.core.provider.entities import ProviderRequest
 from astrbot.core.provider.sources.fishaudio_tts_api_source import ProviderFishAudioTTSAPI
 from astrbot.core.provider.sources.openai_source import ProviderOpenAIOfficial
 from astrbot_host.core_reply import CORE_REPLY_CONTEXT_EXTRA, inject_core_reply_prompt
@@ -14,6 +19,8 @@ from astrbot_host.core_reply_perception import (
     video_placeholder_paths,
     video_request_state,
 )
+from astrbot_host.native_extensions.request_context import clear_turn_contexts, set_turn_context
+from companion_v2.conversation.live_injection_inspector import get_live_injection_inspector
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 
 
@@ -26,10 +33,11 @@ class Event:
         return self.extra.get(key, default)
 
 
-def prepared(*, options=(True, True, True), route="chat-route", guidance=""):
+def prepared(*, options=(True, True, True), route="chat-route", guidance="", diagnostics=False):
     return {
         "context": NS(scope=NS(platform="qq-main")),
         "perception_options": options,
+        "diagnostic_route_enabled": diagnostics,
         "perception_context": json.dumps({"current_local_time": {"period": "晚上"}},
                                           ensure_ascii=False),
         "perception_instructions": ("时间只在相关时自然使用。",),
@@ -139,7 +147,9 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         )
         native_context = NS(get_provider_by_id=Mock(return_value=provider),
                             get_using_provider_async=AsyncMock())
-        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared(guidance="只在自然时顺带提起时间。")}
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {
+            "prepared": prepared(guidance="只在自然时顺带提起时间。", diagnostics=True),
+        }
         request = NS(system_prompt="AstrBot 人格", model=None, image_urls=["image"], audio_urls=[],
                      func_tool=NS(tools=[object()]), extra_user_content_parts=[])
 
@@ -147,7 +157,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         await inject_core_reply_perception_context(event, request, native_context=native_context)
         payload = perception_payload(request)
 
-        self.assertIn("若包含角色当前状态", request.system_prompt)
+        self.assertIn("把此刻心情与精力自然化进语气里", request.system_prompt)
         self.assertNotIn("只在自然时顺带提起时间", request.system_prompt)
         self.assertNotIn("chat-route", request.system_prompt)
         self.assertNotIn("qwen-chat-alias", request.system_prompt)
@@ -186,7 +196,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         for route, provider in (("route-a", provider_a), ("route-b", provider_b)):
             event = Event()
             event.extra["selected_provider"] = route
-            turn = prepared(route=route, guidance="只在适合时提到" + route)
+            turn = prepared(route=route, guidance="只在适合时提到" + route, diagnostics=True)
             turn["stable_prompt_instruction"] = "固定角色档案与表达规则"
             turn["perception_instructions"] = ("按本轮时区接话：" + route,)
             turn["perception_context"] = json.dumps({"current_local_time": {"period": route}},
@@ -217,23 +227,79 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(payloads[0]["expression_guidance"], payloads[1]["expression_guidance"])
         self.assertNotEqual(payloads[0]["companion_background"], payloads[1]["companion_background"])
 
+    async def test_temporary_snapshot_retries_preserve_history_and_measure_only_perception(self):
+        event = Event()
+        turn = prepared()
+        setattr(turn["context"], "key", "window-1457")
+        turn["turn_id"] = "turn-1457"
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
+        app = NS()
+        prompt = "今天呢？🌙"
+        reminder = TextPart(text="<system_reminder>日历</system_reminder>")
+        quoted = TextPart(text="<companion_v2_context>\n引用原文\n</companion_v2_context>")
+        native_quote = TextPart(text="<companion_v2_native_voice>\n引用\n</companion_v2_native_voice>")
+        memory = TextPart(text="<MemoryCompanion-Context>外部记忆</MemoryCompanion-Context>").mark_as_temp()
+        kept = [reminder, quoted, native_quote]
+        req = ProviderRequest(prompt=prompt, extra_user_content_parts=[*kept, memory])
+        set_turn_context(req, "voice", "旧语音提示")
+        clear_turn_contexts(req)
+        set_turn_context(req, "voice", "本轮语音提示")
+        set_turn_context(req, "voice", "更新后的语音提示")
+        prefetched = {
+            "private_bundle": {
+                "now": None, "contacts": (), "eligible_parts": (), "reply_budget": {"before_turns": 0},
+                "private_context": {"before_input": [], "after_input": [], "current_inputs": [{"text": prompt}]},
+            },
+            "companion_scene": {"location": "临时场景"},
+        }
+        hint = "【本轮情绪底色】轻松"
+        for fmt, expected in (("json", ["context", "external_scene", "temperature"]),
+                              ("scene", ["scene", "external_scene"])):
+            turn["zone_c_format"] = fmt
+            with patch("astrbot_host.core_reply_perception._compute_reply_temperature_hint", return_value=hint):
+                await inject_core_reply_perception_context(event, req, application=app, prefetched=prefetched)
+            parts = req.extra_user_content_parts
+            self.assertEqual(parts[:4], [*kept, memory])
+            self.assertIn("更新后的语音提示", parts[4].text)
+            self.assertTrue(all(part._no_save for part in parts[3:]))
+            self.assertEqual(len(parts[5:]), len(expected))
+            inspector = get_live_injection_inspector(app)
+            snapshot, = inspector.recent_turns(turn["context"].key)
+            self.assertEqual(snapshot["perception_parts"], {
+                name: {"chars": len(part.text), "utf8_bytes": len(part.text.encode("utf-8"))}
+                for name, part in zip(expected, parts[5:])
+            })
+            self.assertEqual(snapshot["dynamic_context_chars"], len(parts[5].text) + len(parts[6].text))
+            blocks = {block["block_id"]: block for block in snapshot["blocks"]}
+            self.assertEqual(blocks["private_reply_context"]["jump_target"]["field"], "private_reply_before_turns")
+            snapshot["perception_parts"][expected[0]]["chars"] = 0
+            stored, = inspector.recent_turns(turn["context"].key)
+            self.assertGreater(stored["perception_parts"][expected[0]]["chars"], 0)
+            for private_text in (prompt, "临时场景", "外部记忆", hint):
+                self.assertNotIn(private_text, json.dumps(stored, ensure_ascii=False))
+
+            user = Message.model_validate(await req.assemble_context())
+            history = dump_messages_with_checkpoints([user])
+            self.assertEqual([part["text"] for part in history[0]["content"]],
+                             [prompt, *(part.text for part in kept)])
+
     def test_role_style_replaces_default_and_can_be_disabled(self):
         event = Event()
         turn = prepared()
         event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
         request = NS(system_prompt="AstrBot 人格")
         inject_core_reply_perception_policy(event, request)
-        self.assertIn("日常闲聊的篇幅随本轮意思走", request.system_prompt)
+        self.assertIn("日常闲聊长短随兴致呼吸", request.system_prompt)
 
         turn["perception_style"] = "自己的表达风格"
         inject_core_reply_perception_policy(event, request)
         self.assertIn("自己的表达风格", request.system_prompt)
-        self.assertNotIn("日常闲聊的篇幅随本轮意思走", request.system_prompt)
+        self.assertNotIn("日常闲聊长短随兴致呼吸", request.system_prompt)
 
         turn["perception_style"] = ""
         inject_core_reply_perception_policy(event, request)
         self.assertNotIn("自己的表达风格", request.system_prompt)
-        self.assertIn("角色状态材料说的是角色自己", request.system_prompt)
+        self.assertIn("角色状态材料说的是你自己", request.system_prompt)
         self.assertEqual(request.system_prompt.count("【陪伴感知与自然表达】"), 1)
 
     async def test_language_voice_route_reaches_provider_input_and_tracks_live_drama_model(self):
@@ -250,8 +316,8 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         policy = VoiceReplyPolicy(generation_mode="model_tag", language="ja",
                                   provider_id="default-voice", ja_provider_id="fish-ja",
                                   foreign_text_mode="translation")
-        turn = prepared()
-        turn.update(voice_reply_policy=policy, configured_voice_reply_policy=policy)
+        turn = prepared(diagnostics=True)
+        turn.update(voice_reply_policy=policy, configured_voice_reply_policy=policy, zone_c_format="scene")
         event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
         native = NS(get_provider_by_id=Mock(side_effect=lambda key: voice if key == "fish-ja" else chat),
                     get_all_tts_providers=lambda: [voice], get_using_tts_provider_async=AsyncMock(),
@@ -273,7 +339,10 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(route["drama_3_directions"])
         self.assertFalse(route["verified_server_model"])
         self.assertFalse(route["host_tts_enabled"])
-        self.assertEqual(perception_payload(request)["environment"]["chat_route"]["model"], "gpt-4.1")
+        environment = perception_payload(request)["environment"]
+        self.assertEqual(environment["chat_route"]["model"], "gpt-4.1")
+        self.assertIn("实际合成和投递状态", environment["route_guidance"])
+        self.assertNotIn("chat_route", request.system_prompt)
 
         assembled = await object.__new__(ProviderOpenAIOfficial).assemble_context(
             "现在用哪些聊天和朗读模型？", extra_user_content_parts=request.extra_user_content_parts)
@@ -302,7 +371,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(kind=kind):
                 event = Event()
                 event.unified_msg_origin = f"qq-main:{kind}:200"
-                turn = prepared()
+                turn = prepared(diagnostics=True)
                 turn["configured_voice_reply_policy"] = None
                 event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": turn}
                 voice = NS(provider_config={"id": "session-voice", "model": "host-speech-model"})
@@ -326,7 +395,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         for case in ("disabled", "not_selected", "provider_not_loaded", "lookup_unavailable"):
             with self.subTest(case=case):
                 event = Event()
-                turn = prepared()
+                turn = prepared(diagnostics=True)
                 turn["configured_voice_reply_policy"] = None
                 native = NS(get_using_tts_provider_async=AsyncMock(return_value=None),
                             get_using_tts_provider=Mock(),
@@ -351,13 +420,100 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_older_host_voice_resolver_remains_supported(self):
         event = Event()
-        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared()}
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared(diagnostics=True)}
         voice = NS(provider_config={"id": "legacy-host-voice", "model": "legacy-speech"})
         native = NS(get_using_tts_provider=Mock(return_value=voice))
         request = NS(extra_user_content_parts=[])
         await inject_core_reply_perception_context(event, request, native_context=native)
         self.assertEqual(perception_payload(request)["environment"]["tts_route"]["model"], "legacy-speech")
         native.get_using_tts_provider.assert_called_once_with(umo=event.unified_msg_origin)
+
+    async def test_tts_failover_chain_resolves_first_loaded_provider_without_comma_id_lookup(self):
+        from astrbot_host.core_reply_perception import _selected_tts_provider, _tts_route
+
+        def _make_tts(pid, model="drama-3", ptype="fishaudio_tts_api"):
+            return NS(
+                id=pid,
+                provider_config={"id": pid, "name": pid, "type": ptype, "model": model},
+                get_model=lambda m=model: m,
+            )
+
+        primary = _make_tts("tts_primary", model="drama-3")
+        backup_a = _make_tts("tts_backup_a", model="s2.1-pro")
+        backup_b = _make_tts("tts_backup_b", model="drama-3")
+        policy = VoiceReplyPolicy(
+            generation_mode="model_tag",
+            language="ja",
+            ja_provider_id="tts_primary",
+            ja_fallback_provider_ids="tts_backup_a,tts_backup_b",
+        )
+        self.assertEqual(policy.provider_for_language("private"), "tts_primary,tts_backup_a,tts_backup_b")
+
+        def _forbid_comma_lookup(pid):
+            if "," in str(pid):
+                raise AssertionError(f"comma-joined chain passed to get_provider_by_id: {pid!r}")
+            return None
+
+        # Case 1: primary loaded -> selects 1st candidate, _tts_route available, never calls get_provider_by_id
+        getter = Mock(side_effect=_forbid_comma_lookup)
+        native = NS(
+            get_provider_by_id=getter,
+            get_all_tts_providers=lambda: [backup_b, backup_a, primary],
+            get_using_tts_provider_async=AsyncMock(),
+            get_config=lambda **_: {"provider_tts_settings": {"enable": False}},
+        )
+        event = Event()
+        provider, selected, reason = await _selected_tts_provider(
+            native, event, policy=policy, host_enabled=False, channel="private",
+        )
+        self.assertIs(provider, primary)
+        self.assertEqual(selected, "tts_primary")
+        self.assertEqual(reason, "")
+        route = await _tts_route(
+            native,
+            event,
+            {"voice_reply_policy": policy, "configured_voice_reply_policy": policy, "channel": "private"},
+        )
+        self.assertEqual(route["status"], "available")
+        self.assertEqual(route["provider_id"], "tts_primary")
+        self.assertTrue(route["drama_3_directions"])
+        getter.assert_not_called()
+
+        # Case 2: primary absent -> selects 2nd candidate in chain order, still available & 0 comma lookups
+        getter_fallback = Mock(side_effect=_forbid_comma_lookup)
+        native_fallback = NS(
+            get_provider_by_id=getter_fallback,
+            get_all_tts_providers=lambda: [backup_b, backup_a],
+            get_using_tts_provider_async=AsyncMock(),
+            get_config=lambda **_: {"provider_tts_settings": {"enable": False}},
+        )
+        route_fallback = await _tts_route(
+            native_fallback,
+            event,
+            {"voice_reply_policy": policy, "configured_voice_reply_policy": policy, "channel": "private"},
+        )
+        self.assertEqual(route_fallback["status"], "available")
+        self.assertEqual(route_fallback["provider_id"], "tts_backup_a")
+        self.assertEqual(route_fallback["model"], "s2.1-pro")
+        self.assertFalse(route_fallback["drama_3_directions"])
+        getter_fallback.assert_not_called()
+
+        # Case 3: none in chain loaded -> unavailable (provider_not_loaded), still 0 comma lookups
+        getter_missing = Mock(side_effect=_forbid_comma_lookup)
+        native_missing = NS(
+            get_provider_by_id=getter_missing,
+            get_all_tts_providers=lambda: [_make_tts("OtherTTS")],
+            get_using_tts_provider_async=AsyncMock(),
+            get_config=lambda **_: {"provider_tts_settings": {"enable": False}},
+        )
+        route_missing = await _tts_route(
+            native_missing,
+            event,
+            {"voice_reply_policy": policy, "configured_voice_reply_policy": policy, "channel": "private"},
+        )
+        self.assertEqual(route_missing["status"], "unavailable")
+        self.assertEqual(route_missing["reason"], "provider_not_loaded")
+        getter_missing.assert_not_called()
 
     async def test_disabled_fields_keep_the_stable_policy_without_dynamic_context(self):
         event = Event()
@@ -375,7 +531,7 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn("【陪伴感知与自然表达】", request.system_prompt)
         self.assertIn("承接中的短话保留原请求的对象与进度", request.system_prompt)
-        self.assertIn("不要每轮都用问题收尾", request.system_prompt)
+        self.assertIn("别每轮都用反问句收尾", request.system_prompt)
         self.assertTrue(request.system_prompt.startswith("AstrBot 人格"))
         self.assertEqual(request.extra_user_content_parts, [])
         native_context.get_provider_by_id.assert_not_called()
@@ -396,12 +552,26 @@ class CoreReplyPerceptionTests(unittest.IsolatedAsyncioTestCase):
         inject_core_reply_perception_policy(event, request)
         await inject_core_reply_perception_context(event, request)
 
-        self.assertIn("感知背景帮助理解当下", request.system_prompt)
+        self.assertIn("背景资料按原来源、时间和不确定性理解", request.system_prompt)
         self.assertEqual(perception_payload(request)["conversation"]["current_local_time"]["period"], "晚上")
+
+    async def test_ordinary_turn_skips_provider_route_diagnostics(self):
+        event = Event()
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared()}
+        native = NS(get_provider_by_id=Mock(), get_using_provider_async=AsyncMock())
+        request = NS(model="chat-route", extra_user_content_parts=[])
+
+        inject_core_reply_perception_policy(event, request)
+        await inject_core_reply_perception_context(event, request, native_context=native)
+
+        self.assertNotIn("environment", perception_payload(request))
+        self.assertNotIn("chat_route", request.system_prompt)
+        native.get_provider_by_id.assert_not_called()
+        native.get_using_provider_async.assert_not_awaited()
 
     async def test_unavailable_route_and_undeclared_modalities_are_not_guessed(self):
         event = Event()
-        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared()}
+        event.extra[CORE_REPLY_CONTEXT_EXTRA] = {"prepared": prepared(diagnostics=True)}
         native_context = NS(get_provider_by_id=Mock(return_value=None),
                             get_using_provider_async=AsyncMock(return_value=None))
         request = NS(system_prompt="AstrBot 人格", model=None, image_urls=[], audio_urls=[], func_tool=None,
@@ -483,6 +653,19 @@ class CoreReplyVideoStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(video_state(request), "injected")
         self.assertEqual(len(request.extra_user_content_parts), 3)
         self.assertIs(request.extra_user_content_parts[-1], video)
+
+    async def test_late_video_update_ignores_quoted_context_and_extra_scene(self):
+        request = await self.perceived_request(TextPart(text=self.PLACEHOLDER))
+        snapshot = context_part(request)
+        quoted = TextPart(text=snapshot.text)
+        external = {"type": "text", "text": '<companion_scene>\n{"location":"家"}\n</companion_scene>',
+                    "_no_save": True}
+        request.extra_user_content_parts = [quoted, snapshot, external]
+
+        self.assertTrue(rewrite_core_reply_video_state(request))
+        self.assertIn('"video":"absent"', snapshot.text)
+        self.assertIn('"video":"placeholder_only"', quoted.text)
+        self.assertFalse(rewrite_core_reply_video_state(request))
 
     async def test_rewriting_twice_writes_the_same_text_and_adds_no_part(self):
         request = await self.perceived_request(TextPart(text=self.PLACEHOLDER))

@@ -23,6 +23,7 @@ from companion_v2.foundation.refs import ScopeKind, ScopeRef, SubjectKind, Subje
 from companion_v2.storage.generated_album import (
     album_filename,
     album_short_id,
+    cleanup_generated_album_copies,
     generated_album_root,
     materialize_album_image,
     role_album_dir,
@@ -251,6 +252,49 @@ class GeneratedAlbumStorageUnitTests(unittest.TestCase):
             self.assertEqual((third["synced_count"], third["total_count"]), (1, 3))
             self.assertEqual(len(list(Path(third["path"]).iterdir())), 3)
 
+    def test_folder_saves_one_copy_of_identical_content_from_multiple_sources(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            content = _image_bytes("#336699")
+            outfit = _album_entry("wardrobe.outfit:record", content, action="wardrobe.outfit")
+            generated = _album_entry("generated-image:outfit:0", content)
+            first = sync_generated_album_folder(root, [outfit, generated], role_id="kazusa")
+            self.assertEqual((first["synced_count"], first["total_count"]), (1, 2))
+            second = sync_generated_album_folder(root, [generated], role_id="kazusa")
+            self.assertEqual(second["synced_count"], 0)
+            self.assertEqual(len(list(Path(first["path"]).iterdir())), 1)
+
+    def test_copy_cleanup_binds_confirmation_to_the_window_and_file_identity(self):
+        with tempfile.TemporaryDirectory(prefix="companion-v2-album-cleanup-") as temporary:
+            root = Path(temporary)
+            image = _album_entry("generated-image:inv-1:0", _image_bytes("red"))
+            saved = sync_generated_album_folder(root, [image], role_id="kazusa", owner="owner-1")
+            copy = next(Path(saved["path"]).iterdir())
+
+            def cleanup(scope="first-window", token=None):
+                return cleanup_generated_album_copies(
+                    root, [image], role_id="kazusa", owner="owner-1",
+                    scope_key=scope, confirmation_token=token,
+                )
+
+            preview = cleanup()
+            self.assertEqual(preview["remove_bytes"], len(image.content))
+            self.assertIsNone(cleanup("second-window", preview["confirmation_token"]))
+            self.assertTrue(copy.is_file())
+
+            replacement = copy.with_name("edited-then-restored.png")
+            replacement.write_bytes(image.content)
+            original = copy.stat()
+            os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+            replacement.replace(copy)
+            self.assertIsNone(cleanup(token=preview["confirmation_token"]))
+            self.assertEqual(copy.read_bytes(), image.content)
+
+            other_link = copy.with_name("user-hardlink.png")
+            os.link(copy, other_link)
+            self.assertEqual(cleanup(), {"confirmation_token": None, "remove_count": 0, "remove_bytes": 0})
+            self.assertEqual(other_link.read_bytes(), image.content)
+
     def test_symlink_role_folder_is_rejected(self):
         with tempfile.TemporaryDirectory(prefix="companion-v2-album-symlink-") as temporary:
             data_root = Path(temporary)
@@ -261,6 +305,20 @@ class GeneratedAlbumStorageUnitTests(unittest.TestCase):
                     materialize_album_image(
                         data_root, filename="test.png", content=_image_bytes("#000000"),
                     )
+
+    def test_role_folder_cannot_resolve_to_another_roles_directory(self):
+        with tempfile.TemporaryDirectory(prefix="companion-v2-album-alias-") as temporary:
+            data_root = Path(temporary)
+            bound = role_album_dir(data_root, "role-a")
+            other = role_album_dir(data_root, "role-b")
+            resolve = Path.resolve
+
+            def resolve_with_alias(path, *args, **kwargs):
+                return other if path == bound else resolve(path, *args, **kwargs)
+
+            with patch.object(Path, "resolve", autospec=True, side_effect=resolve_with_alias):
+                with self.assertRaises(ValueError):
+                    role_album_dir(data_root, "role-a")
 
 
 class ReferenceManagementOpenAlbumFolderTests(unittest.TestCase):
@@ -277,7 +335,10 @@ class ReferenceManagementOpenAlbumFolderTests(unittest.TestCase):
                 return self.page_map[cursor]
 
         generated_images = FakeGeneratedImages(pages)
-        runtime = SimpleNamespace(data_root=data_root, installation_id="inst-1")
+        runtime = SimpleNamespace(data_root=data_root, installation_id="inst-1", read_one=lambda *_: None)
+        from unittest.mock import MagicMock
+        runtime.read_all = MagicMock(return_value=())
+        runtime.transaction = MagicMock()
         application = SimpleNamespace(
             runtime=runtime,
             messages=SimpleNamespace(generated_images=generated_images),
@@ -455,6 +516,7 @@ from PIL import Image
 from astrbot.api.web import PluginMultiDict
 from companion_v2.conversation.media.generated import GeneratedAlbumImage
 from companion_v2.conversation.media.models import ImageDescriptor
+from companion_v2.execution.models import TaskError
 from companion_v2.storage.generated_album import role_album_dir
 from companion_v2.storage.image_payloads import image_root, store_image
 from tests.multi_host_support import MultiFixture
@@ -520,6 +582,15 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 return {"items": role_a_items, "next_cursor": None}
             return {"items": (), "next_cursor": None}
 
+        unreadable = set()
+
+        def fake_album_image(context, at, image_id, *, include_groups=False):
+            if context.role_binding.role.subject_id == active_role_id and image_id not in unreadable:
+                for item in role_a_items:
+                    if item.image_id == image_id:
+                        return item
+            raise TaskError("generated_image_missing", "the selected album image is unavailable")
+
         opened = []
 
         def fake_launch(arg, *_args, **_kwargs):
@@ -528,13 +599,24 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
             return value
 
         try:
-            with patch.object(app.messages.generated_images, "album_page", side_effect=fake_album_page), \
+            with patch.object(app.messages.generated_images, "album_page", side_effect=fake_album_page) as album_page, \
+                 patch.object(app.messages.generated_images, "album_image", side_effect=fake_album_image), \
                  patch("companion_v2.references.management.open_local_folder", side_effect=fake_launch):
+                folder_only = await call(first + "/album/open-folder", {"sync": False})
+                self.assertEqual(folder_only["status"], "ok", folder_only)
+                folder_path = Path(folder_only["data"]["path"])
+                self.assertTrue(folder_only["data"]["opened"])
+                self.assertEqual(folder_only["data"]["synced_count"], 0)
+                self.assertIsNone(folder_only["data"]["total_count"])
+                self.assertEqual(list(folder_path.iterdir()), [])
+                album_page.assert_not_called()
+
                 first_res = await call(first + "/album/open-folder", {})
                 self.assertEqual(first_res["status"], "ok", first_res)
                 payload = first_res["data"]
                 active_context = self.controller.authority.context("first", "role-a")
                 expected_dir = role_album_dir(data_root, active_role_id, owner=app.references.owner(active_context))
+                self.assertEqual(folder_path, expected_dir)
                 self.assertEqual(Path(payload["path"]), expected_dir)
                 self.assertNotEqual(Path(payload["path"]), data_root)
                 self.assertTrue(payload["opened"])
@@ -549,11 +631,25 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(any(p.suffix == ".jpg" and p.read_bytes() == blob_jpg for p in files))
                 self.assertEqual(source_file.read_bytes(), marker_png)
 
-                # Repeat click is incremental and idempotent.
-                second_res = await call(first + "/album/open-folder", {})
+                # An explicit sync is incremental and idempotent.
+                second_res = await call(first + "/album/open-folder", {"sync": True})
                 self.assertEqual(second_res["status"], "ok", second_res)
                 self.assertEqual(second_res["data"]["synced_count"], 0)
                 self.assertEqual(second_res["data"]["total_count"], 2)
+
+                removed_copy, preserved_copy = files
+                expected_bytes = preserved_copy.read_bytes()
+                removed_copy.unlink()
+                album_page.reset_mock()
+                reopened = await call(first + "/album/open-folder", {"sync": False})
+                self.assertEqual(reopened["status"], "ok", reopened)
+                self.assertFalse(removed_copy.exists())
+                self.assertEqual(preserved_copy.read_bytes(), expected_bytes)
+                self.assertEqual(source_file.read_bytes(), marker_png)
+                album_page.assert_not_called()
+                resynced = await call(first + "/album/open-folder", {"sync": True})
+                self.assertEqual(resynced["data"]["synced_count"], 1)
+                self.assertTrue(removed_copy.is_file())
 
                 # Mismatched role_id in body is rejected.
                 mismatch = await call(first + "/album/open-folder", {"role_id": other_role_id})
@@ -564,6 +660,9 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 invalid = await call(first + "/album/open-folder", {"unexpected": True})
                 self.assertEqual(invalid["status"], "error")
                 self.assertEqual(invalid["data"]["code"], "image_material_request_invalid")
+                invalid_sync = await call(first + "/album/open-folder", {"sync": "true"})
+                self.assertEqual(invalid_sync["status"], "error")
+                self.assertEqual(invalid_sync["data"]["code"], "image_material_request_invalid")
 
                 # Other role opens its own isolated album directory.
                 other_res = await call(other + "/album/open-folder", {})
@@ -573,6 +672,70 @@ class OpenFolderRouteTest(MultiFixture, unittest.IsolatedAsyncioTestCase):
                 self.assertNotEqual(other_dir, expected_dir)
                 self.assertEqual(other_res["data"]["total_count"], 0)
                 self.assertEqual(list(other_dir.iterdir()), [])
+
+                # Cleanup stays within the confirmed selection of unchanged files.
+                marker_copy = next(path for path in files if path.suffix == ".png")
+                edited_copy = next(path for path in files if path.suffix == ".jpg")
+                retention = first + "/album/retention"
+                policy = {"enabled": True, "max_age_days": 0, "max_images": 1}
+                self.assertFalse((await call(retention))["data"]["enabled"])
+                self.assertEqual((await call(retention + "/save", policy))["data"], policy)
+                self.assertFalse((await call(other + "/album/retention"))["data"]["enabled"])
+                check = await call(retention + "/preview", {})
+                self.assertEqual(check["data"]["remove_count"], 1, check)
+                token = {"confirmation_token": check["data"]["confirmation_token"]}
+                self.assertTrue(marker_copy.exists())
+                refused = await call(retention + "/cleanup", token, username="other-materials-admin")
+                self.assertEqual(refused["data"]["code"], "generated_album_copy_preview_stale")
+                self.assertEqual((await call(retention + "/cleanup", token))["data"]["removed_count"], 1)
+                self.assertFalse(marker_copy.exists())
+                self.assertTrue(edited_copy.exists())
+                await call(first + "/album/open-folder", {"sync": True})
+                self.assertFalse(marker_copy.exists())
+                await call(retention + "/save", {**policy, "enabled": False})
+                await call(first + "/album/open-folder", {"sync": True})
+                self.assertTrue(marker_copy.exists())
+                edited = b"X" + blob_jpg[1:]
+                edited_copy.write_bytes(edited)
+                unknown_file = expected_dir / "user-art.png"
+                unknown_file.write_bytes(marker_png)
+                selection = {"image_ids": [item.image_id for item in role_a_items]}
+                preview_route = first + "/album/copies/preview"
+                cleanup_route = first + "/album/copies/cleanup"
+                preview = await call(preview_route, selection)
+                self.assertEqual(preview["status"], "ok", preview)
+                self.assertEqual(preview["data"]["remove_count"], 1)
+                self.assertEqual(preview["data"]["remove_bytes"], len(marker_png))
+                self.assertTrue(marker_copy.is_file())
+                confirm = {**selection, "confirmation_token": preview["data"]["confirmation_token"]}
+
+                for invalid in (selection, {**selection, "confirmation_token": None}):
+                    rejected = await call(cleanup_route, invalid)
+                    self.assertEqual(rejected["status"], "error")
+                rejected = await call(cleanup_route, confirm, username="api_key:service")
+                self.assertEqual(rejected["data"]["code"], "dashboard_identity_required")
+                rejected = await call(cleanup_route, confirm, username="other-materials-admin")
+                self.assertEqual(rejected["data"]["code"], "generated_album_copy_preview_stale")
+                rejected = await call(other + "/album/copies/cleanup", confirm)
+                self.assertEqual(rejected["data"]["code"], "generated_image_missing")
+
+                unreadable.add(role_a_items[1].image_id)
+                rejected = await call(cleanup_route, confirm)
+                self.assertEqual(rejected["data"]["code"], "generated_image_missing")
+                self.assertTrue(marker_copy.is_file())
+                unreadable.clear()
+
+                removed = await call(cleanup_route, confirm)
+                self.assertEqual(removed["status"], "ok", removed)
+                self.assertEqual(removed["data"], {
+                    "removed_count": 1, "removed_bytes": len(marker_png), "missed_count": 0,
+                })
+                self.assertFalse(marker_copy.exists())
+                self.assertEqual(edited_copy.read_bytes(), edited)
+                self.assertEqual(source_file.read_bytes(), marker_png)
+                self.assertEqual(unknown_file.read_bytes(), marker_png)
+                self.assertEqual((await call(cleanup_route, confirm))["data"]["code"],
+                                 "generated_album_copy_preview_stale")
         finally:
             self.controller.unregister_routes()
             await self.controller.terminate()
@@ -596,6 +759,7 @@ import hashlib, json, os, sqlite3, unittest
 from pathlib import Path
 from unittest.mock import patch
 from astrbot_host.management_identity import dashboard_operator
+from companion_v2.conversation.media.output_settings import GROUP, ImageOutputConfigurationOwner, configuration_fields
 from companion_v2.references.management import ReferenceMaterialManagement
 from companion_v2.storage.generated_album import role_album_dir
 from companion_v2.storage.image_payloads import MARKER_PREFIX, image_root, is_marker, load_image
@@ -605,6 +769,8 @@ from tests.test_core_reply_images import CoreReplyImagesTests
 
 class RealNativeAlbumFolderTest(CoreReplyImagesTests):
     async def test_marker_and_legacy_blob_materialize_from_real_album_projection(self):
+        self.configure_images(ImageOutputConfigurationOwner(self.runtime), configuration_fields(),
+                              {GROUP + ".image_delivery_mode": "model_review"})
         event, request = self.prepare("album-folder-e2e")
         gen = self.result(await self.call(event, request, "image.generate", {"prompt": "红色"}, "gen-1"), "red")
         artifact = json.loads(gen["payload"])["native"]["artifacts"][0]["artifact_id"]
@@ -682,7 +848,7 @@ class RealNativeAlbumFolderTest(CoreReplyImagesTests):
             self.assertEqual(native_db.read_bytes(), native_db_before)
 
 
-unittest.main()
+unittest.main(argv=["album-folder", "RealNativeAlbumFolderTest.test_marker_and_legacy_blob_materialize_from_real_album_projection"])
 '''
         result = subprocess.run(
             [sys.executable, "-X", "utf8", "-c", source],

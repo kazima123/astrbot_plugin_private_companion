@@ -1,6 +1,7 @@
 """Deterministic reply segmentation shared by streamed and complete replies."""
 
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -31,6 +32,39 @@ PART_GAP_MODES = frozenset(("fixed", "random", "log"))
 # 开引号与开括号只属于后一句。把边界落在它们之后等于把引文从中间切开：
 # 上一段留下一个孤零零的「“」，下一段从被引用的半句开始。
 OPENING_PUNCTUATION = "“‘「『（(【[《〈"
+# 口语聊天气泡末尾可自然剥离的弱停顿分隔符（保留 ?/!/~/… 等情绪标点）。
+TRAILING_BUBBLE_COMMA_CHARS = frozenset((",", "，", "、", ";", "；"))
+_BALANCED_PAIRS = (
+    ("“", "”"),
+    ("‘", "’"),
+    ("「", "」"),
+    ("『", "』"),
+    ("（", "）"),
+    ("(", ")"),
+    ("【", "】"),
+    ("[", "]"),
+    ("《", "》"),
+    ("〈", "〉"),
+    ("{", "}"),
+)
+_OPEN_TO_CLOSE = dict(_BALANCED_PAIRS)
+_CLOSE_TO_OPEN = {close_ch: open_ch for open_ch, close_ch in _BALANCED_PAIRS}
+_TRAILING_HTML_ENTITY_RE = re.compile(r"&(?:#\d+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]{1,15});\Z")
+_TRAILING_URL_TOKEN_RE = re.compile(r"(?:https?://|www\.)\S+\Z", re.IGNORECASE)
+_NUMERIC_LIST_ENUM_RE = re.compile(
+    r"(?:^\s*\d+(?:\.\d+)?\Z"
+    r"|(?:\d+(?:\.\d+)?\s*[,，、;；]\s*)+\d+(?:\.\d+)?\Z)"
+)
+_NUMERIC_LIST_PREFIX_LINE_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)、])\s+\S")
+_CODE_LINE_HINT_RE = re.compile(
+    r"(?:^\s*(?:def|class|import|from|return|const|let|var|function|public|private|static)\s+"
+    r"|[A-Za-z_][A-Za-z0-9_]*\s*\([^()]*\)\s*\Z"
+    r"|[A-Za-z_][A-Za-z0-9_]*\s*=\s*[^=\s].*\Z"
+    r"|^\s*\"[^\"]+\"\s*:\s*.+\Z"
+    r"|(?:=>|::|!=|==|<=|>=))",
+    re.MULTILINE,
+)
+_STANDALONE_SINGLE_QUOTE_RE = re.compile(r"(?<![A-Za-z])'(?![A-Za-z])")
 
 
 def _visible_length(text):
@@ -148,6 +182,137 @@ _FILE_SUFFIX = re.compile(
     r"pptx?|psd|py|rar|raw|rmvb|rtf|svg|tar|tgz|tiff?|toml|ts|txt|"
     r"wav|webm|webp|wmv|wma|xlsx?|xml|xz|ya?ml|zip)(?![\w])"
 )
+_STRUCTURED_CARD_MAX_LINE_CHARS = 96
+_STRUCTURED_CARD_MAX_HEADER_CHARS = 60
+_STRUCTURED_CARD_MIN_LINES = 3
+_STRUCTURED_CARD_SENTENCE_END = frozenset("。！？!?")
+_STRUCTURED_CARD_KV_LINE = regex.compile(
+    r"^[ \t]*"
+    r"(?:[\p{Extended_Pictographic}\p{So}\p{Sk}\u200d\ufe0e\ufe0f\u20e3•·▪▸►◆◇★☆\-*+\[\]【】()（）]+[ \t]*)*"
+    r"(?P<key>[\p{L}\p{N}][\p{L}\p{N}_\-\/\. \t]{0,15}?)"
+    r"[ \t]*[\]】)）]?[ \t]*"
+    r"(?P<sep>[:：])"
+    r"(?P<value>.+)$"
+)
+_STRUCTURED_CARD_EMOJI_META_LINE = regex.compile(
+    r"^[ \t]*[\p{Extended_Pictographic}][\ufe0e\ufe0f\u200d\p{Extended_Pictographic}\p{Emoji_Modifier}]*[ \t]*\S"
+)
+
+
+def _merge_ranges(ranges):
+    merged = []
+    for start, end in sorted(ranges):
+        if start >= end:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    return tuple(merged)
+
+
+def _is_structured_card_kv_line(body):
+    stripped = body.strip()
+    if not stripped or len(stripped) > _STRUCTURED_CARD_MAX_LINE_CHARS:
+        return False
+    match = _STRUCTURED_CARD_KV_LINE.match(stripped)
+    if match is None:
+        return False
+    raw_key = match.group("key")
+    key = raw_key.strip()
+    sep = match.group("sep")
+    raw_value = match.group("value")
+    value = raw_value.strip()
+    if not key or not value:
+        return False
+    if not regex.search(r"\p{L}", key):
+        return False
+    cjk_count = sum("\u3400" <= char <= "\u9fff" for char in key)
+    if len(key) + cjk_count > 18:
+        return False
+    if sep == ":":
+        # Reject URLs ("https://...") and inline clock/ratio numbers ("12:30").
+        if raw_value.startswith("//"):
+            return False
+        if raw_key and raw_key[-1].isdigit() and raw_value[:1].isdigit():
+            return False
+    return True
+
+
+def _is_structured_card_emoji_meta_line(body):
+    stripped = body.strip()
+    if (not stripped or len(stripped) > _STRUCTURED_CARD_MAX_HEADER_CHARS
+            or stripped[-1] in _STRUCTURED_CARD_SENTENCE_END):
+        return False
+    return _STRUCTURED_CARD_EMOJI_META_LINE.match(stripped) is not None
+
+
+def _is_structured_card_header_line(body):
+    stripped = body.strip()
+    if not stripped or len(stripped) > _STRUCTURED_CARD_MAX_HEADER_CHARS:
+        return False
+    return stripped[-1] not in _STRUCTURED_CARD_SENTENCE_END
+
+
+def _structured_card_ranges(text):
+    """Detect structured key-value / metadata cards so rules keep them atomic."""
+    if "\n" not in text and "\r" not in text:
+        return ()
+    lines = []
+    offset = 0
+    for raw_line in text.splitlines(keepends=True):
+        body = raw_line.rstrip("\r\n")
+        lines.append((offset, offset + len(body), body))
+        offset += len(raw_line)
+    if len(lines) < _STRUCTURED_CARD_MIN_LINES:
+        return ()
+
+    kinds = []
+    for _start, _body_end, body in lines:
+        if not body.strip():
+            kinds.append("blank")
+        elif _is_structured_card_kv_line(body):
+            kinds.append("kv")
+        elif _is_structured_card_emoji_meta_line(body):
+            kinds.append("emoji")
+        else:
+            kinds.append("other")
+
+    ranges = []
+    index = 0
+    total = len(lines)
+    while index < total:
+        if kinds[index] not in ("kv", "emoji"):
+            index += 1
+            continue
+        end = index
+        kv_count = 0
+        emoji_count = 0
+        while end < total and kinds[end] in ("kv", "emoji"):
+            if kinds[end] == "kv":
+                kv_count += 1
+            else:
+                emoji_count += 1
+            end += 1
+        run_len = end - index
+        is_card = (
+            run_len >= _STRUCTURED_CARD_MIN_LINES
+            and (kv_count >= _STRUCTURED_CARD_MIN_LINES
+                 or (kv_count >= 2 and run_len >= _STRUCTURED_CARD_MIN_LINES)
+                 or emoji_count >= _STRUCTURED_CARD_MIN_LINES)
+        )
+        if is_card:
+            card_start_idx = index
+            if (card_start_idx > 0
+                    and kinds[card_start_idx - 1] == "other"
+                    and _is_structured_card_header_line(lines[card_start_idx - 1][2])):
+                card_start_idx -= 1
+            card_start = lines[card_start_idx][0]
+            card_end = lines[end - 1][1]
+            if card_end > card_start:
+                ranges.append((card_start, card_end))
+        index = end
+    return tuple(ranges)
 
 
 def _width_words(words):
@@ -249,6 +414,171 @@ def _word_boundaries(text, words, protected):
     return boundaries
 
 
+def _has_unclosed_quote_or_bracket(text: str) -> bool:
+    """Return True when ``text`` leaves a quote or bracket pair unclosed."""
+    stack: list[str] = []
+    double_quotes = 0
+    escaped = False
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\":
+            escaped = True
+            continue
+        if ch == '"':
+            double_quotes += 1
+            continue
+        if ch in _OPEN_TO_CLOSE:
+            stack.append(ch)
+        elif ch in _CLOSE_TO_OPEN:
+            expected_open = _CLOSE_TO_OPEN[ch]
+            if stack and stack[-1] == expected_open:
+                stack.pop()
+    if stack or (double_quotes % 2 == 1):
+        return True
+    if len(_STANDALONE_SINGLE_QUOTE_RE.findall(text)) % 2 == 1:
+        return True
+    if text.count("`") % 2 == 1:
+        return True
+    return False
+
+
+def _looks_like_code_url_or_numeric_list(part: str, core: str, sep: str) -> bool:
+    """Guard code, URLs, numeric lists, HTML entities, and structured cards from comma stripping."""
+    stripped_core = core.strip()
+    if not stripped_core:
+        return True
+    if "```" in part or "~~~" in part:
+        return True
+    if stripped_core.endswith("`"):
+        return True
+    if sep in (",", "，", "、", ";", "；") and stripped_core[-1] in TRAILING_BUBBLE_COMMA_CHARS:
+        return True
+    if sep == ";" and _TRAILING_HTML_ENTITY_RE.search(core + sep):
+        return True
+    if _TRAILING_URL_TOKEN_RE.search(stripped_core):
+        return True
+    if _NUMERIC_LIST_ENUM_RE.search(stripped_core):
+        return True
+    if "\n" in part:
+        lines = [line for line in core.splitlines() if line.strip()]
+        if lines and all(_NUMERIC_LIST_PREFIX_LINE_RE.match(line) for line in lines):
+            return True
+    elif _NUMERIC_LIST_PREFIX_LINE_RE.match(core):
+        return True
+    if _has_unclosed_quote_or_bracket(core):
+        return True
+    if sep in (",", ";") and _CODE_LINE_HINT_RE.search(stripped_core):
+        return True
+    protected = _merge_ranges((
+        *literal_ranges(part),
+        *_structured_card_ranges(part),
+    ))
+    sep_index = len(core)
+    if any(start <= sep_index < end for start, end in protected):
+        return True
+    return False
+
+
+def _strip_single_bubble_trailing_separator(part: str) -> tuple[str, str]:
+    """Strip one safe colloquial trailing comma/semicolon/ideographic comma from ``part``.
+
+    Preserves trailing whitespace/newlines and returns ``(cleaned_part, stripped_char)``.
+    """
+    if not isinstance(part, str) or not part:
+        return part, ""
+    rstripped = part.rstrip()
+    if not rstripped:
+        return part, ""
+    sep = rstripped[-1]
+    if sep not in TRAILING_BUBBLE_COMMA_CHARS:
+        return part, ""
+    core = rstripped[:-1]
+    if not core.strip():
+        return part, ""
+    if _looks_like_code_url_or_numeric_list(part, core, sep):
+        return part, ""
+    trailing_ws = part[len(rstripped):]
+    return core + trailing_ws, sep
+
+
+def verify_segmentation_zero_tampering(
+    source: str,
+    parts: Sequence[str],
+    stripped_separators: Sequence[str] | None = None,
+) -> bool:
+    """Verify in O(N) time that ``parts`` match ``source`` char-for-char up to stripped bubble-edge separators."""
+    if not isinstance(source, str):
+        return False
+    if stripped_separators is not None and len(stripped_separators) != len(parts):
+        return False
+    si = 0
+    total = len(source)
+    for idx, part in enumerate(parts):
+        if not isinstance(part, str):
+            return False
+        rstripped = part.rstrip()
+        trailing_ws = part[len(rstripped):]
+        body_len = len(rstripped)
+        if si + body_len > total or source[si:si + body_len] != rstripped:
+            return False
+        si += body_len
+        if stripped_separators is not None:
+            expected_sep = stripped_separators[idx]
+            if expected_sep:
+                if (len(expected_sep) != 1 or expected_sep not in TRAILING_BUBBLE_COMMA_CHARS
+                        or si >= total or source[si] != expected_sep):
+                    return False
+                si += 1
+        elif si < total and source[si] in TRAILING_BUBBLE_COMMA_CHARS:
+            # When caller omits explicit separator trace, skip one stripped
+            # separator only when trailing_ws/next part align after it.
+            ws_len = len(trailing_ws)
+            after_ws_matches = (si + 1 + ws_len <= total and source[si + 1:si + 1 + ws_len] == trailing_ws)
+            before_ws_matches = (ws_len > 0 and si + ws_len <= total and source[si:si + ws_len] == trailing_ws)
+            next_takes_sep = False
+            if ws_len == 0 and idx + 1 < len(parts):
+                next_part = parts[idx + 1]
+                if next_part and source.startswith(next_part, si) and not source.startswith(next_part, si + 1):
+                    next_takes_sep = True
+            if after_ws_matches and not before_ws_matches and not next_takes_sep:
+                si += 1
+        ws_len = len(trailing_ws)
+        if ws_len:
+            if si + ws_len > total or source[si:si + ws_len] != trailing_ws:
+                return False
+            si += ws_len
+    return si == total
+
+
+def strip_trailing_bubble_commas(
+    parts: Sequence[str],
+    *,
+    source: str | None = None,
+    enabled: bool = True,
+) -> tuple[str, ...]:
+    """Strip colloquial trailing commas/semicolons on bubble edges with zero-tampering fallback."""
+    raw_tuple = tuple(parts)
+    if not enabled or not raw_tuple:
+        return raw_tuple
+    cleaned_list: list[str] = []
+    stripped_seps: list[str] = []
+    changed = False
+    for part in raw_tuple:
+        cleaned, sep = _strip_single_bubble_trailing_separator(part)
+        if sep:
+            changed = True
+        cleaned_list.append(cleaned)
+        stripped_seps.append(sep)
+    if not changed:
+        return raw_tuple
+    expected_source = "".join(raw_tuple) if source is None else source
+    if not verify_segmentation_zero_tampering(expected_source, cleaned_list, stripped_seps):
+        return raw_tuple
+    return tuple(cleaned_list)
+
+
 DEFAULT_PROMPT = (
     "按内容自然决定是否拆成多条消息。日常聊天通常先把一次完整回应放在一个气泡里；若几句是在补充同一反应、心情、解释或因果，优先合在一起，不按每个句号逐条发送。"
     "只有出现自然停顿、确实另起一个独立问题或转到另一件事时再分段，让每条气泡都独立读得通。不要拆开一句话、称呼与回应或紧密相连的步骤。长文、教程、代码、引用、列表、表格、链接和格式化内容保持完整，主题确实转折时再分段。"
@@ -272,11 +602,13 @@ class SegmentationPolicy:
     min_segment_chars: int = 5
     max_segments: int = 5
     prompt: str = ""
-    streaming_mode: str = "buffered"
+    streaming_mode: str = "incremental"
+    strip_trailing_bubble_comma: bool = True
 
     def __post_init__(self):
         if any(type(value) is not bool for value in (self.enabled, self.llm_controlled,
-                                                     self.rules_enabled, self.match_width_variants)):
+                                                     self.rules_enabled, self.match_width_variants,
+                                                     self.strip_trailing_bubble_comma)):
             raise ValueError("segmentation switches must be booleans")
         if self.rule_mode not in ("words", "regex", "sentences", "paragraphs"):
             raise ValueError("segmentation rule mode is invalid")
@@ -358,7 +690,10 @@ class SegmentationPolicy:
                 rule_parts = self._rule_parts(parts[index], self.max_segments - count + 1)
                 parts[index] = tuple(self._merge_short_parts(rule_parts))
             parts = [item for p in parts for item in (p if isinstance(p, tuple) else (p,))]
-        return tuple(parts)
+        raw_parts = tuple(parts)
+        if self.strip_trailing_bubble_comma:
+            return strip_trailing_bubble_commas(raw_parts, source="".join(raw_parts), enabled=True)
+        return raw_parts
 
     def _merge_short_parts(self, parts):
         if len(parts) <= 1:
@@ -393,7 +728,11 @@ class SegmentationPolicy:
         return merged
 
     def rule_boundaries(self, text):
-        protected = tuple(sorted((*literal_ranges(text), *(match.span() for match in _FILE_SUFFIX.finditer(text)))))
+        protected = _merge_ranges((
+            *literal_ranges(text),
+            *_structured_card_ranges(text),
+            *(match.span() for match in _FILE_SUFFIX.finditer(text)),
+        ))
         if self.rule_mode == "words":
             words = tuple(json.loads(self.split_words))
             if self.match_width_variants:

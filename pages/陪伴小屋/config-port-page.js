@@ -131,9 +131,17 @@ window.CompanionConfigPortPage = (() => {
     }
     if (ticket !== version || !sameSelection()) return;
     const sections = Object.keys(document?.sections || {});
-    const confirmed = window.CompanionConfirm
-      ? await window.CompanionConfirm({title: "导入配置", message: `将导入 ${sections.length} 个分区的配置到「${data.scopeLabel}」。安装级共用分区（如预算、表情、主动联系）会同时影响所有角色；只写入可编辑字段，失败的分区会单独列出。`, confirmText: "开始导入"})
-      : window.confirm(`将导入 ${sections.length} 个分区的配置到「${data.scopeLabel}」，安装级共用分区会同时影响所有角色，继续？`);
+    if (typeof window.CompanionConfirm !== "function") {
+      data.error = true;
+      data.message = "导入确认框尚未就绪，请重新打开页面。";
+      render();
+      return;
+    }
+    const confirmed = await window.CompanionConfirm({
+      title: "导入配置",
+      message: `将导入 ${sections.length} 个分区的配置到「${data.scopeLabel}」。安装级共用分区（如预算、表情、主动联系）会同时影响所有角色。只写入可编辑字段，失败的分区会单独列出。`,
+      confirmText: "开始导入",
+    });
     if (!confirmed || ticket !== version || !sameSelection()) return;
     data.busy = true; data.error = false; data.message = "正在导入…"; render();
     try {
@@ -150,6 +158,9 @@ window.CompanionConfigPortPage = (() => {
     data.busy = false; render();
   }
 
+  let boundClick = null;
+  let boundChange = null;
+
   function mount(node) {
     unmount();
     root = node; version += 1; data = {busy: false, message: "", error: false};
@@ -164,24 +175,33 @@ window.CompanionConfigPortPage = (() => {
       data.scopeLabel = `${account} · ${role} · ${windowLabel}`;
     }
     const ticket = version;
-    root.addEventListener("click", event => {
+    boundClick = event => {
+      if (ticket !== version) return;
       const button = event.target.closest("button");
       if (!button || !root?.contains(button) || button.disabled) return;
       if (button.hasAttribute("data-config-port-export")) { exportValues(ticket); return; }
       if (button.hasAttribute("data-config-port-import")) root.querySelector("[data-config-port-file]")?.click();
-    });
-    root.addEventListener("change", event => {
+    };
+    boundChange = event => {
+      if (ticket !== version) return;
       if (event.target?.matches?.("[data-config-port-file]")) {
         const file = event.target.files?.[0];
         event.target.value = "";
         importValues(ticket, file);
       }
-    });
+    };
+    root.addEventListener("click", boundClick);
+    root.addEventListener("change", boundChange);
     render();
   }
 
   function unmount() {
-    if (root) root.innerHTML = "";
+    if (root) {
+      if (boundClick) root.removeEventListener?.("click", boundClick);
+      if (boundChange) root.removeEventListener?.("change", boundChange);
+      root.innerHTML = "";
+    }
+    boundClick = null; boundChange = null;
     root = null; data = null; version += 1;
   }
 

@@ -5,11 +5,44 @@ window.CompanionHomeEnvironment = (() => {
     "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;",
   }[char]));
   let host = null, input = {}, context = "", sequence = 0, loading = false, weather = null, clockTimer = null;
+  let wasWaiting = false, arrivalTimer = null;
 
+  function validZone(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    const cleaned = value.trim();
+    try { new Intl.DateTimeFormat("zh-CN", {timeZone:cleaned}); return cleaned; }
+    catch { return ""; }
+  }
+  function browserZone() {
+    try { return validZone(Intl.DateTimeFormat().resolvedOptions().timeZone); }
+    catch { return ""; }
+  }
+  function timezoneInfoOf(state, life, weatherData = null) {
+    const policy = state?.timezone_policy || state?.sleep_schedule || life?.sleep_schedule || null;
+    const rawMode = String(
+      policy?.timezone_mode
+      || weatherData?.timezone_mode
+      || life?.config?.timezone_mode
+      || ""
+    ).trim().toLowerCase();
+    if (rawMode === "follow_user") {
+      const zone = validZone(policy?.effective_role_timezone)
+        || validZone(policy?.user_timezone)
+        || validZone(weatherData?.user_timezone)
+        || validZone(weatherData?.timezone)
+        || browserZone()
+        || "Asia/Shanghai";
+      return {zone, mode:"follow_user", label:"同频陪伴"};
+    }
+    const zone = validZone(policy?.effective_role_timezone)
+      || validZone(state?.settings?.planning_timezone)
+      || validZone(life?.config?.timezone)
+      || validZone(weatherData?.timezone)
+      || "Asia/Shanghai";
+    return {zone, mode:rawMode === "role_city" ? "role_city" : "", label:zone};
+  }
   function timezoneOf(state, life) {
-    const value = state?.settings?.planning_timezone || life?.config?.timezone || "Asia/Shanghai";
-    try { new Intl.DateTimeFormat("zh-CN", {timeZone:value}); return value; }
-    catch { return "Asia/Shanghai"; }
+    return timezoneInfoOf(state, life, weather).zone;
   }
   function locationOf(settings) {
     const raw = settings?.planning_weather_location;
@@ -32,7 +65,7 @@ window.CompanionHomeEnvironment = (() => {
     return {date, hour, label:parts.map(part => part.value).join(""), dateLabel, phase:phase(hour)};
   }
   function sceneForTime(now, state, life) {
-    const hour = clock(now, timezoneOf(state, life)).hour;
+    const hour = clock(now, timezoneInfoOf(state, life, null).zone).hour;
     return hour < 6 || hour >= 19 ? "night" : hour < 8 ? "dawn" : hour < 17 ? "day" : "evening";
   }
   function iconFor(condition) {
@@ -87,7 +120,8 @@ window.CompanionHomeEnvironment = (() => {
   function paint() {
     if (!host) return;
     const now = input.now ?? Date.now(), settings = input.state?.settings || {};
-    const zone = timezoneOf(input.state, input.life), location = locationOf(settings), time = clock(now, zone);
+    const tz = timezoneInfoOf(input.state, input.life, weather);
+    const zone = tz.zone, location = locationOf(settings), time = clock(now, zone);
     if (input.autoScene) {
       const scene = sceneForTime(now, input.state, input.life);
       if (scene !== input.currentScene && typeof input.onSceneChange === "function"
@@ -99,6 +133,20 @@ window.CompanionHomeEnvironment = (() => {
     const alertLabel = alert ? (eventName && eventName !== "其他预警" ? eventName
       : headline && headline !== "其他预警" ? headline : "天气预警") : "";
     const waiting = Boolean(input.loading) && !input.state?.settings;
+    const justFinishedWaiting = wasWaiting && !waiting;
+    wasWaiting = waiting;
+    if (waiting) {
+      clearTimeout(arrivalTimer);
+      arrivalTimer = null;
+      host.classList?.remove?.("is-arriving");
+    } else if (justFinishedWaiting) {
+      clearTimeout(arrivalTimer);
+      host.classList?.add?.("is-arriving");
+      arrivalTimer = setTimeout(() => {
+        host?.classList?.remove?.("is-arriving");
+        arrivalTimer = null;
+      }, 460);
+    }
     const summary = waiting ? "正在准备地点与天气"
       : weatherText(settings, location) + (alert ? ` · ${alertLabel}` : "");
     const condition = weather?.condition || "";
@@ -119,10 +167,10 @@ window.CompanionHomeEnvironment = (() => {
     host.innerHTML = `<div class="home-environment-icon" aria-hidden="true"><i data-lucide="${icon}"></i></div>
       <div class="home-environment-copy"><strong>${escapeHTML(locationLabel)} · ${escapeHTML(summary)}</strong>
         <small>${escapeHTML(detail)}</small></div>
-      <div class="home-environment-clock"><time datetime="${timeISO}">${time.label}</time><small class="home-environment-date">${escapeHTML(time.dateLabel)}</small><small>${escapeHTML(zone)} · ${time.phase}</small></div>
+      <div class="home-environment-clock"><time datetime="${timeISO}">${time.label}</time><small class="home-environment-date">${escapeHTML(time.dateLabel)}</small><small title="${escapeHTML(zone)}">${escapeHTML(tz.label)} · ${time.phase}</small></div>
       <button type="button" class="home-environment-refresh${loading ? " is-refreshing" : ""}" data-home-weather-refresh aria-label="刷新天气" title="刷新天气"
         aria-busy="${loading}" ${!canRefresh || loading ? "disabled" : ""}><i data-lucide="refresh-cw"></i></button>`;
-    window.lucide?.createIcons({nodes:host.querySelectorAll("[data-lucide]"),attrs:{"aria-hidden":"true"}});
+    { const _n = [...(host.querySelectorAll?.("[data-lucide]:not(svg)") || [])]; if (_n.length) window.lucide?.createIcons({nodes: _n, root: {querySelectorAll: s => (s === "[data-lucide]" ? _n : [])}, attrs: {"aria-hidden": "true"}}); }
   }
   async function fetchWeather(ticket, force = false) {
     loading = true;
@@ -151,7 +199,12 @@ window.CompanionHomeEnvironment = (() => {
       clearTimeout(clockTimer);
       clockTimer = null;
     }
-    host = null;
+    if (arrivalTimer != null) {
+      clearTimeout(arrivalTimer);
+      arrivalTimer = null;
+      host?.classList?.remove?.("is-arriving");
+    }
+    wasWaiting = false;
     if (loading) {
       sequence += 1;
       loading = false;
@@ -173,8 +226,8 @@ window.CompanionHomeEnvironment = (() => {
       });
     }
     const settings = input.state?.settings || {}, location = locationOf(settings);
-    const zone = timezoneOf(input.state, input.life);
-    const nextContext = JSON.stringify([input.scopeKey || "", zone, settings.planning_weather_enabled === true, location]);
+    const tz = timezoneInfoOf(input.state, input.life, weather);
+    const nextContext = JSON.stringify([input.scopeKey || "", tz.mode, tz.zone, settings.planning_weather_enabled === true, location]);
     if (nextContext !== context) {
       context = nextContext;
       sequence += 1;

@@ -4,11 +4,57 @@ from collections.abc import Mapping
 import logging
 import re
 
+from companion_v2.adapters.astrbot.group_mentions import component_kind
 from companion_v2.conversation.group_timing import SELF_MENTION
+from companion_v2.conversation.participation_prompts import BARE_GROUP_MENTION_GUIDANCE
 
 
 logger = logging.getLogger(__name__)
 BARE_MENTION_SENTINEL_PROMPT = " "
+
+
+# AstrBot 4.29 embeds the Chinese text in the handler. Newer versions
+# localize it separately. Match the complete text to preserve prompt wrappers.
+_HOST_EMPTY_MENTION_PROMPTS = {
+    (
+        "注意，你正在社交媒体上中与用户进行聊天，用户只是通过@来唤醒你，但并未在这条消息中输入内容，他可能会在接下来一条发送他想发送的内容。"
+        "你友好地询问用户想要聊些什么或者需要什么帮助，回复要符合人设，不要太过机械化。"
+        "请注意，你仅需要输出要回复用户的内容，不要输出其他任何东西"
+    ): f"当前发言人单独 @ 了你。{BARE_GROUP_MENTION_GUIDANCE}只输出要发到群里的回复。",
+    (
+        "Note: You are chatting with a user on social media. The user just mentioned or called your name "
+        "without typing a message yet, and will probably send their actual message next. "
+        "Greet them warmly in character and ask what they would like to talk about or need help with, "
+        "keeping it natural and not robotic. Output only your reply to the user and nothing else."
+    ): (
+        "The current speaker sent a standalone mention. Check what that same person just said in this "
+        "group, using timing, topic and addressee to judge whether the mention continues their message. "
+        "Keep each speaker's messages distinct even if others spoke in between. When the connection is "
+        "clear and you have yet to respond, answer their earlier message directly. If the connection is "
+        "unclear or there is no relevant message, ask briefly in character. Output only the group reply."
+    ),
+}
+
+
+def prefer_group_mention_continuation(event, request) -> bool:
+    """Replace AstrBot's bare self-mention prompt on group requests only."""
+    message = getattr(event, "message_obj", None)
+    if not getattr(message, "group_id", None):
+        return False
+    parts = getattr(message, "message", None) or ()
+    if len(parts) != 1 or component_kind(parts[0]) != "At":
+        return False
+    bot_id = getattr(message, "self_id", None)
+    if not bot_id or str(getattr(parts[0], "qq", "")) != str(bot_id):
+        return False
+    prompt = getattr(request, "prompt", None)
+    if not isinstance(prompt, str):
+        return False
+    for original, replacement in _HOST_EMPTY_MENTION_PROMPTS.items():
+        if original in prompt:
+            request.prompt = prompt.replace(original, replacement)
+            return True
+    return False
 
 
 async def _resolve_session_conversation(event, native_context):
@@ -54,8 +100,6 @@ async def prepare_bare_mention_request(event, *, native_context=None):
     """
     setter = getattr(event, "set_extra", None)
     getter = getattr(event, "get_extra", None)
-    if callable(setter):
-        setter("enable_streaming", False)
     if not callable(setter):
         return False
     if callable(getter) and getter("provider_request") is not None:
@@ -83,15 +127,121 @@ async def prepare_bare_mention_request(event, *, native_context=None):
     return True
 
 
-def restore_bare_mention_prompt(request, prepared):
-    """Restore ``<提及自己>`` after AstrBot's pre-hook KB retrieval has run."""
+_SELF_MENTION_INLINE_RE = re.compile(r"[ \t]*" + re.escape(SELF_MENTION) + r"[ \t]*")
+_QUOTED_BLOCK_RE = re.compile(r"<Quoted Message>[\s\S]*?</Quoted Message>")
+_AT_TOKEN_RE = re.compile(r"(?:^|[\s\n])@[^\s@<>]+")
+
+
+def _extra_user_content_texts(request) -> tuple[str, ...]:
+    parts = getattr(request, "extra_user_content_parts", None)
+    if not isinstance(parts, (list, tuple)):
+        return ()
+    texts: list[str] = []
+    for part in parts:
+        text = part.get("text") if isinstance(part, Mapping) else getattr(part, "text", None)
+        if isinstance(text, str) and text.strip():
+            texts.append(text)
+    return tuple(texts)
+
+
+def _bot_at_tokens(event=None, prepared=None) -> tuple[str, ...]:
+    tokens: list[str] = []
+    message_obj = getattr(event, "message_obj", None) if event is not None else None
+    bot_ids: set[str] = set()
+    self_id = str(getattr(message_obj, "self_id", "") or "").strip()
+    if self_id:
+        bot_ids.add(self_id)
+    if isinstance(prepared, Mapping):
+        ctx = prepared.get("context")
+        scope = getattr(ctx, "scope", None)
+        for cand in (getattr(scope, "account_id", None), getattr(scope, "bot_id", None)):
+            cleaned = str(cand or "").strip()
+            if cleaned:
+                bot_ids.add(cleaned)
+    for part in getattr(message_obj, "message", ()) or ():
+        if component_kind(part) != "At":
+            continue
+        qq = str(getattr(part, "qq", "") or "").strip()
+        if bot_ids and qq and qq not in bot_ids:
+            continue
+        name = str(getattr(part, "name", "") or "").strip().lstrip("@").strip()
+        if name:
+            tokens.append(f"@{name}")
+        if qq:
+            tokens.append(f"@{qq}")
+    for bid in sorted(bot_ids):
+        tokens.append(f"@{bid}")
+    return tuple(dict.fromkeys(tokens))
+
+
+def _text_has_native_at_mention(text: str, *, bot_tokens: tuple[str, ...] = ()) -> bool:
+    if not isinstance(text, str) or "@" not in text:
+        return False
+    # Ignore mentions inside someone else's quoted message body.
+    unquoted = _QUOTED_BLOCK_RE.sub(" ", text)
+    if "@" not in unquoted:
+        return False
+    if bot_tokens:
+        for token in bot_tokens:
+            pattern = (
+                r"(?<![A-Za-z0-9._%+-])"
+                + re.escape(token)
+                + r"(?=$|[\s\n\r,，。！？!?、:：;；()（）\[\]【】<>@])"
+            )
+            if re.search(pattern, unquoted):
+                return True
+        return False
+    # Without resolved bot identity tokens, only treat an @-mention as native
+    # self-mention when no other user words accompany it (avoids mistaking
+    # "<提及自己> 帮我问问 @林小夏" for a duplicate bot mention).
+    without_self = _SELF_MENTION_INLINE_RE.sub(" ", unquoted).strip()
+    if not without_self or not _AT_TOKEN_RE.search(without_self):
+        return False
+    return not _AT_TOKEN_RE.sub(" ", without_self).strip()
+
+
+def _strip_self_mention_tokens(text: str) -> str:
+    if not isinstance(text, str) or SELF_MENTION not in text:
+        return text
+    kept: list[str] = []
+    for line in text.splitlines():
+        if SELF_MENTION in line:
+            cleaned = _SELF_MENTION_INLINE_RE.sub(" ", line).strip()
+            if cleaned:
+                kept.append(cleaned)
+        else:
+            kept.append(line)
+    return "\n".join(kept).strip()
+
+
+def restore_bare_mention_prompt(request, prepared, *, event=None):
+    """Restore ``<提及自己>`` after AstrBot's pre-hook KB retrieval has run.
+
+    Avoids injecting or leaving a duplicate ``<提及自己>`` when the prompt or
+    quoted user content already carries a native ``@bot`` mention.
+    """
     if not isinstance(prepared, Mapping):
         return
+    prompt = getattr(request, "prompt", None)
+    bot_tokens = _bot_at_tokens(event=event, prepared=prepared)
+    extra_texts = _extra_user_content_texts(request)
+    has_at_in_prompt = isinstance(prompt, str) and _text_has_native_at_mention(prompt, bot_tokens=bot_tokens)
+    has_at_in_extras = any(_text_has_native_at_mention(item, bot_tokens=bot_tokens) for item in extra_texts)
+
+    if isinstance(prompt, str) and SELF_MENTION in prompt and (has_at_in_prompt or has_at_in_extras):
+        stripped = _strip_self_mention_tokens(prompt)
+        if stripped:
+            request.prompt = stripped
+            prompt = stripped
+        elif has_at_in_extras:
+            request.prompt = ""
+            prompt = ""
+
     if not (prepared.get("group_trigger") or {}).get("bare_mention"):
         return
-    prompt = getattr(request, "prompt", None)
     if not isinstance(prompt, str) or not prompt.strip():
-        request.prompt = SELF_MENTION
+        if not has_at_in_extras:
+            request.prompt = SELF_MENTION
     if hasattr(request, "retrieval_query"):
         current_query = getattr(request, "retrieval_query", None)
         if current_query is None or str(current_query).strip() == SELF_MENTION:
@@ -105,6 +255,13 @@ def restore_group_mentions(event, request, native_input, native_context):
     if not isinstance(original, str) or not isinstance(plain, str) or not isinstance(prompt, str):
         return
     if original == plain:
+        return
+    bot_tokens = _bot_at_tokens(event=event)
+    extra_texts = _extra_user_content_texts(request)
+    if original.strip() == SELF_MENTION and (
+        _text_has_native_at_mention(prompt, bot_tokens=bot_tokens)
+        or any(_text_has_native_at_mention(item, bot_tokens=bot_tokens) for item in extra_texts)
+    ):
         return
     config = {}
     getter = getattr(native_context, "get_config", None)

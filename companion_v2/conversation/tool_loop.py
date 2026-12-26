@@ -21,7 +21,10 @@ from companion_v2.identity_policy.models import _opaque
 from companion_v2.identity_policy.object_access import ObjectAccessPolicy
 from companion_v2.model_gateway.models import MAX_TOOL_CATALOG, ToolCall, ToolExchange, ToolSpec
 from companion_v2.qzone.capability import PUBLISH_ACTION as QZONE_PUBLISH_ACTION
-from companion_v2.qzone.topic_prompt import CONVERSATION_GUIDANCE as QZONE_TOPIC_GUIDANCE
+from companion_v2.qzone.topic_prompt import (
+    CONVERSATION_GUIDANCE as QZONE_TOPIC_GUIDANCE,
+    conversation_guidance_for_runtime as qzone_conversation_guidance_for_runtime,
+)
 
 from .agenda_tools import (
     AGENDA_MEMO_ACTION,
@@ -31,6 +34,7 @@ from .agenda_tools import (
     CONSOLIDATED_AGENDA_ACTIONS,
     CONTINUATION_INSTRUCTION,
     MEMO_SUBACTIONS,
+    REMINDER_NEGOTIATION_SCHEMA_HINT,
     REMINDER_SUBACTIONS,
     TOOL_FIELDS,
     resolve_agenda_action,
@@ -108,6 +112,11 @@ _FIELD_SCHEMAS = {
     "handle": {"type": "string"},
     "after_id": {"type": "string", "description": "上一页返回的提醒游标"},
     "operation_id": {"type": "string", "description": "便签或提醒的原操作回执 ID"},
+    "trigger_on_speaker_id": {
+        "type": "string",
+        "maxLength": 128,
+        "description": "可选：指定某位已验证发言人 ID（如群成员 QQ 号），在其下次发言出现时触发提醒。",
+    },
     "schedule": _SCHEDULE_SCHEMA,
 }
 
@@ -123,27 +132,6 @@ class ToolSource:
         _opaque(self.capability, field="source capability")
         if not isinstance(self.reference, SourceRef):
             raise ValueError("source offer requires an exact original reference")
-
-
-def _schedule_schema():
-    return {
-        "type": "object",
-        "description": "Absolute local schedule: anchor must include a UTC offset, timezone_name is IANA.",
-        "properties": {
-            "anchor": {"type": "string", "format": "date-time",
-                       "description": "ISO-8601 timestamp with offset, e.g. 2026-11-03T07:55:00+08:00."},
-            "timezone_name": {"type": "string",
-                              "description": "IANA timezone such as Asia/Shanghai."},
-            "frequency": {"type": "string",
-                          "enum": ["once", "daily", "weekly", "monthly", "yearly"]},
-            "interval": {"type": "integer", "minimum": 1},
-            "count": {"type": "integer", "minimum": 1},
-            "fold": {"type": "integer", "enum": [0, 1]},
-            "gap_policy": {"type": "string", "enum": ["reject", "shift_forward"]},
-        },
-        "required": ["anchor", "timezone_name"],
-        "additionalProperties": False,
-    }
 
 
 def specification(action, required, optional=(), description="Use the original role's authorized local agenda."):
@@ -165,7 +153,11 @@ def specification(action, required, optional=(), description="Use the original r
     return ToolSpec(action, description, encode(schema))
 
 
-def consolidated_agenda_specs(authorized_actions) -> tuple[ToolSpec, ...]:
+def consolidated_agenda_specs(
+    authorized_actions,
+    *,
+    reminder_persona_voice_enabled: bool = False,
+) -> tuple[ToolSpec, ...]:
     """Consolidate authorized memo/reminder/lookup actions into up to 2 tools.
 
     Emits ``agenda.memo`` and/or ``agenda.reminder`` with ``action`` enums and
@@ -240,6 +232,8 @@ def consolidated_agenda_specs(authorized_actions) -> tuple[ToolSpec, ...]:
             "cancel 传 reminder_id+expected_revision；reschedule 传 reminder_id+expected_revision+schedule；"
             "lookup 仅查便签/提醒回执传 operation_id）。"
         )
+        if reminder_persona_voice_enabled:
+            description += REMINDER_NEGOTIATION_SCHEMA_HINT
         schema = {
             "type": "object",
             "properties": properties,
@@ -253,7 +247,8 @@ def consolidated_agenda_specs(authorized_actions) -> tuple[ToolSpec, ...]:
 
 class LocalRoleTools:
     def __init__(self, messages, *, diagnostics=None, agenda=True, external=None, memory=None, growth=None, timeline=None, calendar=None,
-                 relationships=None, weather_port=None, role_state=None, authoring=None, web_search_factory=None):
+                 relationships=None, weather_port=None, role_state=None, authoring=None, web_search_factory=None,
+                 configuration=None):
         if messages.tools is not None:
             raise ValueError("a message owner may have only one local tool owner registry")
         if type(agenda) is not bool or (diagnostics is not None and diagnostics.runtime is not messages.runtime):
@@ -264,6 +259,7 @@ class LocalRoleTools:
         self.tasks = messages.tasks
         self.diagnostics = diagnostics
         self.agenda = agenda
+        self.configuration = configuration
         from companion_v2.memory.tools import MemoryTools
         # 组装期**不**做归属判定：归属是每轮都要重新问一次的事实（句柄可能这一轮
         # 坏、下一轮好），冻在构造里会让让位状态一直卡到进程重启。这里只装配工具
@@ -284,7 +280,7 @@ class LocalRoleTools:
         from companion_v2.agenda.calendar_tools import CalendarTools
         self.calendar = CalendarTools(calendar, messages) if calendar is not None else None
         self.weather = WeatherTools(weather_port, role_state)
-        self.web = WebSearchTools(web_search_factory)
+        self.web = WebSearchTools(web_search_factory, max_searches_resolver=self._web_search_turn_limit)
         if external is not None and external.messages is not messages:
             raise ValueError("external tools must attach to the original message owner")
         self.external = external
@@ -358,13 +354,16 @@ class LocalRoleTools:
                 elif self.semantic is not None and action in self.semantic.actions:
                     reason = self.semantic.catalog_filter_reason(context, action)
                 elif action in self.group_memory.actions:
-                    try:
-                        self.group_memory.memory.access.check(context)
-                        if action in self.group_memory.mutations:
-                            self.group_memory.memory.access.check(context, "group.memory.write")
-                        reason = "owner_action_unavailable"
-                    except TaskError as error:
-                        reason = error.code
+                    if self._group_memory_is_external(context):
+                        reason = "memory_delegated_to_external_provider"
+                    else:
+                        try:
+                            self.group_memory.memory.access.check(context)
+                            if action in self.group_memory.mutations:
+                                self.group_memory.memory.access.check(context, "group.memory.write")
+                            reason = "owner_action_unavailable"
+                        except TaskError as error:
+                            reason = error.code
                 elif action in self.acquaintance.actions:
                     reason = "acquaintance_unavailable_or_not_authorized"
                 elif self.external is not None and action in self.external.actions:
@@ -380,7 +379,7 @@ class LocalRoleTools:
                     reason = access.failure.code
             elif self.external is not None and action in self.external.actions:
                 reason = external_filter_reasons.get(action, "extension_unavailable_or_not_authorized")
-            elif self._memory_is_external() and action in getattr(self.memory, "actions", ()):
+            elif self._memory_is_external(context) and action in getattr(self.memory, "actions", ()):
                 reason = "memory_delegated_to_external_provider"
             withheld.append({"action": action, "reason": reason})
         return tuple(withheld[:128])
@@ -394,7 +393,7 @@ class LocalRoleTools:
             filters = self.catalog_diagnostics(context, offered, external_filter_reasons)
         return offered, filters
 
-    def _memory_is_external(self) -> bool:
+    def _memory_is_external(self, context=None) -> bool:
         """这段时期 ``memory.*`` 是否已经交给别家插件对外提供。
 
         判定不可用时返回 ``False``（= 自己来）：宁可两边都给工具（看得见、能修），
@@ -402,11 +401,17 @@ class LocalRoleTools:
         """
 
         memory_context = self.messages.memory_context
-        # 问的是与注入侧同一句话（``MemoryContext.delegated()``），所以两处不可能
+        # 问的是与注入侧同一句话（``MemoryContext.delegated(context)``），所以两处不可能
         # 出现「一边让位、另一边还在给工具」的分裂：让位期间模型一套记忆工具都
         # 拿不到，也就没有第二个库可写。判定不可用时倒向「自己来」（宁可两边都给，
         # 也不要两边都不给而没人说明）。
-        return self.memory is not None and memory_context is not None and memory_context.delegated()
+        return self.memory is not None and memory_context is not None and memory_context.delegated(context)
+
+    def _group_memory_is_external(self, context=None) -> bool:
+        """这段时期群聊记忆工具是否随 ``memory.delegate_group_memory`` 一并让位。"""
+        memory_context = self.messages.memory_context
+        group_delegated = getattr(memory_context, "group_delegated", None)
+        return bool(callable(group_delegated) and group_delegated(context))
 
     def _catalog_for(self, context, batch_id=None, external_filter_reasons=None):
         semantic = self.semantic.catalog_for(context, batch_id) if self.semantic is not None else ()
@@ -435,14 +440,15 @@ class LocalRoleTools:
                     allowed_external_actions = GROUP_EXTERNAL_ACTIONS - GROUP_IMAGE_ACTIONS
                     if external_filter_reasons is not None:
                         external_filter_reasons.update({action: denial[0] for action in image_actions})
+            group_memory_tools = () if self._group_memory_is_external(context) else self.group_memory.catalog_for(context)
             return semantic + self.acquaintance.catalog_for(context) + self.group_participation.catalog_for(context) \
-                + self.group_memory.catalog_for(context) + self.web.catalog_for(context) + tuple(
+                + group_memory_tools + self.web.catalog_for(context) + tuple(
                 tool for tool in external if tool.action in allowed_external_actions)
         # 唯一决定「模型这一轮看到哪些工具」的地方，所以记忆让位的门也设在这里：
         # 让位时 ``memory.*`` 既不进 filtered、也不进 catalog_for 的结果，模型那边
         # 一套记忆工具都没有。只让位注入而留着工具，模型就会把新记忆写进第二个库，
         # 那正是这次要消掉的重复实现。
-        memory = self.memory if not self._memory_is_external() else None
+        memory = self.memory if not self._memory_is_external(context) else None
         # 归属判定用的是「没有让位时的」记忆动作集合，而不是上面那个可能已被置空的
         # ``memory``：base 是按 ``action not in filtered`` 过滤的，如果让位时 filtered
         # 里没有记忆动作，构造期加进 self.catalog 的那几个就会从 base 漏给模型。
@@ -463,7 +469,14 @@ class LocalRoleTools:
                 if policy.feature_access(context.actor, scope=context.scope,
                                          action=action, observed_at=at).is_success
             )
-            agenda_specs = consolidated_agenda_specs(authorized_agenda)
+            from companion_v2.proactive.configuration import read_reminder_voice_settings
+            voice_enabled = read_reminder_voice_settings(
+                self.configuration, context, at,
+            )["reminder_persona_voice_enabled"]
+            agenda_specs = consolidated_agenda_specs(
+                authorized_agenda,
+                reminder_persona_voice_enabled=voice_enabled,
+            )
         base = agenda_specs + tuple(
             tool for tool in self.catalog
             if tool.action not in filtered and tool.action not in CONSOLIDATED_AGENDA_ACTIONS
@@ -473,6 +486,7 @@ class LocalRoleTools:
             external, filtered = self.external.catalog_with_diagnostics(context)
             if external_filter_reasons is not None:
                 external_filter_reasons.update({item["action"]: item["reason"] for item in filtered})
+            external = self._filter_disabled_qzone_external(context, external, external_filter_reasons)
         else:
             external = ()
         authoring = (self.authoring.catalog_for(context, {tool.action for tool in external})
@@ -487,6 +501,31 @@ class LocalRoleTools:
                 + self.web.catalog_for(context)
                 + (self.relationships.catalog_for(context) if self.relationships else ())
                 + external + authoring)
+
+    def _filter_disabled_qzone_external(self, context, external, external_filter_reasons=None):
+        """Hide Qzone actions disabled by static role settings so prompt and catalog stay aligned."""
+        if not external or self.configuration is None:
+            return external
+        from companion_v2.qzone.configuration import GROUP as QZONE_GROUP, QzoneSettings
+        from companion_v2.qzone.provisioning import QZONE_ACTIONS, is_qzone_action_enabled
+        if not any(tool.action in QZONE_ACTIONS for tool in external):
+            return external
+        if QZONE_GROUP not in getattr(getattr(self.configuration, "registry", None), "groups", ()):
+            return external
+        try:
+            settings = QzoneSettings(self.configuration).read(context, self.messages.tasks.now())
+        except Exception:
+            return tuple(tool for tool in external if tool.action not in QZONE_ACTIONS)
+        kept = []
+        for tool in external:
+            if tool.action in QZONE_ACTIONS and not is_qzone_action_enabled(tool.action, settings):
+                if external_filter_reasons is not None:
+                    external_filter_reasons[tool.action] = (
+                        "qzone_disabled" if not settings.get("enabled") else "qzone_action_disabled"
+                    )
+                continue
+            kept.append(tool)
+        return tuple(kept)
 
     def refresh_history(self, batch, context, request, history, at):
         if context.scope.kind is ScopeKind.GROUP:
@@ -758,7 +797,7 @@ class LocalRoleTools:
             instructions += "\n" + ACQUAINTANCE_INSTRUCTION
         # 与工具目录同一道门：让位期连记忆用法说明都不进提示词，否则模型会照着
         # 说明去找一套并不存在的 ``memory.*`` 工具。
-        memory = self.memory if not self._memory_is_external() else None
+        memory = self.memory if not self._memory_is_external(context) else None
         if memory is not None and memory.catalog_for(context):
             instructions += memory.instruction
         if self.growth is not None and self.growth.catalog_for(context):
@@ -782,9 +821,8 @@ class LocalRoleTools:
         # 与工具目录同一道门：只有这一轮真的能发空间时，主题与场景目录才进提示词。
         # 目录本身是固定的判断依据（如何判断、何时发布、如何处理来源），分类由模型
         # 依据它完成；这里不解读任何具体词句。
-        if self.external is not None and any(
-                tool.action == QZONE_PUBLISH_ACTION for tool in self.external.catalog_for(context)):
-            instructions += "\n" + QZONE_TOPIC_GUIDANCE
+        if self.external is not None and QZONE_PUBLISH_ACTION in offered_actions:
+            instructions += "\n" + qzone_conversation_guidance_for_runtime(self.runtime, context)
             # Open questions from earlier public help posts: the answer belongs back
             # in the agenda, so the character has to know the question is still open.
             from companion_v2.qzone.agenda_link import SuggestionStore
@@ -803,9 +841,11 @@ class LocalRoleTools:
                 return self.group_participation.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
             if call.action in self.acquaintance.actions:
                 return self.acquaintance.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
+            if self._group_memory_is_external(context):
+                raise TaskError("memory_access_denied", "group memory is currently provided by another plugin")
             return self.group_memory.execute(context, run.task.spec.request_ref, call.call_id, call.action, arguments)
         if self.memory is not None and call.action in self.memory.actions:
-            if self._memory_is_external():
+            if self._memory_is_external(context):
                 # 目录里已经没有这些工具了；能走到这里说明调用方拿的是旧目录或伪造的
                 # 动作。拒绝而不是照做：照做就会把记忆写进第二个库。
                 raise TaskError("memory_access_denied", "memory is currently provided by another plugin")
@@ -1153,6 +1193,24 @@ class LocalRoleTools:
         except BaseException:
             await asyncio.to_thread(self._mark_tool_call_unknown_sync, run, call)
             raise
+
+    def _web_search_turn_limit(self, context):
+        """Read configured per-turn web search ceiling for this context (defaults to 2)."""
+        try:
+            from .reply_settings import GROUP as REPLY_GROUP, PRIVATE_TOOL_DEFAULTS, ReplyConfigurationOwner, target_for
+            cfg = self.configuration
+            if cfg is not None and getattr(cfg, "registry", None) is not None and REPLY_GROUP in cfg.registry.groups:
+                field_id = REPLY_GROUP + ".web_search_max_per_turn"
+                field = cfg.registry.fields.get(field_id)
+                if field is not None:
+                    owner = cfg._owners.get(field.owner_id) or ReplyConfigurationOwner(cfg.store)
+                    snap = owner.read(target_for(context), (field,))
+                    entry = snap.fields.get(field_id)
+                    if entry is not None and type(entry.value) is int:
+                        return entry.value
+            return PRIVATE_TOOL_DEFAULTS["web_search_max_per_turn"]
+        except Exception:
+            return None
 
     async def _execute_web_search(self, run, model_call_id, call):
         _, replay, rows = await asyncio.to_thread(self._prepare_or_replay_sync, run, model_call_id, call)

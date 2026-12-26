@@ -18,6 +18,7 @@ Security & resilience guarantees:
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Collection
 from datetime import datetime, timezone
 import json
 import logging
@@ -47,6 +48,7 @@ from companion_v2.model_gateway.pricing_catalog import (
     adapt_openrouter,
     extract_newapi_pricing_meta,
     infer_newapi_cluster_group,
+    official_vendor_for_api_base,
     parse_newapi_status,
     parse_newapi_topup_info,
     resolve_newapi_currency_params,
@@ -67,6 +69,10 @@ DEFAULT_DEBOUNCE_SECONDS = 0.05
 
 _TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 _PUBLIC_SPECS_BY_ID = {spec["source_id"]: spec for spec in PUBLIC_SOURCE_SPECS}
+
+
+def _decode_catalog_json(raw: bytes) -> object:
+    return json.loads(raw.decode("utf-8"))
 
 
 def normalized_origin(url: object) -> tuple[str, str, int] | None:
@@ -670,7 +676,7 @@ class PricingCatalogService:
                     raw = await read_bounded_stream(
                         response, max_bytes=MAX_CATALOG_RESPONSE_BYTES
                     )
-                    payload = json.loads(raw.decode("utf-8"))
+                    payload = await asyncio.to_thread(_decode_catalog_json, raw)
                     return 200, payload, str(resp_etag) if resp_etag else None
             except asyncio.CancelledError:
                 raise
@@ -1150,11 +1156,11 @@ class PricingCatalogService:
             eff_label = label
 
             if source_id == "modelsdev":
-                prices = adapt_modelsdev(payload, updated_at=now_iso)
+                prices = await asyncio.to_thread(adapt_modelsdev, payload, updated_at=now_iso)
             elif source_id == "litellm":
-                prices = adapt_litellm(payload, updated_at=now_iso)
+                prices = await asyncio.to_thread(adapt_litellm, payload, updated_at=now_iso)
             elif source_id == "openrouter":
-                prices = adapt_openrouter(payload, updated_at=now_iso)
+                prices = await asyncio.to_thread(adapt_openrouter, payload, updated_at=now_iso)
             elif kind == "newapi":
                 if not (isinstance(payload, dict) and payload.get("success") is True and isinstance(payload.get("data"), list)):
                     return (
@@ -1169,7 +1175,7 @@ class PricingCatalogService:
                         None,
                         True,
                     )
-                pricing_meta = extract_newapi_pricing_meta(payload)
+                pricing_meta = await asyncio.to_thread(extract_newapi_pricing_meta, payload)
                 raw_status = await self._fetch_newapi_status_raw(session, url, provider_proxy=provider_proxy)
                 topup_info = await self._fetch_newapi_topup_info(
                     session, url, quota_station, provider_proxy=provider_proxy
@@ -1215,7 +1221,8 @@ class PricingCatalogService:
                 else:
                     merged_site_meta.pop("fiat_per_base_unit_override", None)
                 diag: dict[str, int] = {}
-                prices = adapt_newapi(
+                prices = await asyncio.to_thread(
+                    adapt_newapi,
                     payload,
                     source_id=source_id,
                     source_label=eff_label,
@@ -1260,8 +1267,8 @@ class PricingCatalogService:
     ) -> dict[str, Any]:
         """Synchronize enabled (or specifically requested) price catalog sources."""
         async with self._get_lock():
-            settings = self.settings_store.read_safe()
-            catalog = self.catalog_store.read_safe()
+            settings = await asyncio.to_thread(self.settings_store.read_safe)
+            catalog = await asyncio.to_thread(self.catalog_store.read_safe)
             configured_sources = settings.get("price_sources") or {}
             conn_map = connections if isinstance(connections, dict) else self._resolve_connections()
 
@@ -1332,6 +1339,7 @@ class PricingCatalogService:
         supplier_label: str = "",
         cluster_id: str = "",
         enable: bool = True,
+        live_provider_ids: Collection[str] | None = None,
     ) -> dict[str, Any]:
         """Probe ``<root>/api/pricing`` + ``/api/status`` (+ optional ``/v1/models`` group hint)."""
         target_url = newapi_pricing_url(api_base)
@@ -1345,9 +1353,27 @@ class PricingCatalogService:
                 "url": None,
                 "error": "该供应商未配置有效的 HTTP(S) 接口地址",
             }
+        official_vendor = official_vendor_for_api_base(api_base)
+        if official_vendor:
+            logger.debug(
+                "[CompanionV2] 跳过官方直连域名 New API 探测 provider=%s origin=%s vendor=%s",
+                provider_id, safe_origin_label(target_url), official_vendor,
+            )
+            return {
+                "ok": False,
+                "skipped": True,
+                "official_host": True,
+                "official_vendor": official_vendor,
+                "source_id": None,
+                "deduplicated": False,
+                "models": 0,
+                "needs_key": False,
+                "url": target_url,
+                "error": f"该供应商为已知官方直连域名（{official_vendor}），无需探测 New API /api/pricing 接口",
+            }
 
         async with self._get_lock():
-            settings = self.settings_store.read_safe()
+            settings = await asyncio.to_thread(self.settings_store.read_safe)
             eff_cluster_id = str(cluster_id or "").strip() or provider_id
             fallback_existing_sid = find_newapi_source_by_url(settings, target_url, cluster_id=eff_cluster_id)
             label = (supplier_label.strip() or provider_id)[:80]
@@ -1460,7 +1486,7 @@ class PricingCatalogService:
                         and isinstance(payload.get("data"), list)
                     )
                     if valid_pricing:
-                        pricing_meta_preview = extract_newapi_pricing_meta(payload)
+                        pricing_meta_preview = await asyncio.to_thread(extract_newapi_pricing_meta, payload)
                         raw_status = await self._fetch_newapi_status_raw(
                             session, target_url, provider_proxy=effective_proxy
                         )
@@ -1486,9 +1512,10 @@ class PricingCatalogService:
             except asyncio.CancelledError:
                 raise
             except Exception as error:
-                logger.warning(
-                    "[CompanionV2] New API 探测失败 provider=%s origin=%s error_type=%s",
-                    provider_id, safe_origin_label(target_url), type(error).__name__,
+                status_part = error.status if isinstance(error, _HttpStatusError) else None
+                logger.info(
+                    "[CompanionV2] New API 探测未命中 provider=%s origin=%s status=%s error_type=%s",
+                    provider_id, safe_origin_label(target_url), status_part, type(error).__name__,
                 )
                 return {
                     "ok": False,
@@ -1523,17 +1550,24 @@ class PricingCatalogService:
             source_id = existing_sid or f"newapi:{provider_id}"
 
             existing_cfg = settings.get("price_sources", {}).get(source_id, {}) if deduplicated else {}
-            existing_cat_source = (
-                (self.catalog_store.read_safe().get("sources") or {}).get(source_id) or {}
-            )
+            existing_catalog = await asyncio.to_thread(self.catalog_store.read_safe)
+            existing_cat_source = (existing_catalog.get("sources") or {}).get(source_id) or {}
             prev_site_meta = (
                 dict(existing_cat_source.get("site_meta"))
                 if isinstance(existing_cat_source.get("site_meta"), dict)
                 else {}
             )
 
+            existing_pid = str(existing_cfg.get("provider_id") or "").strip() if deduplicated else ""
+            existing_pid_stale = (
+                bool(existing_pid)
+                and live_provider_ids is not None
+                and existing_pid not in live_provider_ids
+            )
             effective_provider_id = (
-                str(existing_cfg.get("provider_id") or provider_id) if deduplicated else provider_id
+                provider_id
+                if (not deduplicated or not existing_pid or existing_pid_stale)
+                else existing_pid
             )
             effective_cluster_id = (
                 str(existing_cfg.get("cluster_id") or eff_cluster_id) if deduplicated else eff_cluster_id
@@ -1546,7 +1580,7 @@ class PricingCatalogService:
             else:
                 effective_label = label
 
-            pricing_meta = extract_newapi_pricing_meta(payload)
+            pricing_meta = await asyncio.to_thread(extract_newapi_pricing_meta, payload)
             merged_site_meta: dict[str, Any] = {
                 **prev_site_meta,
                 **(status_meta or {}),
@@ -1600,7 +1634,8 @@ class PricingCatalogService:
                 merged_site_meta.pop("fiat_per_base_unit_override", None)
 
             diag: dict[str, int] = {}
-            prices = adapt_newapi(
+            prices = await asyncio.to_thread(
+                adapt_newapi,
                 payload,
                 source_id=source_id,
                 source_label=effective_label,
@@ -1713,7 +1748,7 @@ class PricingCatalogService:
         backfill_ids = (
             []
             if (daily_due or not auto_daily_enabled)
-            else self._pending_backfill_ids(settings, self.catalog_store.read_safe())
+            else self._pending_backfill_ids(settings, self.catalog_store.read_safe(copy=False))
         )
         if not daily_due and not backfill_ids:
             return False
@@ -1737,7 +1772,7 @@ class PricingCatalogService:
         try:
             if self.debounce_seconds > 0:
                 await self._sleep(self.debounce_seconds)
-            settings = self.settings_store.read_safe()
+            settings = await asyncio.to_thread(self.settings_store.read_safe)
             if is_catalog_sync_due(
                 settings, now=self._current_time(), ttl_seconds=CATALOG_DAILY_SYNC_SECONDS
             ):
@@ -1745,7 +1780,8 @@ class PricingCatalogService:
                 return
             if (settings.get("price_sync") or {}).get("auto_daily", True) is False:
                 return
-            backfill_ids = self._pending_backfill_ids(settings, self.catalog_store.read_safe())
+            catalog = await asyncio.to_thread(self.catalog_store.read_safe)
+            backfill_ids = self._pending_backfill_ids(settings, catalog)
             if not backfill_ids:
                 return
             self._attempted_backfill_ids.update(backfill_ids)

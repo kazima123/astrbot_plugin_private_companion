@@ -76,7 +76,8 @@ class SessionTopologyTests(unittest.IsolatedAsyncioTestCase):
     async def call(self, method, body=None, username="admin"):
         request = NS(username=username, query={}, body=AsyncMock(return_value=json.dumps(body or {}).encode("utf-8")))
         with patch("astrbot_host.account_session_api.request", request), patch("astrbot_host.setup_api.request", request), \
-                patch("astrbot_host.setup_api.display_names", return_value=NS(targets=AsyncMock(side_effect=lambda rows: rows))):
+                patch("astrbot_host.setup_api.display_names",
+                      return_value=NS(targets=AsyncMock(side_effect=lambda rows, **_: rows))):
             return await getattr(self.api, method)()
 
     def group_event(self, *, unique=False):
@@ -123,6 +124,36 @@ class SessionTopologyTests(unittest.IsolatedAsyncioTestCase):
                          "host_native_lookup_timeout__session_directory")
         self.assertEqual(discovered["directory"]["issues"][0]["stage"], "session_directory")
         self.assertTrue(any(row.get("participant_id") == "200" for row in discovered["targets"]))
+
+    async def test_background_directory_preserves_observed_group_name_and_account(self):
+        from astrbot_host.setup_api import SetupWebAPI
+
+        setup = SetupWebAPI(self.controller)
+        self.addAsyncCleanup(setup.aclose)
+        topology = self.controller.session_topology
+        event = self.group_event()
+        event.message_obj.group = NS(group_name="已保存的群名")
+        await topology.observe(event)
+        release = asyncio.Event()
+        collect = setup._collect_targets
+
+        async def delayed_collect():
+            await release.wait()
+            return await collect()
+
+        with patch.object(setup, "_collect_targets", side_effect=delayed_collect), \
+                patch("astrbot_host.setup_api.TARGETS_REQUEST_BUDGET_SECONDS", 0):
+            partial = await setup._targets_document()
+            refresh = setup._targets_refresh
+            self.assertFalse(partial["directory"]["complete"])
+            group = next(row for row in partial["targets"] if row.get("group_id") == "300")
+            self.assertEqual((group["account_id"], group["display_name"]), ("100", "已保存的群名"))
+            self.assertFalse(group["details_available"])
+            release.set()
+            await refresh
+        refreshed = await setup._targets_document()
+        self.assertTrue(refreshed["directory"]["complete"])
+        self.assertEqual({row.get("group_id") for row in refreshed["targets"] if row["scope_kind"] == "group"}, {"300"})
 
     async def test_one_session_settings_timeout_keeps_other_sessions_and_does_not_guess_identity(self):
         failing = "qq-main:GroupMessage:300"
@@ -393,7 +424,8 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
     async def call(self, body):
         request = NS(username="admin", query={}, body=AsyncMock(return_value=json.dumps(body).encode("utf-8")))
         with patch("astrbot_host.account_session_api.request", request), patch("astrbot_host.setup_api.request", request), \
-                patch("astrbot_host.setup_api.display_names", return_value=NS(targets=AsyncMock(side_effect=lambda rows: rows))):
+                patch("astrbot_host.setup_api.display_names",
+                      return_value=NS(targets=AsyncMock(side_effect=lambda rows, **_: rows))):
             return await self.api.save()
 
     async def test_native_private_and_group_personas_share_their_mapped_role(self):
@@ -668,6 +700,8 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         context = self.controller.authority.context(self.controller.settings.targets[0].target_id, "星缘")
         self.assertEqual(context.scope.native_scope_id, "200")
         self.assertEqual(context.actor.subject.subject_id, "onebot-user:200")
+        # Account binding runs in the background after the shared host starts.
+        await self.controller.session.account_recovery.refresh(wait=True)
         app = self.controller.session.application
         self.assertIn(context.key, app.life_runtime.routines)
         self.assertIsNotNone(app.life_runtime.routines[context.key].instruction)
@@ -724,6 +758,7 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
     async def test_group_save_preserves_owner_ids_and_applies_to_an_initialized_runtime(self):
         (await self.controller.initialize_profile()).unwrap()
         self.controller.register_routes()
+        setup = self.controller._setup_api
         original_routes = {path for path, _, _, _ in self.native.registered_web_apis}
         original = deepcopy(self.controller.config["multi_host"])
         discovered = {"accounts": self.controller.session_topology.accounts(),
@@ -733,9 +768,11 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         body = {"enabled": True, "accounts": discovered["accounts"], "personas": original["personas"],
                 "sessions": original["targets"], "groups": [*original["group_targets"],
                     {"platform_id": "qq-main", "account_id": "100", "bot_id": "bot-a", "group_id": "399"}]}
+        setup._targets_cache = {**discovered, "directory": {"complete": True}}
         with patch.object(self.api, "_discovered", AsyncMock(return_value=discovered)):
             result = await self.call(body)
         self.assertEqual(result["status"], "ok", result)
+        self.assertIsNone(setup._targets_cache)
         current = self.controller.config["multi_host"]
         self.assertEqual(current["targets"], original["targets"])
         self.assertEqual(current["personas"], original["personas"])
@@ -815,7 +852,7 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
                           AsyncMock(return_value={})), \
                 patch("astrbot_host.setup_api.request", request), \
                 patch("astrbot_host.setup_api.display_names",
-                      return_value=NS(targets=AsyncMock(side_effect=lambda rows: rows))):
+                      return_value=NS(targets=AsyncMock(side_effect=lambda rows, **_: rows))):
             response = await api.api_targets()
 
         self.assertEqual(response["status"], "ok", response)
@@ -857,6 +894,7 @@ class SharedTopologyBindingTests(GroupFixture, unittest.IsolatedAsyncioTestCase)
         (await self.controller.initialize_profile()).unwrap()
         original = deepcopy(self.controller.config)
         manifest = self.controller.authority.read(MANIFEST)
+        await self.controller.session.close()
         self.controller.runtime.close()
         self.controller.runtime = self.controller.authority = None
         self.controller.session = self.controller.last_session = None

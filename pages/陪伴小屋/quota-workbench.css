@@ -208,7 +208,7 @@
   min-height: 36px;
   padding: 0 var(--sp-3);
   border: 1px solid var(--t-line);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font-size: var(--fs-tiny);
@@ -381,7 +381,7 @@
   gap: var(--sp-1);
   padding: var(--sp-1) var(--sp-3);
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface);
   color: var(--t-text);
   font-size: var(--fs-micro);
@@ -615,7 +615,7 @@
   align-items: center;
   gap: var(--sp-1);
   padding: 3px var(--sp-2);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   font-size: var(--fs-micro);
   font-weight: 600;
   border: 1px solid var(--t-line);
@@ -1248,7 +1248,7 @@
   gap: var(--sp-1);
   padding: 2px var(--sp-2);
   border: 1px solid color-mix(in srgb, var(--t-accent) 26%, var(--t-line));
-  border-radius: var(--r-pill);
+  border-radius:var(--r-xs);
   background: var(--t-surface);
   color: var(--t-accent-ink);
   font: inherit;
@@ -1527,7 +1527,7 @@
 .qw-modal-backdrop {
   position: fixed;
   inset: 0;
-  z-index: 90;
+  z-index: var(--z-modal, 50);
   display: grid;
   place-items: center;
   padding: var(--sp-4);
@@ -1545,7 +1545,7 @@
 
 .qw-modal {
   width: min(640px, 100%);
-  max-height: min(88vh, 840px);
+  max-height: min(88dvh, 840px);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--t-line-firm);
@@ -1827,7 +1827,7 @@
 .qw-preset-chip {
   padding: var(--sp-1) var(--sp-2);
   border: 1px solid var(--t-line-firm);
-  border-radius: var(--r-pill);
+  border-radius:var(--r-sm);
   background: var(--t-surface-soft);
   color: var(--t-text-soft);
   font: inherit;
@@ -2246,7 +2246,6 @@
     padding-bottom: max(var(--sp-2), env(safe-area-inset-bottom));
   }
   .qw-modal {
-    max-height: 92vh;
     max-height: 92dvh;
     border-radius: var(--r-md);
   }
@@ -2289,11 +2288,11 @@
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .qw-conv-segment button {
-    min-height: 34px;
+    min-height: 44px;
     padding: 0 var(--sp-1);
   }
   .qw-preset-chip {
-    min-height: 32px;
+    min-height: 44px;
     display: inline-flex;
     align-items: center;
   }
@@ -2311,7 +2310,23 @@
   }
   .qw-modal-foot .qw-btn {
     flex: 1 1 auto;
-    min-height: 38px;
+    min-height: 44px;
+  }
+  .qw-modal-close {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .qw-unit-switch button {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .qw-threshold-trigger {
+    min-height: 40px;
+    min-width: 40px;
+    padding: var(--sp-1) var(--sp-2);
   }
 }
 
@@ -2340,11 +2355,30 @@
   .qw-btn,
   .qw-toggle-pill,
   .qw-btn.small,
-  .qw-chip-check {
+  .qw-chip-check,
+  .qw-threshold-trigger {
     min-height: 44px;
   }
+  .qw-btn.small {
+    min-width: 44px;
+  }
   .qw-unit-switch button {
-    min-height: 32px;
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+
+@media (max-width: 760px), (pointer: coarse) {
+  .qw-unit-switch button {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .qw-threshold-trigger {
+    min-height: 44px;
+  }
+  .qw-btn.small {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 

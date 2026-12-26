@@ -58,7 +58,7 @@ function extractThemeMaps(css) {
 }
 
 test("pages/陪伴小屋/*.css 不再存在未定义的语义/尺度/兼容 CSS 自定义属性", () => {
-  const files = fs.readdirSync(PAGE).filter(name => name.endsWith(".css") && name !== "bundle.css");
+  const files = fs.readdirSync(PAGE).filter(name => name.endsWith(".css") && !["bundle.css", "home-bundle.css", "subpages-bundle.css"].includes(name));
   const declared = new Set();
   const referenced = new Map();
 
@@ -126,6 +126,7 @@ test("六套主题在 tokens.css 中的核心前景/背景对比度均达到 WCA
     ["--t-text", "--t-canvas"],
     ["--t-text", "--t-surface"],
     ["--t-text", "--t-surface-raised"],
+    ["--t-text-strong", "--t-surface-raised"],
     ["--t-text-soft", "--t-surface"],
     ["--t-text-soft", "--t-surface-soft"],
     ["--t-ok-ink", "--t-surface"],
@@ -157,7 +158,9 @@ test("六套主题在 tokens.css 中的核心前景/背景对比度均达到 WCA
 
 test("theme-skins.css 覆盖深色弹层、冷紫控件与 #3FE0A6 荧光绿读数，且自身零硬编码色值", () => {
   const skins = stripComments(readPage("theme-skins.css"));
-  const bundle = readPage("bundle.css");
+  const homeBundle = readPage("home-bundle.css");
+  const subpagesBundle = readPage("subpages-bundle.css");
+  const cssSources = JSON.parse(readPage("css-sources.json"));
 
   assert.doesNotMatch(skins, /#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\(/,
     "theme-skins.css 必须完全走语义令牌，不得写死色值");
@@ -166,19 +169,30 @@ test("theme-skins.css 覆盖深色弹层、冷紫控件与 #3FE0A6 荧光绿读�
     /\.detail-dialog\{[^}]*background:var\(--t-surface-raised\)/,
     /\.dialog-head\{[^}]*background:var\(--t-veil\)/,
     /\.source-box\{[^}]*background:var\(--t-surface-soft\)/,
+    /\.feature-banner\{[^}]*background:var\(--t-surface-soft\)/,
+    /\.empty-state\{[^}]*background:var\(--t-surface-soft\)/,
     /\.switch\[aria-checked="true"\]\{[^}]*background:var\(--t-accent-solid\)/,
-    /#toast\{[^}]*background:var\(--t-text-strong\)[^}]*color:var\(--t-text-invert\)/,
+    /#toast\{[^}]*background:var\(--t-surface-raised\)[^}]*color:var\(--t-text-strong\)[^}]*border:1px solid var\(--t-line-firm\)[^}]*border-radius:var\(--r-md\)[^}]*box-shadow:var\(--t-shadow-lift\)/,
     /\.maint-cache-donut strong,\s*\.maint-cache-rate-copy \.maint-cache-period-comparison\[data-direction="up"\]\{color:var\(--t-ok-ink\)\}/,
   ]) {
     assert.match(skins, pattern);
   }
+  assert.doesNotMatch(skins, /#toast\{[^}]*background:var\(--t-text-strong\)/,
+    "#toast 不得反色使用 --t-text-strong 作为底色，否则深色主题会出现刺眼白块");
 
-  // 确认 bundle.css 中 theme-skins.css 排在 styles.css 和 maintenance-page.css 之后
-  const stylesPos = bundle.indexOf("/* styles.css */");
-  const maintPos = bundle.indexOf("/* maintenance-page.css */");
-  const skinsPos = bundle.indexOf("/* theme-skins.css */");
-  assert.ok(stylesPos >= 0 && maintPos > stylesPos && skinsPos > maintPos,
-    "theme-skins.css 必须位于 styles.css 与 maintenance-page.css 之后才能稳定覆盖");
+  // 确认源顺序中 theme-skins.css 排在 styles.css 和 maintenance-page.css 之后，
+  // 且 home-bundle.css 中 theme-skins.css 位于 styles.css 之后、maintenance-page.css 位于 subpages-bundle.css 中。
+  const stylesSourcePos = cssSources.indexOf("styles.css");
+  const maintSourcePos = cssSources.indexOf("maintenance-page.css");
+  const skinsSourcePos = cssSources.indexOf("theme-skins.css");
+  assert.ok(stylesSourcePos >= 0 && maintSourcePos > stylesSourcePos && skinsSourcePos > maintSourcePos,
+    "css-sources.json 中 theme-skins.css 必须位于 styles.css 与 maintenance-page.css 之后");
+  const stylesPos = homeBundle.indexOf("/* styles.css */");
+  const skinsPos = homeBundle.indexOf("/* theme-skins.css */");
+  assert.ok(stylesPos >= 0 && skinsPos > stylesPos,
+    "home-bundle.css 中 theme-skins.css 必须位于 styles.css 之后才能稳定覆盖");
+  assert.ok(subpagesBundle.includes("/* maintenance-page.css */"),
+    "subpages-bundle.css 必须包含 maintenance-page.css");
 });
 
 test("三大嵌入式工作区（persona / designer / relationships）补齐六套主题且暗色对比度达标", () => {
@@ -190,9 +204,11 @@ test("三大嵌入式工作区（persona / designer / relationships）补齐六�
 
   for (const [name, canonicalPath] of workspaces) {
     const css = fs.readFileSync(canonicalPath, "utf8");
-    const projected = fs.readFileSync(path.join(PAGE, "workspaces", name, "style.css"), "utf8");
-    assert.equal(projected.replace(/\r\n/g, "\n").trim(), css.replace(/\r\n/g, "\n").trim(),
-      `workspaces/${name}/style.css 与源码页不同步`);
+    const mirror = path.join(PAGE, "workspaces", name, "style.css");
+    const bundle = fs.readFileSync(path.join(PAGE, "workspace-bundles", `${name}.js`), "utf8");
+    assert.ok(!fs.existsSync(mirror), `workspaces/${name}/style.css duplicate should be removed`);
+    const marker = JSON.stringify(css.replace(/\r\n/g, "\n").trim().slice(0, 120)).slice(1, -1);
+    assert.ok(bundle.includes(marker), `workspace-bundles/${name}.js should include canonical CSS`);
 
     const themes = extractThemeMaps(css);
     for (const id of ["dawn", "courtyard", "dusk", "night", "walnut", "contrast"]) {
@@ -278,6 +294,15 @@ test("视觉打磨回归：.voxel-hint 深色令牌化、搜索底栏与清空�
   assert.match(styles, /\.search-clear\{[^}]*white-space:\s*nowrap/);
   assert.match(styles, /\.search-hint\{[^}]*justify-content:\s*space-between/);
   assert.match(styles, /\.search-hint-esc\{[^}]*display:\s*inline-flex[^}]*white-space:\s*nowrap/);
+
+  // 暗色主题下 #toast / .feature-banner / .empty-state / 移动端 .rail 不得残留浅色半透明硬编码，且多行状态芯片不使用 --r-pill
+  assert.doesNotMatch(styles, /\.feature-banner\{[^}]*#ffffff/i);
+  assert.doesNotMatch(styles, /\.empty-state\{[^}]*#ffffff/i);
+  assert.doesNotMatch(styles, /\.rail\{[^}]*(?:#f9faffef|#ffffffed|rgba\(255,\s*255,\s*255)/i);
+  assert.match(styles, /#toast\{[^}]*width:\s*max-content[^}]*max-width:\s*min\(360px,\s*calc\(100vw - 24px\)\)[^}]*border-radius:\s*var\(--r-md\)[^}]*background:\s*var\(--t-surface-raised\)[^}]*color:\s*var\(--t-text-strong\)/);
+  assert.match(styles, /\.all-feature-ext-count,\.all-feature-ext-status\{[^}]*border-radius:\s*var\(--r-md\)/);
+  assert.match(stripComments(readPage("output-page.css")), /\.output-status-chip\{[^}]*border-radius:\s*var\(--r-md\)/);
+  assert.match(stripComments(readPage("native-extension-panel.css")), /\.mobile-gateway-head\s+\.native-extension-status\s*\{[^}]*border-radius:\s*var\(--r-md\)/);
 
   const shell = stripComments(readPage("shell.css"));
   assert.match(

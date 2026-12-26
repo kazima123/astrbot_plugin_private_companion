@@ -102,20 +102,20 @@ def _detect_photo_mime(content: bytes) -> str:
     return ""
 
 
-def _parse_iso_timestamp(value: Any) -> tuple[str, int]:
-    """Return ``(local_YYYY_MM_DD, unix_seconds)`` in Asia/Shanghai or ``('', 0)``."""
+def _parse_iso_timestamp(value: Any, *, tz: ZoneInfo = _SHANGHAI_TZ) -> tuple[str, int]:
+    """Return ``(local_YYYY_MM_DD, unix_seconds)`` in ``tz`` or ``('', 0)``."""
     if type(value) is not str or not value.strip():
         return "", 0
     raw = value.strip()
-    if raw.endswith("Z"):
+    if raw.endswith(("Z", "z")):
         raw = raw[:-1] + "+00:00"
     try:
         moment = datetime.fromisoformat(raw)
     except ValueError:
         return "", 0
     if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=_SHANGHAI_TZ)
-    local = moment.astimezone(_SHANGHAI_TZ)
+        moment = moment.replace(tzinfo=tz)
+    local = moment.astimezone(tz)
     ts = int(moment.timestamp())
     if not 0 <= ts <= 10**10:
         ts = 0
@@ -186,12 +186,27 @@ class MemoryPageUnavailable(ValueError):
         self.code = code
 
 
-def _local_today() -> str:
-    return _local_now().date().isoformat()
+def _zone_or_none(name: Any) -> ZoneInfo | None:
+    if type(name) is not str:
+        return None
+    cleaned = name.strip()
+    if not cleaned:
+        return None
+    try:
+        return ZoneInfo(cleaned)
+    except (ZoneInfoNotFoundError, ValueError, TypeError):
+        return None
 
 
-def _local_now() -> datetime:
-    return datetime.now(_SHANGHAI_TZ)
+def _local_today(tz: ZoneInfo | None = None) -> str:
+    now = _local_now()
+    if tz is not None:
+        now = now.astimezone(tz)
+    return now.date().isoformat()
+
+
+def _local_now(tz: ZoneInfo | None = None) -> datetime:
+    return datetime.now(tz or _SHANGHAI_TZ)
 
 
 def _date(value: Any, *, allow_empty: bool = True) -> str:
@@ -538,14 +553,17 @@ def _diaries(rows: Any) -> list[dict[str, Any]]:
             continue
         if not isinstance(record, dict):
             continue
-        body = _short(record.get("body"), 8000)
-        summary = _short(record.get("summary"), 180) or body[:80]
+        # V2 stores the journal under draft. Older rows have inline fields.
+        draft = record.get("draft") if isinstance(record.get("draft"), dict) else {}
+        body = _short(draft.get("body"), 520) or _short(record.get("body"), 520)
+        summary = _short(draft.get("summary"), 220) or _short(record.get("summary"), 220) or body[:80]
+        afterglow = _short(draft.get("afterglow"), 180) or _short(record.get("afterglow"), 180)
         kind = str(row["kind"] if "kind" in row.keys() else "")
         diaries.append({
             "date": _short(row["local_date"], 10),
             "summary": summary,
             "body": body,
-            "share_seed": _short(record.get("afterglow"), 400),
+            "share_seed": afterglow,
             "tags": [kind] if kind in ("diary", "dream") else [],
             "today_events": [],
             "proactive_events": [],
@@ -586,7 +604,7 @@ class MemoryPageAPI:
         reader = getattr(generated, "read_qzone_life_image", None)
         return reader if callable(reader) else None
 
-    def _collect_photo_candidates(self, runtime: Any) -> list[dict[str, Any]]:
+    def _collect_photo_candidates(self, runtime: Any, *, tz: ZoneInfo = _SHANGHAI_TZ) -> list[dict[str, Any]]:
         """Discover valid role-owned photo metadata without leaking filesystem paths."""
         raw_root = getattr(runtime, "data_root", None)
         if not isinstance(raw_root, (str, os.PathLike)):
@@ -624,7 +642,7 @@ class MemoryPageAPI:
                     continue
                 if not (media_root / rel_name).is_file():
                     continue
-                _, ts = _parse_iso_timestamp(photo.get("created_at"))
+                _, ts = _parse_iso_timestamp(photo.get("created_at"), tz=tz)
                 candidates.append({
                     "date": local_date,
                     "kind": "daily_outfit",
@@ -654,7 +672,7 @@ class MemoryPageAPI:
                     continue
                 rel_name = _safe_marker_name(doc.get("marker"))
                 expected_hash = str(doc.get("content_hash") or "").lower()
-                local_date, ts = _parse_iso_timestamp(doc.get("created_at"))
+                local_date, ts = _parse_iso_timestamp(doc.get("created_at"), tz=tz)
                 if (not rel_name or not local_date
                         or _HEX64_RE.fullmatch(expected_hash) is None):
                     continue
@@ -713,7 +731,7 @@ class MemoryPageAPI:
             native_rows = ()
         for row in native_rows:
             try:
-                local_date, ts = _parse_iso_timestamp(row["created_at"])
+                local_date, ts = _parse_iso_timestamp(row["created_at"], tz=tz)
                 if not local_date:
                     continue
                 descriptor = json.loads(row["descriptor_json"])
@@ -770,7 +788,7 @@ class MemoryPageAPI:
                 qzone_rows = ()
             for row in qzone_rows:
                 try:
-                    local_date, ts = _parse_iso_timestamp(row["created_at"])
+                    local_date, ts = _parse_iso_timestamp(row["created_at"], tz=tz)
                     if not local_date:
                         continue
                     record = json.loads(row["record_json"])
@@ -1039,15 +1057,115 @@ class MemoryPageAPI:
             return False
         return False
 
+    def _resolve_timezone(self, runtime: Any = None) -> ZoneInfo:
+        """Resolve the effective role/installation timezone, falling back to Asia/Shanghai."""
+        from companion_v2.role_work.life.timezone_policy import effective_conversation_timezone
+
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        application = getattr(session, "application", None)
+        app_runtime = getattr(application, "runtime", None) or runtime
+        perception_settings = getattr(application, "perception_settings", None)
+        target = getattr(getattr(session, "profile", None), "target", None)
+        if perception_settings is not None and target is not None:
+            try:
+                now_fn = getattr(getattr(application, "tasks", None), "now", None)
+                at = now_fn() if callable(now_fn) else _local_now()
+                captured = perception_settings.capture(target, at)
+                settings_map = captured.get("settings") if isinstance(captured, dict) else None
+                raw_tz = settings_map.get("calendar_timezone") if isinstance(settings_map, dict) else None
+                effective_tz = effective_conversation_timezone(app_runtime, raw_tz, context=target)
+                zone = _zone_or_none(effective_tz)
+                if zone is not None:
+                    return zone
+            except Exception:
+                pass
+        if app_runtime is not None:
+            try:
+                from companion_v2.configuration.store import open_configuration_store
+
+                store = open_configuration_store(app_runtime) or app_runtime
+                installation_id = str(getattr(app_runtime, "installation_id", "") or "")
+                try:
+                    mode_rows = store.read_all(
+                        """SELECT v.field_id, v.value_json, t.target_json
+                           FROM configuration_values AS v
+                           JOIN configuration_targets AS t USING (target_key)
+                           WHERE v.field_id IN (?, ?)
+                           ORDER BY t.updated_at DESC, t.target_key""",
+                        ("role.life.timezone_mode", "proactive.contact.quiet_timezone"),
+                    )
+                except Exception:
+                    mode_rows = ()
+                resolved_mode = None
+                quiet_zone = None
+                for row in mode_rows:
+                    try:
+                        field_id = row["field_id"]
+                        target_doc = json.loads(row["target_json"])
+                        val = json.loads(row["value_json"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not isinstance(target_doc, dict):
+                        continue
+                    if installation_id and target_doc.get("installation_id") != installation_id:
+                        continue
+                    if field_id == "role.life.timezone_mode" and resolved_mode is None:
+                        if target_doc.get("layer") == "role" and val in ("follow_user", "role_city"):
+                            resolved_mode = val
+                    elif field_id == "proactive.contact.quiet_timezone" and quiet_zone is None:
+                        quiet_zone = _zone_or_none(val)
+                if resolved_mode == "follow_user" and quiet_zone is not None:
+                    return quiet_zone
+
+                rows = store.read_all(
+                    """SELECT v.value_json, t.target_json
+                       FROM configuration_values AS v
+                       JOIN configuration_targets AS t USING (target_key)
+                       WHERE v.field_id = ?
+                       ORDER BY t.updated_at DESC, t.target_key""",
+                    ("conversation.perception.calendar_timezone",),
+                )
+                installation_zone = None
+                for row in rows:
+                    try:
+                        target_doc = json.loads(row["target_json"])
+                        raw_tz = json.loads(row["value_json"])
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if not isinstance(target_doc, dict):
+                        continue
+                    if installation_id and target_doc.get("installation_id") != installation_id:
+                        continue
+                    zone = _zone_or_none(raw_tz)
+                    if zone is None:
+                        continue
+                    if target_doc.get("layer") == "role":
+                        return zone
+                    if target_doc.get("layer") == "installation" and installation_zone is None:
+                        installation_zone = zone
+                if installation_zone is not None:
+                    return installation_zone
+            except Exception:
+                pass
+        for candidate in (
+            getattr(getattr(application, "messages", None), "timezone_name", None),
+            getattr(self.controller, "timezone_name", None),
+        ):
+            zone = _zone_or_none(candidate)
+            if zone is not None:
+                return zone
+        return _SHANGHAI_TZ
+
     def _export_snapshot_sync(self, runtime: Any, requested: str) -> dict[str, Any]:
         try:
+            tz = self._resolve_timezone(runtime)
             records = runtime.read_all("SELECT record_json FROM calendar_records", ())
             states = runtime.read_all(
                 "SELECT record_json FROM role_state_records ORDER BY updated_at DESC LIMIT 1", ())
             journal_dates = runtime.read_all(
                 "SELECT DISTINCT local_date FROM role_journals WHERE state = 'active'", ())
             plans, dates = _calendar_plans(records, "")
-            now = _local_now()
+            now = _local_now().astimezone(tz)
             today = now.date().isoformat()
             today_items = _calendar_plans(records, today)[0].get(today, []) if today else []
             if today_items:
@@ -1056,7 +1174,7 @@ class MemoryPageAPI:
                 text = str(row["local_date"] or "")
                 if len(text) == 10:
                     dates.add(text)
-            photo_candidates = self._collect_photo_candidates(runtime)
+            photo_candidates = self._collect_photo_candidates(runtime, tz=tz)
             for candidate in photo_candidates:
                 if candidate["date"]:
                     dates.add(candidate["date"])
@@ -1132,7 +1250,7 @@ class MemoryPageAPI:
         runtime = getattr(self.controller, "runtime", None)
         if runtime is None:
             return _empty_snapshot(generation=self.instance_generation,
-                                   selected_date=requested or _local_today())
+                                   selected_date=requested or _local_today(self._resolve_timezone(None)))
         return await asyncio.to_thread(self._export_snapshot_sync, runtime, requested)
 
     def _read_photo_sync(self, runtime: Any, photo_ref: str, record: _ExportedPhoto) -> dict[str, Any]:
@@ -1187,6 +1305,81 @@ class MemoryPageAPI:
                 raise MemoryPageUnavailable("memory_page_photo_ref_expired")
             self._photos.move_to_end(photo_ref)
         return await asyncio.to_thread(self._read_photo_sync, runtime, photo_ref, record)
+
+    def _recall_index_target(self):
+        session = getattr(self.controller, "session", None) or getattr(self.controller, "last_session", None)
+        application = getattr(session, "application", None)
+        memory = getattr(application, "memory", None)
+        query = getattr(memory, "query", None)
+        recall_index = getattr(query, "recall_index", None)
+        context = getattr(getattr(session, "profile", None), "target", None)
+        if recall_index is None or context is None:
+            return None, None
+        return recall_index, context
+
+    def _recall_index_preview_sync(self) -> dict[str, Any]:
+        recall_index, context = self._recall_index_target()
+        if recall_index is None or context is None:
+            return {
+                "unavailable_source_docs": 0,
+                "unavailable_pruned_count": 0,
+                "total_documents": 0,
+                "partitions_with_unavailable": 0,
+                "truncated": False,
+                "by_producer": {},
+                "by_reason": {},
+                "preview_token": "",
+                "preview_only": True,
+            }
+        try:
+            return recall_index.inspect_unavailable(context)
+        except Exception as error:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable") from error
+
+    def _recall_index_prune_sync(self, expected_preview_token: str) -> dict[str, Any]:
+        recall_index, context = self._recall_index_target()
+        if recall_index is None or context is None:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable")
+        if type(expected_preview_token) is not str or not expected_preview_token.strip():
+            raise MemoryPageUnavailable("memory_page_recall_prune_token_required")
+        from companion_v2.execution.models import TaskError
+        try:
+            return recall_index.prune_unavailable_for_context(
+                context, expected_preview_token=expected_preview_token.strip(),
+            )
+        except TaskError as error:
+            raise MemoryPageUnavailable(error.code) from error
+        except Exception as error:
+            raise MemoryPageUnavailable("memory_page_recall_prune_failed") from error
+
+    async def recall_index_diagnostics(
+        self,
+        *,
+        target_plugin_id: str = MEMORY_PLUGIN_ID,
+    ) -> dict[str, Any]:
+        """Read-only diagnostics exposing ``unavailable_source_docs`` without filesystem paths."""
+        if target_plugin_id != MEMORY_PLUGIN_ID:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable")
+        return await asyncio.to_thread(self._recall_index_preview_sync)
+
+    async def preview_prune_unavailable_recall_docs(
+        self,
+        *,
+        target_plugin_id: str = MEMORY_PLUGIN_ID,
+    ) -> dict[str, Any]:
+        """Read-only preview of permanently sourceless recall projection docs eligible for cleanup."""
+        return await self.recall_index_diagnostics(target_plugin_id=target_plugin_id)
+
+    async def prune_unavailable_recall_docs(
+        self,
+        *,
+        target_plugin_id: str = MEMORY_PLUGIN_ID,
+        expected_preview_token: str = "",
+    ) -> dict[str, Any]:
+        """Confirm pruning of previewed permanently sourceless recall projection docs."""
+        if target_plugin_id != MEMORY_PLUGIN_ID:
+            raise MemoryPageUnavailable("memory_page_recall_diagnostics_unavailable")
+        return await asyncio.to_thread(self._recall_index_prune_sync, expected_preview_token)
 
 
 __all__ = [

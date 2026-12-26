@@ -13,13 +13,20 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from logging import getLogger
 from pathlib import Path
+from time import monotonic
 import json
+import threading
 import traceback
 
 from companion_v2.agenda.background import AgendaBackground, AgendaDispatchPolicy, OWNER as AGENDA_OWNER
 from companion_v2.agenda.service import AgendaService
 from companion_v2.agenda.calendar import CalendarService
 from companion_v2.agenda.planning import CalendarPlanning
+from companion_v2.role_work.soul_profile import (
+    PersonaSoulProfileStore,
+    SoulConfigurationOwner,
+    soul_configuration_fields,
+)
 from companion_v2.role_work.state.configuration import (
     StateConfigurationOwner, configuration_fields as state_configuration_fields, migrate_presence_to_role,
 )
@@ -34,6 +41,7 @@ from companion_v2.conversation.style_context import ConversationExpressionStyleC
 from companion_v2.conversation.open_items_context import OpenItemsReader
 from companion_v2.configuration.models import ConfigurationError
 from companion_v2.storage.image_migration import migrate_image_payloads_in_background
+from companion_v2.storage.runtime import StorageReaderBusyError
 from companion_v2.configuration.service import ConfigurationService
 from companion_v2.conversation.delivery import LocalConversationDelivery
 from companion_v2.conversation.pokes import PokeReplyModel
@@ -64,14 +72,16 @@ from companion_v2.conversation.media.fallback import ImageReviewFallback, OWNER 
 from companion_v2.conversation.messages import ConversationMessages, DELIVERY_KIND, REPLY_ACTION, REPLY_KIND
 from companion_v2.conversation.tool_loop import LocalRoleTools
 from companion_v2.diagnostics.service import DiagnosticService
-from companion_v2.delivery.service import DeliveryOwner, OutboundDelivery
+from companion_v2.delivery.service import DeliveryOwner, DeliveryRequest, OutboundDelivery
 from companion_v2.delivery.history import BackgroundHistory
-from companion_v2.execution.models import Lane, SideEffect, SupervisorLimits, TaskDefinition, TaskError, TaskRegistration, require
+from companion_v2.execution.models import Lane, SideEffect, SupervisorLimits, TaskDefinition, TaskError, TaskRegistration, require, stamp
 from companion_v2.execution.runner import ExactTaskRunner
 from companion_v2.execution.waiting import BackgroundTaskQueue
 from companion_v2.execution.service import TaskSupervisor, outcome
 from companion_v2.foundation.outcome import Outcome
-from companion_v2.foundation.refs import ScopeKind
+from companion_v2.foundation.refs import ScopeKind, normalize_utc
+from companion_v2.foundation.worker_reaping import is_supervisor_fencing_error, reap_done_workers
+from companion_v2.conversation.reset import boundary as reset_boundary
 from companion_v2.host.background import BackgroundCoordinator
 from companion_v2.model_gateway.budget import BudgetLedger, configuration_fields as budget_configuration_fields
 from companion_v2.model_gateway.routing import CONSUMER, ModelRouter
@@ -86,13 +96,17 @@ from companion_v2.role_profile.configuration import (RoleProfileConfigurationOwn
 from companion_v2.relationships.profile import (RelationshipProfileConfigurationOwner,
     configuration_fields as relationship_profile_configuration_fields)
 from companion_v2.role_work.growth.progress import GrowthProgressService
+from companion_v2.role_work.night_burst import NightBurstCoalescer
 from companion_v2.role_work.reading import RoleReadingService
 from companion_v2.role_work.reader import RoleReader
 from companion_v2.role_work.life.coordinator import RoleLifeCoordinator
 from companion_v2.role_work.life.context import RoleLifeContextReader
-from companion_v2.role_work.life.configuration import LifeConfigurationOwner
+from companion_v2.role_work.life.configuration import (
+    LifeConfigurationOwner,
+    configuration_fields as life_configuration_fields,
+    migrate_life_timezone_to_role,
+)
 from companion_v2.role_work.timeline import RoleTimeline
-from companion_v2.role_work.life.configuration import configuration_fields as life_configuration_fields
 from companion_v2.configuration.registry import FieldRegistry
 from companion_v2.role_work.journal import (RoleActivityJournalMaterialProducer, RoleConversationJournalMaterialProducer, RoleJournalService,
                                             RoleTextArtifactJournalMaterialProducer)
@@ -123,9 +137,12 @@ from companion_v2.references.daily_outfit import DailyOutfitPhotos
 from companion_v2.references.service import ReferenceAssetService
 from companion_v2.references.wardrobe import (WardrobeConfigurationOwner, WardrobeSettings,
     configuration_fields as wardrobe_configuration_fields)
-from companion_v2.qzone.configuration import (QzoneConfigurationOwner, QzoneSettings,
+from companion_v2.qzone.capability import EXTENSION as QZONE_EXTENSION
+from companion_v2.qzone.configuration import (GROUP as QZONE_GROUP, QzoneConfigurationOwner, QzoneSettings,
     configuration_fields as qzone_configuration_fields)
+from companion_v2.qzone.diagnostics import qzone_capability_probe
 from companion_v2.qzone.life_images import QzoneLifeImageGenerator
+from companion_v2.conversation.content.cover_generator import WorkCoverGenerator
 from companion_v2.device.configuration import (PhoneConfigurationOwner, PhoneSettingsReader,
     configuration_fields as phone_configuration_fields)
 from companion_v2.qzone.service import QzoneService
@@ -203,6 +220,7 @@ from companion_v2.host.tick_offload import (
     stage_state_maintenance,
     uses_default_method,
 )
+from companion_v2.proactive.cache_sharing import ForegroundPrefixCache
 from companion_v2.proactive.configuration import ContactConfigurationOwner, GROUP as CONTACT_GROUP, with_contact_fields
 from companion_v2.proactive.rhythm_configuration import migrate_legacy_intensity
 from companion_v2.proactive.service import ProactiveContacts
@@ -232,9 +250,15 @@ class CompanionApplication:
     WAL_CHECKPOINT_INTERVAL_SECONDS = 30.0
     TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS = 600.0
     TELEMETRY_RETENTION_INTERVAL_SECONDS = 21600.0
-    TELEMETRY_RETENTION_VACUUM_PAGES = 2048
+    TELEMETRY_RETENTION_VACUUM_PAGES = 512
     CONTACT_SCHEDULE_INTERVAL_SECONDS = 2.0
     CONTACT_DELIVERY_INTERVAL_SECONDS = 1.0
+    DRIVER_RESTART_DELAYS_SECONDS = (2.0, 5.0, 15.0, 60.0, 300.0)
+    DRIVER_RESTART_WINDOW_SECONDS = 600.0
+    _DRIVER_RECOVERY_LOOKBACK = timedelta(hours=24)
+    _RECONCILE_CONTACT_WINDOW = timedelta(hours=24)
+    _RECONCILE_WATERMARK_KEY = "reconcile.contact_reactions.watermark.v1"
+    _LIVE_DELIVERY_MAX_AGE = timedelta(hours=2)
     # How long one drive pass may occupy the loop before the rest of the
     # maintenance rotation moves to the next pass. The units are small reads, so a
     # healthy pass finishes well inside this; a pass that reaches it already has a
@@ -242,6 +266,22 @@ class CompanionApplication:
     # 60 ms is far below the 1 s the runtime already calls a slow operation, and far
     # above what the rotation needs when the store is healthy.
     TICK_BUDGET_SECONDS = 0.06
+    # Maximum idle wait when no deadline is nearer.  Operators or tests may tune
+    # this cadence without altering immediate wakeups via ``notify()``.
+    IDLE_TICK_INTERVAL_SECONDS = 1.0
+    # Bounded cooperative yield when a tick overflows ``TICK_BUDGET_SECONDS`` or
+    # defers on a transient SQLite lock.  Instead of spinning with ``timeout=0``
+    # (``await asyncio.sleep(0)``) and starving sibling HTTP/WebUI handlers on the
+    # shared event loop, the driver yields via ``_wake.wait()`` with bounded
+    # exponential backoff so foreground intake still wakes immediately while
+    # deferred background slices drain smoothly without spin storms.
+    MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS = 0.02
+    MAINTENANCE_OVERFLOW_YIELD_MAX_SECONDS = 0.25
+    SQLITE_DEFERRED_YIELD_SECONDS = 0.05
+    # Cap consecutive 0 ms continuation turns even when background units report
+    # ready pages or a deadline is already due, preventing unbounded loop starvation.
+    IMMEDIATE_SPIN_BURST_LIMIT = 2
+    COOPERATIVE_SPIN_YIELD_SECONDS = 0.01
     # Names of the units whose result means "this owner has more ready pages". The
     # sleep calculation reads their results by prefix.
     BACKGROUND_UNIT_PREFIX = "background-"
@@ -253,10 +293,15 @@ class CompanionApplication:
                  policy=ConversationPolicy(), limits=SupervisorLimits(), split=single_part,
                  now=None, owns_runtime=False, agenda_policy=AgendaDispatchPolicy(), memory_policy=MemoryPolicy(),
                  runtime_identity=None, presence_port=None, segmentation=SegmentationPolicy(), voice_policy=None,
+                 group_debounce=None,
                  weather_port=None, weather_alert_port=None, balance_port=None, news_port=None,
                  solar_term_port=None, budget_soft=None, capability_owners=(),
-                 qzone_transport=None, default_provider_resolver=None, provider_lookup=None,
-                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH, wake_port=None,
+                 qzone_transport=None, default_provider_resolver=None, default_fallback_resolver=None,
+                 reasoning_policy_resolver=None,
+                 thinking_output_cap_resolver=None, streaming_policy_resolver=None, provider_lookup=None,
+                 live_provider_ids=None, catalog_signature=None,
+                 knowledge=None, memory_owner=DEFAULT_MEMORY_OWNER, memory_push=DEFAULT_MEMORY_PUSH,
+                 external_memory_reader=None, wake_port=None,
                  search_port_factory=None, configuration_store=None, reference_owner_resolver=None):
         if type(owns_runtime) is not bool or not any(p.kind == REPLY_KIND and p.lane is Lane.FOREGROUND for p in profiles):
             raise ValueError("assembly requires a foreground reply profile and explicit runtime ownership")
@@ -281,6 +326,7 @@ class CompanionApplication:
         # resolved per conversation context so one shared application can serve
         # multiple targets and roles without sharing credentials.
         self.laya_decision_resolver = None
+        self.decision_provider_resolver = None
         self.image_review = None
         # Reserve a child slot for each concurrently running parent when tools are installed.
         self.worker_limit = limits.foreground_slots // 2 if external is not None else limits.foreground_slots
@@ -291,6 +337,7 @@ class CompanionApplication:
                                  *skill_configuration_fields(), *role_profile_configuration_fields(),
                                  *relationship_profile_configuration_fields(),
                                  *state_configuration_fields(),
+                                 *soul_configuration_fields(),
             *reply_configuration_fields(segmentation, streaming, policy.part_gap_seconds, voice_policy),
             *perception_configuration_fields(), *person_configuration_fields(),
             *person_learning_configuration_fields(),
@@ -321,7 +368,9 @@ class CompanionApplication:
                 SkillConfigurationOwner(runtime), RoleProfileConfigurationOwner(runtime),
                 RelationshipProfileConfigurationOwner(runtime),
                 StateConfigurationOwner(runtime),
-                    LifeConfigurationOwner(runtime), ReplyConfigurationOwner(runtime, voice_policy),
+                    SoulConfigurationOwner(runtime),
+                    LifeConfigurationOwner(runtime),
+                    ReplyConfigurationOwner(runtime, voice_policy, group_debounce=group_debounce),
                     PerceptionConfigurationOwner(runtime), ImageQuotaConfigurationOwner(runtime),
                     ImageOutputConfigurationOwner(runtime),
                     ImageReviewConfigurationOwner(runtime), ExpressionConfigurationOwner(runtime),
@@ -342,6 +391,10 @@ class CompanionApplication:
             migrate_presence_to_role(configuration_runtime)
         except Exception as error:
             logger.warning("[CompanionV2] QQ presence scope migration failed error_type=%s", type(error).__name__)
+        try:
+            migrate_life_timezone_to_role(configuration_runtime)
+        except Exception as error:
+            logger.warning("[CompanionV2] role.life.timezone scope migration failed error_type=%s", type(error).__name__)
         self.reply_settings = ReplySettings(self.configuration)
         self.perception_settings = PerceptionSettings(self.configuration)
         self.screen_settings = ScreenSettings(self.configuration)
@@ -358,6 +411,10 @@ class CompanionApplication:
         self.qzone = (QzoneService(runtime, self.qzone_settings, qzone_transport, now=self.now)
                       if qzone_transport is not None else None)
         self.proactive = ProactiveContacts(self.configuration, memory_push=memory_push)
+        self.foreground_prefix_cache = ForegroundPrefixCache(runtime)
+        self.proactive.foreground_prefix_cache = self.foreground_prefix_cache
+        self.soul_profiles = PersonaSoulProfileStore(runtime)
+        self.proactive.soul_profiles = self.soul_profiles
         self.memory_push = memory_push
         self.role_life = PersistentRoleLifeLedger(runtime, now=self.now)
         self.role_growth = PersistentRoleGrowthLedger(runtime, now=self.now)
@@ -370,8 +427,10 @@ class CompanionApplication:
         self.calendar_planning = CalendarPlanning(runtime, weather_port=weather_port)
         self.daily_outfit = DailyOutfitPhotos(runtime, weather_port)
         self.qzone_life_images = QzoneLifeImageGenerator(runtime)
+        self.work_covers = WorkCoverGenerator(runtime)
         self.growth_progress = GrowthProgressService(runtime)
         self.self_review = SelfReviewService(runtime)
+        self.night_burst = NightBurstCoalescer()
         self.expression_style = ExpressionStyleService(runtime)
         self.expression_draft_review = ExpressionDraftReview(runtime)
         self.agenda = AgendaService(runtime)
@@ -379,14 +438,17 @@ class CompanionApplication:
         self.phone_actions = PhoneActionService(runtime, notify=self.notify, settings_reader=self.phone_settings)
         self.outbound = OutboundDelivery(runtime, sender, (
             DeliveryOwner(AGENDA_OWNER, "reminder.deliver", lambda request, at: self.agenda_background.delivery_text(request, at),
-                lambda request, at: self.agenda_background.history_text(request, at)),
+                lambda request, at: self.agenda_background.history_text(request, at),
+                history_prefetch=lambda requests, context, at: self.agenda_background.prefetch_history(requests, context, at)),
             DeliveryOwner(CONTACT_GROUP, CONTACT_GROUP, self.proactive.delivery_text, self.proactive.history_text,
-                private_dispatch_guard=self.proactive.screen_delivery_guard),
+                history_prefetch=self.proactive.prefetch_history),
             DeliveryOwner(FALLBACK_OWNER, "conversation.reply", lambda request, at: self.image_fallback.read(request, at)),
-            DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content),
+            DeliveryOwner(PHONE_NOTICE_OWNER, PHONE_KIND, self.phone_actions.delivery_content,
+                self.phone_actions.history_text, history_keys=self.phone_actions.current_notice_keys),
         ), concurrency=limits.background_slots)
         self.outbound.on_delivered = self._mark_contact_sent
         self.outbound.on_receipt = self._record_contact_delivery_receipt
+        self.outbound.on_terminal_failure = self._record_delivery_terminal_failure
         # The review executor only needs the runtime until its app is attached; the
         # conversation owner binds the real review instance once messages exist.
         self.image_review_service = GroupImageReviewService(runtime, notify=self.notify)
@@ -407,7 +469,12 @@ class CompanionApplication:
                 side_effect=SideEffect.MESSAGE_DELIVERY, binding=sender.binding, timeout_seconds=30,
                 max_attempts=1, concurrency=self.worker_limit), lambda spec, at: self.delivery.validate(spec, at)),
         ) + self.poke_reply_model.registrations + self.journal_writer.registrations + self.memory_reflection.registrations + self.role_reader.registrations + self.state_maintenance.registrations + self.calendar_planning.registrations + self.growth_progress.registrations + self.self_review.registrations + self.expression_style.registrations + self.proactive.registrations + self.outbound.registrations + self.image_review_service.registrations + self.context_image_caption.registrations + self.image_narration.registrations + self.video_narration.registrations + self.screen_interpretation.registrations + self.screen_peek.registrations + self.phone_actions.registrations + self.authoring.registrations + (external.registrations + external.core_tool_registrations if external is not None else ())
-        registrations += self.expression_draft_review.registrations + self.daily_outfit.registrations + self.qzone_life_images.registrations
+        registrations += (
+            self.expression_draft_review.registrations
+            + self.daily_outfit.registrations
+            + self.qzone_life_images.registrations
+            + self.work_covers.registrations
+        )
         self.tasks = TaskSupervisor(runtime, registrations, limits=limits, now=self.now)
         # Reference material shares this runtime and the supervisor that owns it, so
         # it is constructed here rather than with the other settings readers above.
@@ -505,7 +572,13 @@ class CompanionApplication:
         self.messages.reply_pokes = sender.supports_poke
         self.router = ModelRouter(self.configuration, profiles, providers,
                                   default_provider_resolver=default_provider_resolver,
-                                  provider_lookup=provider_lookup)
+                                  default_fallback_resolver=default_fallback_resolver,
+                                  reasoning_policy_resolver=reasoning_policy_resolver,
+                                  thinking_output_cap_resolver=thinking_output_cap_resolver,
+                                  streaming_policy_resolver=streaming_policy_resolver,
+                                  provider_lookup=provider_lookup,
+                                  live_provider_ids=live_provider_ids,
+                                  catalog_signature=catalog_signature)
         self.gateway = LocalModelGateway(self.router, BudgetLedger(runtime, budget, budget_soft), self.tasks)
         self.background_waiting = BackgroundTaskQueue(self.tasks)
         self.authoring.attach(self.gateway, require_running=self.require_running, waiting=self.background_waiting)
@@ -534,6 +607,7 @@ class CompanionApplication:
         self.calendar_planning.attach(self)
         self.daily_outfit.attach(self)
         self.qzone_life_images.attach(self)
+        self.work_covers.attach(self)
         self.growth_progress.attach(self)
         self.self_review.attach(self)
         self.expression_style.attach(self)
@@ -542,12 +616,15 @@ class CompanionApplication:
         self.memory_reflection.attach(self.memory, self.gateway, require_running=self.require_running)
         self.proactive.attach(self.gateway, self.outbound, require_running=self.require_running, notify=self.notify)
         self.proactive.images.quota = self.messages.image_quota
+        self.proactive.images.app = self
         self.proactive.history = self.background_history
         self.messages.proactive_inspirations = self.proactive.inspirations
         # The contact worker reads the same memory the reply path reads, so a
         # proactive body cannot contradict a stored fact. Memory stays optional:
         # an unwired host keeps generating contacts without it.
         self.proactive.attach_memory(self.memory)
+        if external_memory_reader is not None:
+            self.proactive.attach_external_memory(external_memory_reader)
         self.proactive.role_state = self.role_state
         self.proactive.life_context = self.life_context
         self.proactive.calendar = self.calendar
@@ -566,16 +643,29 @@ class CompanionApplication:
                                                     context, at)["settings"],
                                                 notify=self.notify)
         self.proactive.schedule = self.contact_schedule
+        from companion_v2.proactive.reminder_events import ReminderVoiceEvents
+        def _on_reminder_voice_pending():
+            self.contact_schedule.mark_urgent_reminder()
+            self.notify()
+        self.reminder_events = ReminderVoiceEvents(
+            self.proactive, self.agenda, self.agenda_background,
+            on_pending=_on_reminder_voice_pending,
+        )
+        self.agenda_background.reminder_voice = self.reminder_events
+        self.agenda_background.proactive_preferences = self.proactive.preferences
+        self.contact_schedule.reminder_events = self.reminder_events
         self.role_reader.attach(self.gateway, self.role_reading, require_running=self.require_running,
                                 waiting=self.background_waiting, calendar=self.calendar)
         self.journal_triggers = JournalTriggers(self.journal_writer, self.journal_material_collector,
                                                 require_running=self.require_running)
         self.journal_schedule = JournalScheduleDriver(self.journal_triggers, notify=self.notify)
+        self.journal_schedule.night_burst = self.night_burst
         self.memory_schedule = MemorySchedule(self.memory_reflection, notify=self.notify)
         self.life_runtime = RoleLifeCoordinator(self)
         self.journal_schedule.invoke = self.life_runtime.scheduled_diary
         self.diagnostics = DiagnosticService(self.configuration, now=self.now, tasks=self.tasks,
                                              models=self.gateway, messages=self.messages)
+        self.diagnostics.register_capability_probe(QZONE_EXTENSION, qzone_capability_probe(self))
         if external is not None:
             external.attach(self.messages)
             if {"game.tictactoe.move", "game.gomoku.move", "game.pig_dice.roll",
@@ -587,14 +677,15 @@ class CompanionApplication:
                                    growth=self.role_growth_context.reader, timeline=self.role_timeline, calendar=self.calendar,
                                    relationships=self.relationship_memories, weather_port=weather_port,
                                    role_state=self.role_state, authoring=self.authoring,
-                                   web_search_factory=search_port_factory)
+                                   web_search_factory=search_port_factory,
+                                   configuration=self.configuration)
         self.messages.reply_settings = self.reply_settings
         self.messages.perception_settings = self.perception_settings
         self.acquaintance_settings = AcquaintanceSettings(self.configuration)
         self.messages.acquaintance.settings = self.acquaintance_settings
         self.role_attention.settings = self.acquaintance_settings
         self.cross_window = RoleAwareness(runtime, acquaintance=self.messages.acquaintance,
-                                          source_validator=self.messages.sources)
+                                          source_validator=self.messages.sources, recalled=self.messages.recalls.recalled)
         self.messages.cross_window = self.cross_window
         self.messages.cross_window_context = ConversationAwarenessContext(self.cross_window)
         self.generator = LocalReplyGenerator(self.messages, self.gateway, split=split, segmentation=segmentation,
@@ -609,10 +700,14 @@ class CompanionApplication:
         if limits.foreground_slots >= 2:
             self.generator.send_stream_part = stream_sender
         self.state = "new"
+        self._started_monotonic: float | None = None
         self.failure_code = None
         self.failure_detail = None
         self._wake = asyncio.Event()
         self._driver = None
+        self._driver_retrying = False
+        self._driver_failure_reason = None
+        self._driver_recoveries: tuple[datetime, ...] = ()
         self._wal_checkpoint_worker = None
         self._telemetry_retention_worker = None
         self._thread_futures = set()
@@ -621,6 +716,12 @@ class CompanionApplication:
         self._maintenance = None
         self._next_contact_delivery_check = 0.0
         self._workers = {}
+        self._post_delivery_tasks = set()
+        self._confirmed_in_receipt_tx = set()
+        self._confirmed_in_receipt_tx_lock = threading.Lock()
+        self._last_reconcile_contact_stats = {"confirmed_scanned": 0, "reactions_scanned": 0}
+        self.on_background_delivery_confirmed = None
+        self.on_driver_fault = None
         self._storage_closed = False
         self._image_migration_task = None
         self._closing = asyncio.Lock()
@@ -633,6 +734,20 @@ class CompanionApplication:
         if self.state != "running":
             raise TaskError("host_not_running", "host intake is not active")
         require(self.tasks.check_generation())
+
+    def driver_health(self, *, now):
+        recoveries = self._recent_driver_recoveries(now)
+        return {
+            "retrying": self.state == "running" and self._driver_retrying,
+            "recovered_count_24h": len(recoveries),
+            "last_recovered_at": stamp(recoveries[-1]) if recoveries else None,
+            "failure_code": self.failure_code if self.state == "faulted" else None,
+            "failure_reason": self._driver_failure_reason if self.state == "faulted" else None,
+        }
+
+    def _recent_driver_recoveries(self, now):
+        cutoff = now - self._DRIVER_RECOVERY_LOOKBACK
+        return tuple(at for at in self._driver_recoveries if at > cutoff)
 
     def clear_caches(self):
         """Drop regenerable in-process caches; stored data is never touched.
@@ -685,6 +800,14 @@ class CompanionApplication:
             raise ValueError("Laya decision resolver must be callable or None")
         self.laya_decision_resolver = resolver
         self.messages.laya_decision_resolver = resolver
+        self.proactive.laya_decision_resolver = resolver
+
+    def attach_decision_provider(self, resolver):
+        """Attach an optional host SystemOne/JEV decision provider resolver (zero hard dependency)."""
+        if resolver is not None and not callable(resolver):
+            raise ValueError("decision provider resolver must be callable or None")
+        self.decision_provider_resolver = resolver
+        self.proactive.decision_provider_resolver = resolver
 
     async def start(self, *, expected_task_generation, expected_model_generation):
         async with self._closing:
@@ -700,16 +823,22 @@ class CompanionApplication:
                 generation = require(self.tasks.start(expected_generation=expected_task_generation))
                 model_generation = self.router.start(expected_generation=expected_model_generation)
                 self.proactive.start()
+                if self.qzone is not None:
+                    self.qzone_settings.start()
         except (TaskError, ConfigurationError) as error:
             self.tasks.generation = self.router.generation = None
+            self.qzone_settings.generation = None
             self.configuration._active_generations.pop(CONSUMER, None)
             self.configuration._active_generations.pop(CONTACT_GROUP, None)
+            self.configuration._active_generations.pop(QZONE_GROUP, None)
             self.state = "new"
             return Outcome.failed(error.code, str(error))
         except Exception:
             self.tasks.generation = self.router.generation = None
+            self.qzone_settings.generation = None
             self.configuration._active_generations.pop(CONSUMER, None)
             self.configuration._active_generations.pop(CONTACT_GROUP, None)
+            self.configuration._active_generations.pop(QZONE_GROUP, None)
             self.state = "new"
             return Outcome.failed("host_startup_failed", "startup transaction failed; intake remains closed")
         try:
@@ -753,7 +882,27 @@ class CompanionApplication:
                     break
                 await asyncio.sleep(0)
             require(self.tasks.check_generation())
+            try:
+                stats = self.tasks.storage_stats()
+                if stats["total"] >= int(stats["retained_tasks"] * 0.85):
+                    post_prune = self.tasks.prune_terminal_tasks(
+                        emergency_evict=stats["total"] >= stats["retained_tasks"],
+                    )
+                    if post_prune.tasks_deleted:
+                        logger.info(
+                            "[CompanionV2] 启动恢复后终态任务清理完成 pruned=%d child_rows=%d remaining=%d limit=%d",
+                            post_prune.tasks_deleted,
+                            post_prune.child_rows_deleted,
+                            post_prune.remaining_total,
+                            self.tasks.limits.retained_tasks,
+                        )
+            except Exception as error:
+                logger.warning(
+                    "[CompanionV2] 启动恢复后终态任务清理跳过 error_type=%s",
+                    type(error).__name__,
+                )
             self.state = "running"
+            self._started_monotonic = monotonic()
             self._image_migration_task = asyncio.create_task(
                 migrate_image_payloads_in_background(self.runtime),
                 name="companion-v2:image-payload-migration",
@@ -786,6 +935,7 @@ class CompanionApplication:
         if context.scope.kind is ScopeKind.GROUP:
             self.notify()
             return batch_id
+        self.reminder_events.cancel_on_user_reply(context.scope, at=event.received_at)
         # Schedule persistence is optional for reply admission and can wait until
         # the intake transaction has committed.
         self.memory_schedule.schedule_configuration(context, role_instruction)
@@ -798,7 +948,7 @@ class CompanionApplication:
         self.notify()
         return batch_id
 
-    def busy_deferral(self, context, event):
+    def busy_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window delays its own passive reply.
 
         The delay is judged from the role's accepted schedule and is written into
@@ -811,11 +961,12 @@ class CompanionApplication:
         try:
             record = self.messages._read_source(event.source, context, event.capability, self.now())
             text = record.payload if record.content_hash == event.input_hash else ""
-            return busy_gate.deferral(self.runtime, context, text=text, now=self.now())
+            return busy_gate.deferral(self.runtime, context, text=text, now=self.now(),
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
-    def rest_deferral(self, context, event):
+    def rest_deferral(self, context, event, *, turn_intent_bundle=None):
         """How long this private window holds a reply while the role is resting.
 
         The rest gate decides inside its own sleep window whether to answer now;
@@ -831,7 +982,8 @@ class CompanionApplication:
             return rest_gate.deferral(self.runtime, context, text=text, now=self.now(),
                                       event_key=event.scoped_key, source=event.source,
                                       capability=event.capability,
-                                      body_clock=self.role_state.body_clock)
+                                      body_clock=self.role_state.body_clock,
+                                      turn_intent_bundle=turn_intent_bundle)
         except (TaskError, ValueError, KeyError, TypeError):
             return 0.0
 
@@ -864,6 +1016,11 @@ class CompanionApplication:
         from companion_v2.conversation.reset import reset_window
 
         result = reset_window(self.runtime, window, reset_id=reset_id, at=self.now())
+        if getattr(self, "foreground_prefix_cache", None) is not None:
+            self.foreground_prefix_cache.invalidate_window(
+                window,
+                reset_at=str(result.get("reset_at") or ""),
+            )
         batches = set(result["batches"])
         for work, worker in tuple(self._workers.values()):
             if work.batch_id in batches:
@@ -899,7 +1056,7 @@ class CompanionApplication:
         result = require(self.outbound.reconcile_task(context, part_id) if self.outbound.contains(part_id)
                          else self.flow.reconcile_delivery(context, part_id))
         if self.outbound.contains(part_id):
-            self._mark_contact_sent(part_id)
+            self._mark_contact_sent(part_id, live_delivery=(getattr(result, "state", None) == "succeeded"))
         else:
             self._mark_reaction_sent(part_id)
         self.notify()
@@ -915,26 +1072,291 @@ class CompanionApplication:
             # A confirmed platform receipt remains valid if accounting fails.
             self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
 
-    def _mark_contact_sent(self, delivery_id):
-        self.proactive.delivery_confirmed(delivery_id)
-        if self.semantics is not None:
+    _POST_DELIVERY_SCHEDULED = object()
+
+    def _spawn_post_delivery_task(self, coro, *, label="post_delivery"):
+        """Track a bounded async side-channel task on the active loop without leaking."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self._driver.get_loop() if self._driver is not None else None
+        if loop is None or loop.is_closed():
+            if hasattr(coro, "close"):
+                coro.close()
+            return None
+
+        def _attach():
+            if loop.is_closed() or self._storage_closed:
+                if hasattr(coro, "close"):
+                    coro.close()
+                return None
+            task = loop.create_task(coro)
+            self._post_delivery_tasks.add(task)
+
+            def _done(done_task):
+                self._post_delivery_tasks.discard(done_task)
+                if done_task.cancelled():
+                    return
+                try:
+                    done_task.result()
+                except Exception as exc:
+                    logger.warning(
+                        "[CompanionV2] 投递后回调异常 label=%s error_type=%s",
+                        label, type(exc).__name__,
+                    )
+
+            task.add_done_callback(_done)
+            return task
+
+        try:
+            current_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            current_loop = None
+        if current_loop is loop:
+            return _attach()
+        try:
+            handle = loop.call_soon_threadsafe(_attach)
+            return handle if handle is not None else self._POST_DELIVERY_SCHEDULED
+        except RuntimeError:
+            if hasattr(coro, "close"):
+                coro.close()
+        return None
+
+    def _extract_confirmed_background_delivery(self, delivery_id, *, check_freshness: bool = True):
+        """Extract immutable confirmed-delivery display metadata for host sync & continuity.
+
+        Enforces both ``/reset`` (``background_sequence`` + ``reset_at``) and live freshness
+        (``<= 2h``) guardrails so stale or pre-reset historical deliveries never leak into
+        active conversations or continuity buffers.
+        """
+        row = self.runtime.read_one(
+            "SELECT rowid AS _rowid, * FROM background_deliveries WHERE delivery_id = ?",
+            (delivery_id,),
+        )
+        if row is None or row["state"] != "delivered" or not row["delivered_at"]:
+            return None
+        owner = row["owner"]
+        if owner not in (CONTACT_GROUP, AGENDA_OWNER, PHONE_NOTICE_OWNER, "device.notice"):
+            return None
+        try:
+            request = DeliveryRequest.restore(row["request_json"])
+            delivered_at = datetime.fromisoformat(row["delivered_at"])
+            delivered_utc = normalize_utc(delivered_at, field="delivered_at")
+            now_utc = normalize_utc(self.now(), field="live delivery clock")
+        except (TypeError, ValueError, KeyError):
+            return None
+        if check_freshness and (now_utc - delivered_utc) > self._LIVE_DELIVERY_MAX_AGE:
+            return None
+        router = getattr(self.outbound, "private_account_router", None)
+        actual_context = router.actual_context(delivery_id) if router is not None else None
+        latest_reset_at = None
+        seen_scopes = []
+        for candidate_ctx in (request.context, actual_context):
+            scope = getattr(candidate_ctx, "scope", None)
+            if scope is None or scope in seen_scopes:
+                continue
+            seen_scopes.append(scope)
             try:
-                if self.semantics.reactions.mark_contact_sent(delivery_id):
-                    self.semantics.errors.pop("reaction_usage", None)
-            except Exception as exc:
-                self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
-        mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
-        if callable(mark_delivered):
+                saved_reset = reset_boundary(self.runtime, scope)
+            except TaskError:
+                return None
+            if saved_reset is not None:
+                if row["_rowid"] <= saved_reset["background_sequence"]:
+                    return None
+                try:
+                    reset_utc = normalize_utc(datetime.fromisoformat(saved_reset["reset_at"]), field="reset_at")
+                except (TypeError, ValueError, KeyError):
+                    return None
+                if delivered_utc <= reset_utc:
+                    return None
+                if latest_reset_at is None or saved_reset["reset_at"] > latest_reset_at:
+                    latest_reset_at = saved_reset["reset_at"]
+        owner_spec = self.outbound.owners.get(owner)
+        if owner_spec is None or owner_spec.history_read is None:
+            return None
+        read_result = owner_spec.history_read(request, delivered_at)
+        if not read_result.is_success:
+            return None
+        body = read_result.unwrap()
+        return {
+            "delivery_id": delivery_id,
+            "owner": owner,
+            "context": request.context,
+            "actual_context": actual_context or request.context,
+            "delivered_at": row["delivered_at"],
+            "observed_at": stamp(now_utc),
+            "reset_at": latest_reset_at,
+            "text": body.text,
+            "image_count": len(body.image_manifests),
+            "image_caption": getattr(body, "image_caption", "") or "",
+            "voice_speech": getattr(body, "voice_speech", "") or "",
+            "voice_delivery_mode": getattr(body, "voice_delivery_mode", "") or "",
+            "sequence": request.sequence + 1,
+            "part_count": request.part_count,
+        }
+
+    def _record_proactive_self_utterance(self, confirmed):
+        """Record confirmed background utterance into role-state self-utterance continuity."""
+        if not isinstance(confirmed, dict):
+            return ()
+        text = (confirmed.get("text") or "").strip()
+        if not text:
+            text = (confirmed.get("voice_speech") or "").strip()
+        if not text:
+            return ()
+        context = confirmed.get("actual_context") or confirmed.get("context")
+        if context is None:
+            return ()
+        from companion_v2.role_work.state import continuity
+        try:
+            delivered_at = datetime.fromisoformat(confirmed["delivered_at"])
+        except (TypeError, ValueError, KeyError):
+            delivered_at = self.now()
+        return continuity.record_self_utterance(
+            self.runtime,
+            context,
+            text,
+            at=delivered_at,
+            scope_kind=context.scope.kind.value,
+        )
+
+    def _record_reaction_sent(self, delivery_id) -> bool:
+        if self.semantics is None:
+            return True
+        try:
+            if self.semantics.reactions.mark_contact_sent(delivery_id):
+                self.semantics.errors.pop("reaction_usage", None)
+            return True
+        except Exception as exc:
+            self.semantics.errors["reaction_usage"] = getattr(exc, "code", type(exc).__name__)
+            return False
+
+    async def _run_live_delivery_post_hooks(self, delivery_id):
+        """Run off-loop post-delivery hooks (state stale, memory push, self-utterance, host sync)."""
+        if self._storage_closed:
+            return
+        try:
+            confirmed = await asyncio.to_thread(self._extract_confirmed_background_delivery, delivery_id)
+        except Exception as exc:
+            logger.debug("[CompanionV2] 主动投递元数据读取跳过 delivery=%s error_type=%s",
+                         delivery_id, type(exc).__name__)
+            return
+        if confirmed is None or self._storage_closed:
+            return
+        if confirmed["owner"] == CONTACT_GROUP:
+            mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
+            if callable(mark_delivered):
+                try:
+                    await asyncio.to_thread(mark_delivered, delivery_id)
+                except Exception as exc:
+                    logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
+                                 delivery_id, type(exc).__name__)
+            if not self._storage_closed:
+                try:
+                    await self.proactive.push_delivered_contact(delivery_id)
+                except Exception as exc:
+                    logger.warning("[CompanionV2] 主动投递记忆推送异常 delivery=%s error_type=%s",
+                                   delivery_id, type(exc).__name__)
+        if not self._storage_closed:
             try:
-                mark_delivered(delivery_id)
+                await asyncio.to_thread(self._record_proactive_self_utterance, confirmed)
             except Exception as exc:
-                logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
-                             delivery_id, type(exc).__name__)
+                logger.warning("[CompanionV2] 主动自述连续性写入失败 delivery=%s error_type=%s",
+                               delivery_id, type(exc).__name__)
+        callback = self.on_background_delivery_confirmed
+        if callable(callback):
+            try:
+                outcome_cb = callback(confirmed)
+                if asyncio.iscoroutine(outcome_cb):
+                    await outcome_cb
+            except Exception as exc:
+                logger.warning(
+                    "[CompanionV2] 主动投递宿主同步回调失败 delivery=%s error_type=%s",
+                    delivery_id, type(exc).__name__,
+                )
+
+    def _run_live_delivery_post_hooks_sync(self, delivery_id):
+        """Fallback live post-delivery hooks when invoked synchronously without a running event loop."""
+        if self._storage_closed:
+            return
+        try:
+            confirmed = self._extract_confirmed_background_delivery(delivery_id)
+        except Exception as exc:
+            logger.debug("[CompanionV2] 主动投递元数据读取跳过 delivery=%s error_type=%s",
+                         delivery_id, type(exc).__name__)
+            return
+        if confirmed is None:
+            return
+        if confirmed["owner"] == CONTACT_GROUP:
+            mark_delivered = getattr(self.state_maintenance, "mark_proactive_delivered", None)
+            if callable(mark_delivered):
+                try:
+                    mark_delivered(delivery_id)
+                except Exception as exc:
+                    logger.debug("[CompanionV2] 主动投递状态刷新回调跳过 delivery=%s error_type=%s",
+                                 delivery_id, type(exc).__name__)
+        try:
+            self._record_proactive_self_utterance(confirmed)
+        except Exception as exc:
+            logger.warning("[CompanionV2] 主动自述连续性写入失败 delivery=%s error_type=%s",
+                           delivery_id, type(exc).__name__)
+        callback = self.on_background_delivery_confirmed
+        if callable(callback):
+            try:
+                outcome_cb = callback(confirmed)
+                if asyncio.iscoroutine(outcome_cb):
+                    outcome_cb.close()
+            except Exception as exc:
+                logger.warning(
+                    "[CompanionV2] 主动投递宿主同步回调失败 delivery=%s error_type=%s",
+                    delivery_id, type(exc).__name__,
+                )
+
+    def _mark_contact_sent(self, delivery_id, *, live_delivery: bool = True):
+        with self._confirmed_in_receipt_tx_lock:
+            already_confirmed = delivery_id in self._confirmed_in_receipt_tx
+            if already_confirmed:
+                self._confirmed_in_receipt_tx.discard(delivery_id)
+        if not already_confirmed:
+            self.proactive.delivery_confirmed(delivery_id)
+        reaction_ok = self._record_reaction_sent(delivery_id)
+        if not live_delivery:
+            self.agenda_background.release_queue_pressure(at=self.now())
+            return reaction_ok
+        if self._spawn_post_delivery_task(
+            self._run_live_delivery_post_hooks(delivery_id),
+            label="live_delivery_post_hooks",
+        ) is None:
+            self._run_live_delivery_post_hooks_sync(delivery_id)
+        self.agenda_background.release_queue_pressure(at=self.now())
         self.notify()
+        return reaction_ok
 
     def _record_contact_delivery_receipt(self, request, receipt):
         if request.owner == CONTACT_GROUP:
             self.proactive.record_delivery_receipt(request, receipt)
+            if receipt.status == "delivered":
+                try:
+                    self.proactive.delivery_confirmed(receipt.part_id)
+                    with self._confirmed_in_receipt_tx_lock:
+                        if len(self._confirmed_in_receipt_tx) > 512:
+                            self._confirmed_in_receipt_tx.clear()
+                        self._confirmed_in_receipt_tx.add(receipt.part_id)
+                except Exception as error:
+                    logger.warning(
+                        "[CompanionV2] 主动投递事务内确认续排降级 delivery=%s error_type=%s",
+                        receipt.part_id, type(error).__name__,
+                    )
+        elif request.owner == AGENDA_OWNER and receipt.status in ("not_sent", "failed", "cancelled", "expired", "dead_letter"):
+            self.agenda_background.on_delivery_terminal_failure(
+                request, reason=receipt.failure_code or receipt.status, at=self.now(),
+            )
+
+    def _record_delivery_terminal_failure(self, request, reason):
+        if request.owner == AGENDA_OWNER:
+            self.agenda_background.on_delivery_terminal_failure(request, reason=reason, at=self.now())
+        elif request.owner == CONTACT_GROUP:
+            self.proactive.record_delivery_terminal_failure(request, reason=reason)
 
     def _checkpoint_wal_stores(self):
         """Checkpoint main runtime WAL and any attached split configuration store."""
@@ -965,7 +1387,16 @@ class CompanionApplication:
             logger.warning("[CompanionV2] SQLite WAL checkpoint failed error_type=%s", type(error).__name__)
 
     def _run_periodic_telemetry_retention(self):
-        """Archive cold telemetry, prune expired ephemeral metadata, and incrementally reclaim pages."""
+        """Archive cold telemetry, prune expired ephemeral metadata and terminal tasks, and incrementally reclaim pages."""
+        from companion_v2.execution.retention import (
+            DEFAULT_RETENTION_DAYS,
+            PERIODIC_HIGH_WATER_RATIO,
+            PERIODIC_LOW_WATER_RATIO,
+        )
+        from companion_v2.storage.history_archive import (
+            DEFAULT_HISTORY_ARCHIVE_DAYS,
+            archive_cold_history,
+        )
         from companion_v2.storage.telemetry_archive import (
             DEFAULT_TELEMETRY_TTL_DAYS,
             archive_cold_telemetry,
@@ -974,16 +1405,43 @@ class CompanionApplication:
         from companion_v2.storage.tuning_config import active_telemetry_ttl_days
 
         now_at = self.now()
+        from companion_v2.references.album_schedule import advance_album_schedules
+        try:
+            advance_album_schedules(self, now_at)
+        except Exception as error:
+            logger.warning("[CompanionV2] 定期检查相册副本失败 error_type=%s", type(error).__name__)
         ttl_days = active_telemetry_ttl_days(default=DEFAULT_TELEMETRY_TTL_DAYS)
+        task_retention_days = max(DEFAULT_RETENTION_DAYS, int(ttl_days))
         archive_stats = archive_cold_telemetry(self.runtime, ttl_days=ttl_days, now=now_at)
+        history_archive_stats = archive_cold_history(
+            self.runtime,
+            ttl_days=max(DEFAULT_HISTORY_ARCHIVE_DAYS, int(ttl_days)),
+            now=now_at,
+        )
         metadata_stats = prune_expired_runtime_metadata(self.runtime, ttl_days=ttl_days, now=now_at)
+        task_prune = self.tasks.prune_terminal_tasks(
+            retention_days=task_retention_days,
+            high_water_ratio=PERIODIC_HIGH_WATER_RATIO,
+            low_water_ratio=PERIODIC_LOW_WATER_RATIO,
+            now=now_at,
+        )
         freed_pages = 0
         did_work = (
             archive_stats.get("core_rows_archived", 0) > 0
+            or archive_stats.get("live_core_rows_slimmed", 0) > 0
             or archive_stats.get("laya_payloads_archived", 0) > 0
+            or history_archive_stats.get("total_archived", 0) > 0
             or metadata_stats.get("total_pruned", 0) > 0
+            or task_prune.tasks_deleted > 0
         )
-        if did_work:
+        has_freelist = False
+        if not did_work:
+            try:
+                row = self.runtime.read_one("PRAGMA freelist_count", ())
+                has_freelist = bool(row and int(row[0] or 0) > 0)
+            except Exception:
+                has_freelist = False
+        if did_work or has_freelist:
             inc_vacuum = getattr(self.runtime, "incremental_vacuum", None)
             if callable(inc_vacuum):
                 try:
@@ -993,19 +1451,25 @@ class CompanionApplication:
                         "[CompanionV2] 定时增量页回收跳过 error_type=%s",
                         type(error).__name__,
                     )
-            self._checkpoint_wal_stores()
+            if did_work or freed_pages > 0:
+                self._checkpoint_wal_stores()
+        if did_work or freed_pages > 0:
             logger.info(
-                "[CompanionV2] 定时冷遥测归档与元数据清理完成 core_archived=%d laya_archived=%d "
-                "metadata_pruned=%d freed_pages=%d ttl_days=%d",
+                "[CompanionV2] 定时冷遥测归档与历史清理完成 core_archived=%d live_slimmed=%d laya_archived=%d "
+                "metadata_pruned=%d tasks_pruned=%d task_child_rows=%d freed_pages=%d ttl_days=%d",
                 archive_stats.get("core_rows_archived", 0),
+                archive_stats.get("live_core_rows_slimmed", 0),
                 archive_stats.get("laya_payloads_archived", 0),
                 metadata_stats.get("total_pruned", 0),
+                task_prune.tasks_deleted,
+                task_prune.child_rows_deleted,
                 freed_pages,
                 ttl_days,
             )
         return {
             "archive": archive_stats,
             "metadata_prune": metadata_stats,
+            "task_prune": task_prune.as_dict(),
             "freed_pages": freed_pages,
         }
 
@@ -1021,19 +1485,125 @@ class CompanionApplication:
                 type(error).__name__,
             )
 
+    def _load_reconcile_watermark(self) -> dict[str, str]:
+        row = self.runtime.read_one(
+            "SELECT value FROM runtime_metadata WHERE key = ?",
+            (self._RECONCILE_WATERMARK_KEY,),
+        )
+        if row is None or not row["value"]:
+            return {}
+        try:
+            saved = json.loads(row["value"])
+        except (TypeError, ValueError):
+            return {}
+        if not isinstance(saved, dict):
+            return {}
+        return {
+            key: str(value)
+            for key, value in saved.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
+
+    def _save_reconcile_watermark(self, watermark: dict[str, str]) -> None:
+        with self.runtime.transaction() as connection:
+            connection.execute(
+                """INSERT INTO runtime_metadata(key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value""",
+                (self._RECONCILE_WATERMARK_KEY, json.dumps(watermark, ensure_ascii=False, sort_keys=True)),
+            )
+
+    def _query_reconcile_deliveries(self, *, cutoff: str, cursor_at: str, cursor_id: str):
+        return self.runtime.read_all(
+            """SELECT delivery_id, delivered_at FROM background_deliveries
+               WHERE owner = ? AND state = 'delivered'
+                 AND delivered_at IS NOT NULL AND delivered_at >= ?
+                 AND (delivered_at > ? OR (delivered_at = ? AND delivery_id > ?))
+               ORDER BY delivered_at ASC, delivery_id ASC LIMIT 32""",
+            (CONTACT_GROUP, cutoff, cursor_at, cursor_at, cursor_id),
+        )
+
     def _reconcile_contact_reactions(self):
-        last = ""
-        while True:
-            rows = self.runtime.read_all("""SELECT delivery_id FROM background_deliveries
-                WHERE owner = ? AND state = 'delivered' AND delivery_id > ?
-                ORDER BY delivery_id LIMIT 32""", (CONTACT_GROUP, last))
-            for row in rows:
-                self.proactive.delivery_confirmed(row["delivery_id"])
-                if self.semantics is not None:
-                    self._mark_contact_sent(row["delivery_id"])
-            if len(rows) < 32:
-                break
-            last = rows[-1]["delivery_id"]
+        """Idempotently reconcile recent (<=24h) delivery & reaction accounting on startup/attach.
+
+        Strictly uses ``live_delivery=False`` so restarts NEVER replay historical proactive
+        messages into native conversations, external memory push, or self-utterance continuity.
+        """
+        watermark = self._load_reconcile_watermark()
+        initial_watermark = dict(watermark)
+        cutoff = stamp(normalize_utc(self.now(), field="reconcile clock") - self._RECONCILE_CONTACT_WINDOW)
+
+        conf_at = watermark.get("confirmed_at", "")
+        conf_id = watermark.get("confirmed_id", "")
+        react_at = watermark.get("reactions_at", "")
+        react_id = watermark.get("reactions_id", "")
+
+        confirmed_scanned = 0
+        reactions_scanned = 0
+
+        if self.semantics is not None and (conf_at, conf_id) == (react_at, react_id):
+            cur_at, cur_id = conf_at, conf_id
+            reactions_ok = True
+            while True:
+                rows = self._query_reconcile_deliveries(cutoff=cutoff, cursor_at=cur_at, cursor_id=cur_id)
+                if not rows:
+                    break
+                for row in rows:
+                    delivery_id = row["delivery_id"]
+                    delivered_at = row["delivered_at"]
+                    confirmed_scanned += 1
+                    reactions_scanned += 1
+                    ok = self._mark_contact_sent(delivery_id, live_delivery=False)
+                    cur_at, cur_id = delivered_at, delivery_id
+                    watermark["confirmed_at"] = cur_at
+                    watermark["confirmed_id"] = cur_id
+                    if reactions_ok and ok:
+                        watermark["reactions_at"] = cur_at
+                        watermark["reactions_id"] = cur_id
+                    elif not ok:
+                        reactions_ok = False
+                if len(rows) < 32:
+                    break
+        else:
+            cur_at, cur_id = conf_at, conf_id
+            while True:
+                rows = self._query_reconcile_deliveries(cutoff=cutoff, cursor_at=cur_at, cursor_id=cur_id)
+                if not rows:
+                    break
+                for row in rows:
+                    confirmed_scanned += 1
+                    self.proactive.delivery_confirmed(row["delivery_id"])
+                    cur_at, cur_id = row["delivered_at"], row["delivery_id"]
+                    watermark["confirmed_at"] = cur_at
+                    watermark["confirmed_id"] = cur_id
+                if len(rows) < 32:
+                    break
+
+            if self.semantics is not None:
+                cur_at, cur_id = react_at, react_id
+                reactions_ok = True
+                while True:
+                    rows = self._query_reconcile_deliveries(cutoff=cutoff, cursor_at=cur_at, cursor_id=cur_id)
+                    if not rows:
+                        break
+                    for row in rows:
+                        reactions_scanned += 1
+                        ok = self._record_reaction_sent(row["delivery_id"])
+                        cur_at, cur_id = row["delivered_at"], row["delivery_id"]
+                        if reactions_ok and ok:
+                            watermark["reactions_at"] = cur_at
+                            watermark["reactions_id"] = cur_id
+                        elif not ok:
+                            reactions_ok = False
+                    if len(rows) < 32:
+                        break
+
+        if watermark != initial_watermark:
+            self._save_reconcile_watermark(watermark)
+        self._last_reconcile_contact_stats = {
+            "confirmed_scanned": confirmed_scanned,
+            "reactions_scanned": reactions_scanned,
+        }
+        return self._last_reconcile_contact_stats
 
     def notify(self):
         """Wake the owning loop after a committed change, including worker writes."""
@@ -1078,7 +1648,30 @@ class CompanionApplication:
                 self.role_attention.finish(lease)
         if result.result_ref:
             self._mark_reaction_sent(result.result_ref)
+        if result.status == "succeeded" and run.task.spec.context.scope.kind is ScopeKind.PRIVATE:
+            await self._consume_private_rest_backlog_after_reply(run.task.spec.context)
         return result
+
+    async def _consume_private_rest_backlog_after_reply(self, context):
+        """Clear any wake backlog once a real-time private reply is delivered while awake."""
+        if self._storage_closed or context is None or context.scope.kind is not ScopeKind.PRIVATE:
+            return
+
+        def _consume_sync():
+            from companion_v2.role_work.life import rest_gate
+
+            now = self.now()
+            if rest_gate.active_sleep_execution(self.runtime, context, now=now)["resting"]:
+                return ()
+            return rest_gate.consume(self.runtime, context, now=now, force=True)
+
+        try:
+            await asyncio.to_thread(_consume_sync)
+        except Exception as exc:
+            logger.warning(
+                "[CompanionV2] 私聊回复后清算睡眠积压失败 error_type=%s",
+                type(exc).__name__,
+            )
 
     async def _run_in_thread(self, fn, *args, **kwargs):
         """Run blocking maintenance off-loop while tracking the worker thread for safe shutdown."""
@@ -1291,45 +1884,156 @@ class CompanionApplication:
         except Exception as error:
             logger.warning("[CompanionV2] 模型过期预留回收失败 error_type=%s", type(error).__name__)
 
-    async def _drive(self):
-        try:
-            loop = asyncio.get_running_loop()
-            self._next_contact_delivery_check = 0.0
-            self._maintenance = self._maintenance_rotation(loop)
-            next_contact_schedule_check = 0.0
-            next_wal_checkpoint = loop.time()
-            next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
-            next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
-            while self.state == "running":
-                self._wake.clear()
-                require(self.tasks.check_generation())
-                for task_id, (work, worker) in tuple(self._workers.items()):
-                    if worker.done():
-                        del self._workers[task_id]
-                        if not worker.cancelled():
-                            self.flow.completed(work.batch_id, worker.result())
-                excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                available = self.worker_limit - len(self._workers)
-                if available > 0:
-                    def slots_for(work):
-                        batch = self.messages.batch(work.batch_id)
-                        saved = json.loads(batch["contributions_json"]).get("reply_settings", {})
-                        values = saved.get("settings", {})
-                        return 2 if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
-                            and values.get("streaming_mode", "buffered") == "incremental"
-                            and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2) else 1
+    def _admit_foreground_work(self, active, limit):
+        def slots_for(work):
+            batch = self.messages.batch(work.batch_id)
+            values = json.loads(batch["contributions_json"]).get("reply_settings", {}).get("settings", {})
+            if (batch["generation_task_id"] == work.task_id and values.get("enabled", False)
+                    and values.get("streaming_mode", "buffered") == "incremental"
+                    and values.get("streaming", False) and self.tasks.limits.foreground_slots >= 2):
+                return 2
+            return 1
 
-                    used = sum(slots_for(work) for work, _ in self._workers.values())
-                    for work in require(self.flow.advance(limit=available, excluded=excluded)):
-                        slots = slots_for(work)
-                        if used + slots > self.tasks.limits.foreground_slots:
-                            self.flow.defer(work.batch_id)
-                            continue
-                        used += slots
-                        worker = asyncio.create_task(self.runner.run(work.context, work.task_id),
-                                                     name="companion:flow:" + work.batch_id)
-                        self._workers[work.task_id] = (work, worker)
-                        worker.add_done_callback(lambda done: self.notify())
+        used = sum(slots_for(work) for work in active)
+        admitted = []
+        for work in require(self.flow.advance(limit=limit, excluded=tuple(work.batch_id for work in active))):
+            slots = slots_for(work)
+            if used + slots > self.tasks.limits.foreground_slots:
+                self.flow.defer(work.batch_id)
+                continue
+            used += slots
+            admitted.append(work)
+        return admitted
+
+    async def _advance_foreground(self):
+        require(await self._run_in_thread(self.tasks.check_generation))
+        failed_foreground = []
+        reaped = reap_done_workers(
+            self._workers,
+            extract=lambda pair: pair[1],
+            on_error=lambda _task_id, pair, exc: failed_foreground.append(
+                (pair[0], getattr(exc, "code", None) or "foreground_worker_failed")
+            ),
+            log=logger,
+            label="foreground_worker",
+        )
+        for _task_id, (work, _worker), result in reaped:
+            await self._run_in_thread(self.flow.completed, work.batch_id, result)
+        for work, code in failed_foreground:
+            await self._run_in_thread(
+                self.flow.completed,
+                work.batch_id,
+                Outcome.failed(code, "foreground worker raised an unexpected exception"),
+            )
+        available = self.worker_limit - len(self._workers)
+        if available > 0:
+            active = tuple(work for work, _ in self._workers.values())
+            for work in await self._run_in_thread(self._admit_foreground_work, active, available):
+                worker = asyncio.create_task(self.runner.run(work.context, work.task_id),
+                                             name="companion:flow:" + work.batch_id)
+                self._workers[work.task_id] = (work, worker)
+                worker.add_done_callback(lambda done: self.notify())
+
+    def _next_drive_wake(self, excluded, *, check_flow):
+        candidates = (
+            self.flow.next_wake(excluded=excluded) if check_flow else None,
+            self.memory_schedule.next_wake(),
+            self.journal_schedule.next_wake(),
+        )
+        return min((deadline for deadline in candidates if deadline is not None), default=None)
+
+    def _next_drive_wait(self, *, maintenance, deadline, now, overflow_streak: int, spin_streak: int):
+        """Compute ``(timeout_seconds, next_overflow_streak, next_spin_streak, force_cooperative_yield)``.
+
+        A slice that overflowed ``TICK_BUDGET_SECONDS`` or deferred on a transient
+        SQLite lock never falls into a 0 ms busy-spin loop: it returns a bounded
+        positive backoff so the shared asyncio loop can serve WebUI/HTTP I/O
+        while still waking immediately on foreground ``self.notify()``.
+        """
+        sqlite_deferred = any(
+            isinstance(value, dict) and value.get("deferred") == "sqlite_operational_error"
+            for value in maintenance.results.values()
+        )
+        has_more_pages = any(
+            bool(value) for name, value in maintenance.results.items()
+            if name.startswith(self.BACKGROUND_UNIT_PREFIX)
+        )
+        raw_deadline = max(0.0, (deadline - now).total_seconds()) if deadline is not None else None
+        deadline_due = raw_deadline is not None and raw_deadline <= 0.0
+
+        max_yield = max(0.005, float(self.MAINTENANCE_OVERFLOW_YIELD_MAX_SECONDS))
+        if not maintenance.completed:
+            next_overflow = overflow_streak + 1
+            base = (
+                float(self.SQLITE_DEFERRED_YIELD_SECONDS)
+                if sqlite_deferred
+                else float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)
+            )
+            yield_seconds = min(max_yield, max(0.005, base) * (2 ** min(next_overflow - 1, 4)))
+            return yield_seconds, next_overflow, 0, next_overflow >= 3
+
+        if has_more_pages or deadline_due:
+            next_spin = spin_streak + 1
+            if next_spin <= int(self.IMMEDIATE_SPIN_BURST_LIMIT):
+                return 0.0, 0, next_spin, False
+            base_spin = max(0.005, float(self.COOPERATIVE_SPIN_YIELD_SECONDS))
+            yield_seconds = min(
+                max_yield,
+                base_spin * (2 ** min(next_spin - int(self.IMMEDIATE_SPIN_BURST_LIMIT) - 1, 4)),
+            )
+            return yield_seconds, 0, next_spin, next_spin >= int(self.IMMEDIATE_SPIN_BURST_LIMIT) + 3
+
+        idle_cap = max(0.05, float(self.IDLE_TICK_INTERVAL_SECONDS))
+        wait_seconds = min(raw_deadline, idle_cap) if raw_deadline is not None else idle_cap
+        return wait_seconds, 0, 0, False
+
+    async def _drive(self):
+        loop = asyncio.get_running_loop()
+        restarts = []
+        while self.state == "running":
+            try:
+                if restarts:
+                    require(await self._run_in_thread(self.tasks.check_generation))
+                await self._drive_once()
+                return
+            except Exception as error:
+                if self.state != "running":
+                    return
+                now = loop.time()
+                restarts = [at for at in restarts if now - at < self.DRIVER_RESTART_WINDOW_SECONDS]
+                fenced = is_supervisor_fencing_error(error)
+                if fenced or len(restarts) >= len(self.DRIVER_RESTART_DELAYS_SECONDS):
+                    self._fault_driver(error, reason="fenced" if fenced else "retry_exhausted")
+                    if not fenced and self.on_driver_fault is not None:
+                        try:
+                            await asyncio.wait_for(self.on_driver_fault(self.failure_detail), timeout=8.0)
+                        except Exception as notice_error:
+                            logger.warning("[CompanionV2] 宿主故障通知未确认 error_type=%s",
+                                           type(notice_error).__name__)
+                    return
+                delay = self.DRIVER_RESTART_DELAYS_SECONDS[len(restarts)]
+                restarts.append(now)
+                self._driver_retrying = True
+                logger.warning(
+                    "[CompanionV2] 后台循环异常，准备恢复 error_type=%s attempt=%d retry_seconds=%.1f",
+                    type(error).__name__, len(restarts), delay,
+                )
+                await asyncio.sleep(delay)
+
+    async def _drive_once(self):
+        loop = asyncio.get_running_loop()
+        if self._maintenance is None:
+            self._maintenance = self._maintenance_rotation(loop)
+        next_contact_schedule_check = 0.0
+        next_wal_checkpoint = loop.time()
+        next_telemetry_retention = loop.time() + self.TELEMETRY_RETENTION_INITIAL_DELAY_SECONDS
+        next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
+        overflow_streak = 0
+        spin_streak = 0
+        while self.state == "running":
+            self._wake.clear()
+            try:
+                await self._advance_foreground()
                 # Receipt notifications first release completed delivery workers
                 # and admit due parts. Planners run below, after send work starts.
                 # The whole maintenance rotation is one bounded slice: the units and
@@ -1340,20 +2044,11 @@ class CompanionApplication:
                 # would refresh that state was deferred.
                 maintenance = await self._maintenance.advance()
                 excluded = tuple(work.batch_id for work, _ in self._workers.values())
-                deadline = self.flow.next_wake(excluded=excluded) if len(self._workers) < self.worker_limit else None
-                memory_deadline = self.memory_schedule.next_wake()
-                if memory_deadline is not None:
-                    deadline = min(deadline, memory_deadline) if deadline else memory_deadline
-                journal_deadline = self.journal_schedule.next_wake()
-                if journal_deadline is not None:
-                    deadline = min(deadline, journal_deadline) if deadline else journal_deadline
-                # A slice that ran out of budget has work ready right now, and so has
-                # a background unit that reported more pages; both mean "do not sleep".
-                more_background = not maintenance.completed or any(
-                    bool(value) for name, value in maintenance.results.items()
-                    if name.startswith(self.BACKGROUND_UNIT_PREFIX))
+                deadline = await self._run_in_thread(
+                    self._next_drive_wake, excluded, check_flow=len(self._workers) < self.worker_limit,
+                )
                 await asyncio.sleep(0)
-                if loop.time() >= next_contact_schedule_check:
+                if loop.time() >= next_contact_schedule_check or self.contact_schedule.consume_urgent_reminder():
                     await self.contact_schedule.advance_async()
                     next_contact_schedule_check = loop.time() + self.CONTACT_SCHEDULE_INTERVAL_SECONDS
                 await asyncio.sleep(0)
@@ -1387,50 +2082,67 @@ class CompanionApplication:
                     # controller simply leaves reclamation to the next startup.
                     await self._reclaim_expired_reservations()
                     next_budget_reclaim = loop.time() + self.BUDGET_RECLAIM_INTERVAL_SECONDS
-                delivery_deadline = self.background.next_wake()
+                delivery_deadline = await self._run_in_thread(self.background.next_wake)
                 if delivery_deadline is not None:
                     deadline = min(deadline, delivery_deadline) if deadline else delivery_deadline
-                timeout = max(0, (deadline - self.now()).total_seconds()) if deadline else None
-                timeout = 0 if more_background else min(timeout, 1.0) if timeout is not None else 1.0
+                now = self.now()
+                timeout, overflow_streak, spin_streak, force_yield = self._next_drive_wait(
+                    maintenance=maintenance,
+                    deadline=deadline,
+                    now=now,
+                    overflow_streak=overflow_streak,
+                    spin_streak=spin_streak,
+                )
+                if self._driver_retrying:
+                    self._driver_recoveries = (*self._recent_driver_recoveries(now), now)
+                    self._driver_retrying = False
                 if timeout == 0:
-                    await asyncio.sleep(0)  # Bounded pages yield to intake, cancellation and other routes.
+                    await asyncio.sleep(0)  # Bounded burst pages yield to intake, cancellation and other routes.
+                    continue
+                if force_yield and self._wake.is_set():
+                    # Even if workers keep calling notify() during sustained budget
+                    # overflow, yield a real timer slice so HTTP/WebUI handlers run.
+                    await asyncio.sleep(min(timeout, float(self.MAINTENANCE_OVERFLOW_YIELD_MIN_SECONDS)))
                     continue
                 try:
                     await asyncio.wait_for(self._wake.wait(), timeout=timeout)
                 except asyncio.TimeoutError:
                     pass
-        except asyncio.CancelledError:
-            raise
-        except Exception as error:
-            self.state = "faulted"
-            self._record_failure(error, "host_dispatch_failed")
-            # A failed coordinator closes intake and fences its live wrappers. It never retries effects.
-            for _, worker in self._workers.values():
-                worker.cancel()
-            self.journal_schedule.cancel_running()
-            self.memory_schedule.cancel_running()
-            self.journal_triggers.cancel_running()
-            self.life_runtime.cancel_running()
-            self.state_maintenance.cancel_running()
-            self.calendar_planning.cancel_running()
-            self.daily_outfit.cancel_running()
-            self.qzone_life_images.cancel_running()
-            self.growth_progress.cancel_running()
-            self.self_review.cancel_running()
-            self.expression_style.cancel_running()
-            self.image_review_service.cancel_running()
-            self.screen_interpretation.cancel_running()
-            self.screen_peek.cancel_running()
-            self.phone_actions.cancel_running()
-            self.memory.activity.close()
-            if self.memory.game is not None:
-                self.memory.game.close()
-            if self.presence is not None:
-                self.presence.cancel_running()
-            self.background.cancel()
-            self.proactive.cancel_running()
-            self.contact_schedule.cancel_running()
-            self.provider_registry.close()
+            except StorageReaderBusyError:
+                await asyncio.sleep(0.25)
+
+    def _fault_driver(self, error, *, reason):
+        self._driver_failure_reason = reason
+        self.state = "faulted"
+        self._record_failure(error, "host_dispatch_failed")
+        # A failed coordinator closes intake and fences its live wrappers. It never retries effects.
+        for _, worker in self._workers.values():
+            worker.cancel()
+        self.journal_schedule.cancel_running()
+        self.memory_schedule.cancel_running()
+        self.journal_triggers.cancel_running()
+        self.life_runtime.cancel_running()
+        self.state_maintenance.cancel_running()
+        self.calendar_planning.cancel_running()
+        self.daily_outfit.cancel_running()
+        self.qzone_life_images.cancel_running()
+        self.work_covers.cancel_running()
+        self.growth_progress.cancel_running()
+        self.self_review.cancel_running()
+        self.expression_style.cancel_running()
+        self.image_review_service.cancel_running()
+        self.screen_interpretation.cancel_running()
+        self.screen_peek.cancel_running()
+        self.phone_actions.cancel_running()
+        self.memory.activity.close()
+        if self.memory.game is not None:
+            self.memory.game.close()
+        if self.presence is not None:
+            self.presence.cancel_running()
+        self.background.cancel()
+        self.proactive.cancel_running()
+        self.contact_schedule.cancel_running()
+        self.provider_registry.close()
 
     @property
     def active_handles(self):
@@ -1438,6 +2150,7 @@ class CompanionApplication:
                 + self.role_reader.active_handles + self.life_runtime.active_handles
                 + self.state_maintenance.active_handles + self.calendar_planning.active_handles + self.daily_outfit.active_handles
                 + self.qzone_life_images.active_handles
+                + self.work_covers.active_handles
                 + self.growth_progress.active_handles
                 + self.self_review.active_handles
                 + self.expression_style.active_handles
@@ -1488,6 +2201,12 @@ class CompanionApplication:
             await self.runner.close()
             if self.poke_context_tasks:
                 await asyncio.wait(tuple(self.poke_context_tasks), timeout=1.0)
+            if self._post_delivery_tasks:
+                _, pending_post = await asyncio.wait(tuple(self._post_delivery_tasks), timeout=1.0)
+                for post_task in pending_post:
+                    post_task.cancel()
+                if pending_post:
+                    await asyncio.wait(pending_post, timeout=0.25)
             await self.poke_reply_model.close()
             await self.authoring.close()
             await self.background.close(grace_seconds=grace_seconds)
@@ -1496,6 +2215,7 @@ class CompanionApplication:
             await self.calendar_planning.close()
             await self.daily_outfit.close()
             await self.qzone_life_images.close()
+            await self.work_covers.close()
             await self.growth_progress.close()
             await self.self_review.close()
             await self.expression_style.close()
@@ -1520,6 +2240,8 @@ class CompanionApplication:
             await self.memory_reflection.close()
             await self.proactive.close()
             await self.contact_schedule.close()
+            if getattr(self, "foreground_prefix_cache", None) is not None:
+                await self.foreground_prefix_cache.close()
             if self._image_migration_task is not None and not self._image_migration_task.done():
                 self._image_migration_task.cancel()
                 await asyncio.gather(self._image_migration_task, return_exceptions=True)
@@ -1528,14 +2250,15 @@ class CompanionApplication:
                 await self.external.close()
             for task_id, (_, worker) in tuple(self._workers.items()):
                 if worker.done():
+                    self._workers.pop(task_id, None)
                     if not worker.cancelled():
                         worker.exception()
-                    del self._workers[task_id]
             handles = self.active_handles
             if not handles and not self._workers and not self.background.pending:
                 self.state = "stopped"
                 if self.owns_runtime:
-                    self.runtime.close()
+                    # Draining readers can take seconds; never do it on the loop.
+                    await asyncio.to_thread(self.runtime.close)
                     self._storage_closed = True
                 # An externally owned runtime keeps both stores for stopped views.
             return ShutdownReport(self.state, handles, self._storage_closed)

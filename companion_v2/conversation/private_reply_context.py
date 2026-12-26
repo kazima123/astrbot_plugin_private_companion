@@ -1,13 +1,21 @@
 """Actual private-message timing for interpreting queued conversational follow-ups."""
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+import hashlib
 import logging
 import re
 
 from companion_v2.execution.models import require, stamp
 from companion_v2.foundation.refs import ScopeKind
 
+from .context_budgets import (
+    HARD_CAP_PRIVATE_REPLY_AFTER_CHARS,
+    HARD_CAP_PRIVATE_REPLY_AFTER_TURNS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS,
+    HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS,
+    clamp_budget,
+)
 from .native_history import dialogue
 from .turn_dedup import INTRA_TURN_DUPLICATE_MIN_CHARS, collapse_turn_assistant_items
 
@@ -15,33 +23,50 @@ from .turn_dedup import INTRA_TURN_DUPLICATE_MIN_CHARS, collapse_turn_assistant_
 logger = logging.getLogger(__name__)
 
 INSTRUCTION = (
-    "private_reply_context 按真实输入时间、原生发送回调与主动消息投递回执整理私聊时序，记录有界，不证明对方已读。"
-    "turn_id 是本次请求内的短引用，同一值才表示同一轮；text_in_host_history 表示正文已在宿主历史中，"
-    "text_in_current_prompt 表示正文就是本轮原话，省略重复正文不代表消息未发送。"
-    "理解本轮短话时，先看 before_input 中在最早一条合并输入到达前已发出的内容；同一 turn_id 的多个气泡属于同一次回复。"
-    "有 sent_ref 的助手气泡来自主动消息投递回执，part.sequence 是该次主动联系内的气泡顺序。"
-    "背景对应条目标有 text_in_private_reply_context 时，可按 ref 和 part.sequence 找到时序里的原话。"
-    "时序未列出的主动消息或提醒也可在 companion_background 的「本窗口已发送的主动消息与提醒」中核对。"
-    "last_sent_reply_turn_id 只是最近已发送内容的时间锚点，具体承接对象仍结合原话、明确引用、否定和话题判断。"
-    "after_input 中的消息是在本轮输入之后才发出的，不能把用户较早的应声或确认解释成对这些后来内容的回答。"
-    "若 current_inputs 含多条合并输入，按各条 received_at 分别还原时序；前后列表以首条划界，"
-    "两条输入之间发出的消息会出现在 after_input，可供后一条承接；不能用首条的时界代替各条输入的到达时间。"
-    "宿主历史可能按处理顺序摆放完整回复，其中尚未发出的句子也不能假定用户已经看到。"
-    "连续的应声、确认或补充可以都在衔接同一次较早的回复，保留那次请求的对象和进度，不逐条另起一件事。"
-    "后来已发送的内容可用于了解处理进展、避免重复承诺或执行，不能反过来改写用户原意；"
-    "用户明确转向、撤回、纠正或另指一条消息时按其本意接续，不把所有短话都当成同意。"
-    "标有 repeat_suppressed 的助手条目表示该轮与较早助手回复高度重复，已省略重复正文以避免复读；"
-    "请直接推进当前话题，不要照抄或复述此前已说过的大段内容。"
+    "以下私聊时间线按消息先后顺序整理了刚发生过的来回（包含刚刚发出的回复与主动消息），仅作语境参考，不代表对方已读。"
+    "理解对方发来的简短应声、确认或补充时，优先承接对方开口之前你刚发出的那几句；同一次发出的多条连续气泡按同一回合理解。"
+    "若本轮合并了对方连发的多条消息，按各自到达先后自然串联回应；在对方开口之后才陆续发出去的句子，不要把对方更早的应声误解成对后来内容的答复。"
+    "若对话记录里省略了已出现在主历史或本轮原文中的重复文本，只是为了精简，并非没发出去；未列出的近期主动消息或提醒也可结合背景自然衔接。"
+    "对方连续的应声或补充通常仍在接着同一件事说，顺着原话题和进度往下接即可；若对方明确换题、纠正、否定或另指某句，就按最新意思走。"
+    "标有 repeat_suppressed 的条目表示与你先前回复高度重复已自动略去，请直接推进当前话题，不要再重复刚才说过的大段话。"
 )
-BEFORE_TURNS = 24
-AFTER_TURNS = 12
+BEFORE_TURNS = HARD_CAP_PRIVATE_REPLY_BEFORE_TURNS
+AFTER_TURNS = HARD_CAP_PRIVATE_REPLY_AFTER_TURNS
+BEFORE_CHARS = HARD_CAP_PRIVATE_REPLY_BEFORE_CHARS
+AFTER_CHARS = HARD_CAP_PRIVATE_REPLY_AFTER_CHARS
 # SegmentationPolicy accepts at most 64 bubbles in one reply turn.
 MAX_BUBBLES_PER_TURN = 64
 # Read-side repetition guard thresholds (sources are never mutated or deduplicated).
 REPEAT_SUPPRESS_MIN_CHARS = 24
 REPEAT_SUPPRESS_SIMILARITY = 0.85
+# Conservative 64-bit SimHash Hamming threshold for >= 0.85 near-duplicates (0% false negatives).
+_SIMHASH_MAX_HAMMING = 24
+_LOGICAL_TURN_INITIAL_MULTIPLIER = 4
+_LOGICAL_TURN_MIN_PAGE = 32
 _WHITESPACE_RE = re.compile(r"\s+")
 _TRAILING_PUNCT_CHARS = "。！？!?…~～、，,.;；:： "
+
+
+def _simhash64(text: str) -> int:
+    """Compute a fast 64-bit character-shingle SimHash in O(len(text))."""
+    if not text:
+        return 0
+    weights = [0] * 64
+    step = 2 if len(text) >= 2 else 1
+    end = max(1, len(text) - step + 1)
+    for idx in range(end):
+        shingle = text[idx: idx + step]
+        h = int.from_bytes(hashlib.blake2b(shingle.encode("utf-8"), digest_size=8).digest(), "little")
+        for bit in range(64):
+            if (h >> bit) & 1:
+                weights[bit] += 1
+            else:
+                weights[bit] -= 1
+    result = 0
+    for bit, weight in enumerate(weights):
+        if weight > 0:
+            result |= 1 << bit
+    return result
 
 
 def _normalize_repeat_text(text):
@@ -50,7 +75,7 @@ def _normalize_repeat_text(text):
     return _WHITESPACE_RE.sub("", text).strip(_TRAILING_PUNCT_CHARS)
 
 
-def _is_substantial_repeat(first, second):
+def _is_substantial_repeat(first, second, *, first_hash: int | None = None, second_hash: int | None = None):
     if len(first) < REPEAT_SUPPRESS_MIN_CHARS or len(second) < REPEAT_SUPPRESS_MIN_CHARS:
         return False
     if first == second:
@@ -58,6 +83,9 @@ def _is_substantial_repeat(first, second):
     shorter, longer = (len(first), len(second)) if len(first) <= len(second) else (len(second), len(first))
     if shorter / longer < REPEAT_SUPPRESS_SIMILARITY:
         return False
+    if first_hash is not None and second_hash is not None:
+        if (first_hash ^ second_hash).bit_count() > _SIMHASH_MAX_HAMMING:
+            return False
     return SequenceMatcher(None, first, second).ratio() >= REPEAT_SUPPRESS_SIMILARITY
 
 
@@ -90,7 +118,7 @@ def _suppress_repeated_assistant_turns(entries):
     and ``turn_id`` so timeline anchors stay intact and positive-feedback loops
     are broken.
     """
-    seen = []
+    seen: list[tuple[str, int]] = []
     suppressed = 0
     for entry in entries:
         if entry.get("speaker") != "assistant" or "sent_ref" in entry:
@@ -99,13 +127,50 @@ def _suppress_repeated_assistant_turns(entries):
         normalized = _normalize_repeat_text(text)
         if len(normalized) < REPEAT_SUPPRESS_MIN_CHARS:
             continue
-        if any(_is_substantial_repeat(previous, normalized) for previous in seen):
+        cur_hash = _simhash64(normalized)
+        if any(_is_substantial_repeat(prev_text, normalized, first_hash=prev_hash, second_hash=cur_hash)
+               for prev_text, prev_hash in seen):
             entry.pop("text", None)
             entry["repeat_suppressed"] = True
             suppressed += 1
         else:
-            seen.append(normalized)
+            seen.append((normalized, cur_hash))
     return suppressed
+
+
+def _distinct_logical_turn_count(items) -> int:
+    seen = 0
+    last_key = None
+    for idx, item in enumerate(items):
+        turn_id = item.get("turn_id") if isinstance(item, dict) else None
+        speaker = item.get("speaker") if isinstance(item, dict) else None
+        key = (speaker, turn_id) if turn_id else ("row", idx)
+        if key != last_key:
+            seen += 1
+            last_key = key
+    return seen
+
+
+def _fetch_logical_turn_window(messages, context, now, *, start=None, end=None, turn_limit: int, max_chars: int):
+    """Fetch dialogue via an adaptive logical-turn window instead of overfetching ``turn_limit * 64`` rows."""
+    if turn_limit <= 0:
+        return ()
+    hard_cap = turn_limit * MAX_BUBBLES_PER_TURN
+    initial_limit = min(hard_cap, max(turn_limit * _LOGICAL_TURN_INITIAL_MULTIPLIER, _LOGICAL_TURN_MIN_PAGE))
+    first_page = tuple(dialogue(
+        messages, context, now, start=start, end=end,
+        limit=initial_limit, max_chars=max_chars, include_turns=True,
+    ))
+    if len(first_page) < initial_limit or _distinct_logical_turn_count(first_page) >= turn_limit:
+        return first_page
+    if initial_limit >= hard_cap:
+        return first_page
+    # Only widen when a multi-bubble burst actually filled the initial page without reaching turn_limit.
+    widened_limit = min(hard_cap, initial_limit * 4)
+    return tuple(dialogue(
+        messages, context, now, start=start, end=end,
+        limit=widened_limit, max_chars=max_chars, include_turns=True,
+    ))
 
 
 def _moment(value):
@@ -136,12 +201,15 @@ def merged_input_sequence(entries):
 
 def capture_private_reply_context(messages, context, native_input, *, at, merged_inputs=(),
                                   confirmed_contacts=(), before_turns=BEFORE_TURNS,
-                                  after_turns=AFTER_TURNS):
+                                  after_turns=AFTER_TURNS, before_chars=BEFORE_CHARS,
+                                  after_chars=AFTER_CHARS):
     """Merge authorized delivery material with input observations and native send callbacks."""
     if getattr(getattr(context, "scope", None), "kind", None) is not ScopeKind.PRIVATE:
         return None
-    before_limit = max(0, min(BEFORE_TURNS, int(before_turns)))
-    after_limit = max(0, min(AFTER_TURNS, int(after_turns)))
+    before_chars = clamp_budget(before_chars, hard_cap=BEFORE_CHARS, default=BEFORE_CHARS)
+    after_chars = clamp_budget(after_chars, hard_cap=AFTER_CHARS, default=AFTER_CHARS)
+    before_limit = clamp_budget(before_turns, hard_cap=BEFORE_TURNS, default=BEFORE_TURNS) if before_chars else 0
+    after_limit = clamp_budget(after_turns, hard_cap=AFTER_TURNS, default=AFTER_TURNS) if after_chars else 0
     if before_limit == 0 and after_limit == 0:
         return None
     received = _moment(getattr(native_input, "at", None))
@@ -161,24 +229,39 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             inputs = [{"text": native_input.text, "received_at": stamp(received)}]
         else:
             received = _moment(inputs[0]["received_at"])
-    earlier = (dialogue(messages, context, now, end=stamp(received),
-                        limit=before_limit * MAX_BUBBLES_PER_TURN, max_chars=3600,
-                        include_turns=True)
+    earlier = (_fetch_logical_turn_window(messages, context, now, end=stamp(received),
+                                          turn_limit=before_limit, max_chars=before_chars)
                if before_limit > 0 else ())
-    later = (dialogue(messages, context, now, start=stamp(received), end=stamp(now),
-                      limit=after_limit * MAX_BUBBLES_PER_TURN, max_chars=1800,
-                      include_turns=True)
+    later = (_fetch_logical_turn_window(messages, context, now, start=stamp(received), end=stamp(now),
+                                        turn_limit=after_limit, max_chars=after_chars)
              if after_limit > 0 else ())
 
     sent_before, sent_after = [], []
     for contact in confirmed_contacts:
         sent_at = _moment(contact["delivered_at"])
-        if sent_at is None or sent_at > now or not contact["text"].strip():
+        raw_text = contact.get("text") if isinstance(contact.get("text"), str) else ""
+        image_count = contact.get("image_count")
+        has_image = type(image_count) is int and image_count > 0
+        rendered_text = raw_text.strip()
+        if has_image:
+            marker = "[图片]" if image_count == 1 else f"[{image_count}张图片]"
+            if not rendered_text:
+                rendered_text = marker
+            elif marker not in rendered_text:
+                rendered_text = f"{rendered_text}\n{marker}"
+        if sent_at is None or sent_at > now or not rendered_text:
             continue
         ref = contact["ref"]
-        entry = {"speaker": "assistant", "text": contact["text"], "at": stamp(sent_at),
+        entry = {"speaker": "assistant", "text": rendered_text, "at": stamp(sent_at),
                  "turn_id": "contact:" + ref, "sent_ref": ref, "part": contact["part"]}
-        (sent_before if sent_at <= received else sent_after).append(entry)
+        if has_image:
+            entry["image_count"] = image_count
+        same_truncated_second = (
+            received.microsecond == 0
+            and sent_at > received
+            and (sent_at - received) < timedelta(seconds=1)
+        )
+        (sent_before if sent_at <= received or same_truncated_second else sent_after).append(entry)
     if sent_before:
         earlier = sorted((*earlier, *sent_before), key=lambda item: item["at"])
     if sent_after:
@@ -193,7 +276,12 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
                 previous_speaker = None
                 continue
             moment = _moment(item["at"])
-            if moment is None or (moment > received) != after_input:
+            is_after = moment is not None and moment > received and not (
+                "sent_ref" in item
+                and received.microsecond == 0
+                and (moment - received) < timedelta(seconds=1)
+            )
+            if moment is None or is_after != after_input:
                 previous_speaker = None
                 continue
             if after_input and item["speaker"] != "assistant":
@@ -202,6 +290,8 @@ def capture_private_reply_context(messages, context, native_input, *, at, merged
             entry = {name: item[name] for name in ("speaker", "text", "at", "turn_id")}
             if "sent_ref" in item:
                 entry.update(sent_ref=item["sent_ref"], part=item["part"])
+                if "image_count" in item:
+                    entry["image_count"] = item["image_count"]
                 result.append(entry)
                 turn_bubbles.append(None)
             elif (entry["speaker"] == previous_speaker == "assistant" and entry["turn_id"]
