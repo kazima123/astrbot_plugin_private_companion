@@ -237,18 +237,29 @@ async def push_memory(port, record: MemoryPushRecord) -> str | None:
     return result if isinstance(result, str) and result else None
 
 
+def push_bot_identity_metadata(scope) -> tuple[str, list[tuple[str, str]]]:
+    """Build non-conflicting owner/bot/v2_derived/platform_instance metadata pairs from a ScopeRef."""
+
+    from companion_v2.capabilities.memory_identity import resolve_canonical_memory_identity
+
+    canonical = resolve_canonical_memory_identity(scope=scope)
+    pairs: list[tuple[str, str]] = []
+    if canonical.platform_instance_id:
+        pairs.append(("platform_instance_id", canonical.platform_instance_id))
+    if canonical.owner_bot_id:
+        pairs.append(("owner_bot_id", canonical.owner_bot_id))
+        pairs.append(("bot_id", canonical.bot_id))
+    if canonical.v2_derived_bot_id:
+        pairs.append(("v2_derived_bot_id", canonical.v2_derived_bot_id))
+    return canonical.owner_bot_id, pairs
+
+
 def _context_push_identity(context):
     scope = getattr(context, "scope", None)
     role = getattr(getattr(context, "role_binding", None), "role", None)
     platform = sanitize_memory_push_id(getattr(scope, "platform", None), limit=80)
-    owner_bot_id = sanitize_memory_push_id(getattr(scope, "account_id", None) or getattr(scope, "bot_id", None))
-    bot_id = sanitize_memory_push_id(getattr(scope, "bot_id", None))
+    owner_bot_id, meta = push_bot_identity_metadata(scope)
     role_id = sanitize_memory_push_id(getattr(role, "subject_id", None))
-    meta = []
-    if owner_bot_id:
-        meta.append(("owner_bot_id", owner_bot_id))
-    if bot_id:
-        meta.append(("bot_id", bot_id))
     if role_id:
         meta.append(("role_id", role_id))
     ctx_or_none = context if isinstance(context, TaskContext) else None
@@ -453,6 +464,7 @@ __all__ = [
     "build_dream_fragment_push_record",
     "build_generated_photo_push_record",
     "build_qzone_life_post_push_record",
+    "push_bot_identity_metadata",
     "push_memory",
     "push_memory_id",
     "resolve_push_user_name",

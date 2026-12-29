@@ -19,6 +19,7 @@ from companion_v2.conversation.pokes import PokePolicy
 from companion_v2.conversation.voice_reply import VoiceReplyPolicy
 from companion_v2.execution.models import TaskError, digest
 from companion_v2.foundation.outcome import Outcome
+from companion_v2.secret_mask import mask_proxy_url, mask_secret
 
 from .management_identity import current_request_username, require_management_operator
 from .perception_summary_cache import cache_get, cache_set, invalidate_perception_cache
@@ -184,8 +185,9 @@ MODEL_RUNTIME_SPECS = {
     "thinking_empty_reply_continuation_enabled": ("model", "thinking_empty_reply_continuation_enabled", "bool", None, None, True),
     "trim_historical_reasoning": (None, "trim_historical_reasoning", "bool", None, None, True),
     "trim_signed_historical_reasoning": (None, "trim_signed_historical_reasoning", "bool", None, None, False),
+    "keep_recent_reasoning_turns": (None, "keep_recent_reasoning_turns", "int", 0, 20, 0),
     "layered_image_decay_enabled": ("media", "layered_image_decay_enabled", "bool", None, None, True),
-    "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 2048, 640),
+    "layered_image_active_max_edge": ("media", "layered_image_active_max_edge", "int", 256, 1024, 640),
     "pre_first_token_steering_enabled": ("runtime", "pre_first_token_steering_enabled", "bool", None, None, True),
     "async_subagent_research_enabled": ("runtime", "async_subagent_research_enabled", "bool", None, None, True),
     "async_subagent_max_concurrent": ("runtime", "async_subagent_max_concurrent", "int", 1, 8, 3),
@@ -598,6 +600,7 @@ class HostOptionsWebAPI:
                    "user_id": balance_user_id if plugin_source else "",
                    "value_divisor": str(balance_divisor) if plugin_source else NEWAPI_DEFAULT_DIVISOR,
                    "has_api_key": bool(balance_key),
+                   "api_key_hint": mask_secret(balance_key) if balance_key else "",
                    **balance_provider_choices(getattr(self.controller, "context", None)),
                    "advanced_from_astrbot": balance_config.get("advanced_from_astrbot", False),
                    "advanced_provider_id": balance_config.get("advanced_provider_id", ""),
@@ -605,9 +608,12 @@ class HostOptionsWebAPI:
                    "advanced_base_url": balance_config.get("advanced_base_url", ""),
                    "advanced_script": balance_config.get("advanced_script", ""),
                    "has_advanced_api_key": bool(balance_config.get("advanced_api_key")),
+                   "advanced_api_key_hint": mask_secret(balance_config.get("advanced_api_key", "")),
                    "has_advanced_access_token": bool(balance_config.get("advanced_access_token")),
+                   "advanced_access_token_hint": mask_secret(balance_config.get("advanced_access_token", "")),
                    "advanced_user_id": balance_config.get("advanced_user_id", ""),
                    "has_advanced_proxy_url": bool(balance_config.get("advanced_proxy_url")),
+                   "advanced_proxy_url_hint": mask_proxy_url(balance_config.get("advanced_proxy_url", "")),
                    "edit_token": digest([installation_id, "service_balance", balance_config])}
         return {"voice_reply": voice, "poke": poke, "forward_intake": forward_intake,
                 "group_tool_budget": group_tool_budget,

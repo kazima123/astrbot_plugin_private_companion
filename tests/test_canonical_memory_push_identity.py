@@ -160,7 +160,8 @@ class MemoryPushAdapterIdentityTests(MemoryPluginDeclaration, unittest.IsolatedA
         self.assertEqual(meta["user_id"], "200")
         self.assertEqual(meta["user_name"], "阿星")
         self.assertEqual(meta["owner_bot_id"], "100")
-        self.assertEqual(meta["bot_id"], "bot-1")
+        self.assertEqual(meta["bot_id"], "100")
+        self.assertEqual(meta["v2_derived_bot_id"], "bot-1")
         self.assertEqual(meta["persona_id"], "星野")
         self.assertEqual(meta["bot_name"], "星野")
         self.assertEqual(meta["role_id"], "persona-star")
@@ -247,7 +248,8 @@ class MemoryPushAdapterIdentityTests(MemoryPluginDeclaration, unittest.IsolatedA
         self.assertEqual(kw["visibility"], "bot_self")
         self.assertEqual(kw["platform"], "onebot_qq")
         self.assertEqual(kw["metadata"]["owner_bot_id"], "100")
-        self.assertEqual(kw["metadata"]["bot_id"], "bot-1")
+        self.assertEqual(kw["metadata"]["bot_id"], "100")
+        self.assertEqual(kw["metadata"]["v2_derived_bot_id"], "bot-1")
         self.assertEqual(kw["metadata"]["persona_id"], "星野")
         self.assertEqual(kw["metadata"]["role_id"], "persona-star")
         self.assertEqual(kw["subject"], {"kind": "bot", "id": "100", "name": "星野", "role": "companion"})
@@ -338,7 +340,8 @@ class ProactiveEndToEndIdentityPushTests(MemoryPluginDeclaration, ContactFixture
         # segment may reach the memory provider, with its authenticated identity.
         task = (await self.contact(app)).unwrap().task
         self.assertEqual((task.state, task.effect), ("succeeded", "committed"))
-        await self.until(lambda: bridge.calls)
+        await self.delivery_state(app, task.task_id, "delivered")
+        await self.until(lambda: bool(bridge.calls))
         call = bridge.only("record_proactive_message")
         self.assertEqual(call["kwargs"]["metadata"]["delivery_evidence"], "platform_confirmed")
         kw = call["kwargs"]
@@ -348,7 +351,8 @@ class ProactiveEndToEndIdentityPushTests(MemoryPluginDeclaration, ContactFixture
         self.assertEqual(kw["metadata"]["user_id"], SCOPE.native_scope_id)
         self.assertEqual(kw["metadata"]["user_name"], "阿星")
         self.assertEqual(kw["metadata"]["owner_bot_id"], SCOPE.account_id)
-        self.assertEqual(kw["metadata"]["bot_id"], SCOPE.bot_id)
+        self.assertEqual(kw["metadata"]["bot_id"], SCOPE.account_id)
+        self.assertEqual(kw["metadata"]["v2_derived_bot_id"], SCOPE.bot_id)
         self.assertEqual(kw["metadata"]["persona_id"], "星野")
         self.assertEqual(kw["metadata"]["role_id"], ROLE.subject_id)
         self.assertEqual(kw["metadata"]["synthetic_session_id"], f"private_companion_v2:proactive:{SCOPE.native_scope_id}")
@@ -369,7 +373,8 @@ class ProactiveEndToEndIdentityPushTests(MemoryPluginDeclaration, ContactFixture
         )
         resolved = MultiHostSession._memory_push_identity(fake_session, ctx)
         self.assertEqual(resolved["owner_bot_id"], "100")
-        self.assertEqual(resolved["bot_id"], "bot-1")
+        self.assertEqual(resolved["bot_id"], "100")
+        self.assertEqual(resolved["v2_derived_bot_id"], "bot-1")
         self.assertEqual(resolved["persona_id"], "星野")
         self.assertEqual(resolved["bot_name"], "星野")
         self.assertEqual(resolved["role_id"], "role-star")
@@ -393,6 +398,67 @@ class ProactiveEndToEndIdentityPushTests(MemoryPluginDeclaration, ContactFixture
         res_def = MultiHostSession._memory_push_identity(default_session, _make_context(role_id="role-def"))
         self.assertEqual(res_def["persona_id"], "default")
         self.assertNotIn("bot_name", res_def)
+
+    async def test_resolved_runtime_self_id_precedence_and_dirty_metadata_cleanup(self):
+        ctx = _make_context(platform="我的电报实例", bot_id="bot-0123456789abcdef0123456789abcdef", account_id="我的电报实例")
+        plugin = object()
+        native = NS(get_all_stars=lambda: [NS(star_cls=plugin, activated=True)])
+        registry = ExternalMemoryProviderRegistry(native)
+        self.addCleanup(registry.close)
+        writes = []
+
+        async def write_cb(payload):
+            writes.append(payload)
+            return payload["memory_id"]
+
+        registry.register("memory_companion", plugin=plugin, write=write_cb, handles_model_memory=True)
+
+        # Host-resolved runtime_self_id retains precedence over caller-supplied metadata.
+        port_resolved = memory_push_provider(
+            native,
+            identity_resolver=lambda _c: {
+                "runtime_self_id": "resolved_host_self_id",
+                "owner_bot_id": "resolved_host_self_id",
+                "adapter_platform_name": "telegram",
+            },
+        )
+        rec_resolved = MemoryPushRecord(
+            memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", "resolved-precedence"),
+            content="我主动说过：晚上好。",
+            kind=PUSH_PROACTIVE_MESSAGE,
+            scope="private",
+            session_id="我的电报实例:FriendMessage:200",
+            platform="我的电报实例",
+            metadata=(("runtime_self_id", "caller_meta_self_id"),),
+            context=ctx,
+        )
+        self.assertEqual(await port_resolved.push(rec_resolved), rec_resolved.memory_id)
+        written = writes[-1]
+        self.assertEqual(written["metadata"]["runtime_self_id"], "resolved_host_self_id")
+        self.assertEqual(written["metadata"]["owner_bot_id"], "resolved_host_self_id")
+        self.assertEqual(written["metadata"]["bot_id"], "resolved_host_self_id")
+        self.assertEqual(written["subject"]["id"], "resolved_host_self_id")
+
+        # Empty, whitespace, sentinel, or V2-derived metadata["runtime_self_id"] must be popped
+        # when no concrete runtime_self_id is available.
+        port_empty = memory_push_provider(
+            native,
+            identity_resolver=lambda _c: {"adapter_platform_name": "telegram"},
+        )
+        for dirty in ("", "   ", "self", "bot", "bot-0123456789abcdef0123456789abcdef"):
+            with self.subTest(dirty=dirty):
+                rec_dirty = MemoryPushRecord(
+                    memory_id=push_memory_id(PUSH_PROACTIVE_MESSAGE, "proactive", f"dirty-{dirty}"),
+                    content="我主动说过：晚安。",
+                    kind=PUSH_PROACTIVE_MESSAGE,
+                    scope="private",
+                    session_id="我的电报实例:FriendMessage:200",
+                    platform="我的电报实例",
+                    metadata=(("runtime_self_id", dirty),),
+                    context=ctx,
+                )
+                self.assertEqual(await port_empty.push(rec_dirty), rec_dirty.memory_id)
+                self.assertNotIn("runtime_self_id", writes[-1]["metadata"])
 
 
 if __name__ == "__main__":

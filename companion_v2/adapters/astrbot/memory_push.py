@@ -16,10 +16,22 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 import inspect
 import logging
 
+from companion_v2.adapters.astrbot.memory_identity import (
+    CanonicalMemoryIdentity,
+    clean_concrete_runtime_self_id,
+    clean_identity_id,
+    flush_bridge_identity_persistence,
+    is_fail_closed_live_platform,
+    is_scope_divergent_platform,
+    is_v2_derived_bot_id,
+    resolve_astrbot_memory_identity,
+    resolve_canonical_memory_identity,
+)
 from companion_v2.adapters.astrbot.memory_owner import read_memory_owner
 from companion_v2.adapters.astrbot.memory_providers import (
     PROVIDER_API_VERSION, memory_context_document, memory_provider_registry,
@@ -85,19 +97,43 @@ def _clean_persona_id(value) -> str:
     return "" if cleaned == "[%None]" else cleaned
 
 
-def _clean_bot_id(value) -> str:
-    cleaned = sanitize_memory_push_id(value, limit=120)
-    return "" if cleaned.casefold() in {"self", "bot", "bot_self"} else cleaned
+def _accepts_kwarg(fn, name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind is inspect.Parameter.VAR_KEYWORD:
+            return True
+        if param.name == name and param.kind in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        ):
+            return True
+    return False
 
 
 def _prepare_push_fields(
     record: MemoryPushRecord,
     *,
-    resolved_identity: Mapping | None = None,
+    resolved_identity: Mapping | CanonicalMemoryIdentity | None = None,
 ) -> dict:
     """Produce canonical routing, metadata, visibility, and entity fields shared across both push paths."""
 
-    resolved = resolved_identity if isinstance(resolved_identity, Mapping) else {}
+    canonical_override: CanonicalMemoryIdentity | None = None
+    if isinstance(resolved_identity, CanonicalMemoryIdentity):
+        distinct_adapter = resolved_identity.distinct_adapter_platform_name
+        resolved: Mapping = {
+            **resolved_identity.document(),
+            **({"adapter_platform_name": distinct_adapter} if distinct_adapter else {}),
+        }
+    elif isinstance(resolved_identity, Mapping):
+        candidate_override = resolved_identity.get("_canonical_override")
+        if isinstance(candidate_override, CanonicalMemoryIdentity):
+            canonical_override = candidate_override
+        resolved = resolved_identity
+    else:
+        resolved = {}
     context = record.context
     scope_obj = getattr(context, "scope", None)
     role_obj = getattr(getattr(context, "role_binding", None), "role", None)
@@ -118,21 +154,19 @@ def _prepare_push_fields(
         else:
             metadata.pop("persona_id", None)
 
-    platform = (
-        sanitize_memory_push_id(record.platform, limit=80)
-        or sanitize_memory_push_id(getattr(scope_obj, "platform", None), limit=80)
+    canonical_identity = (
+        canonical_override
+        if canonical_override is not None
+        else resolve_canonical_memory_identity(
+            scope=scope_obj,
+            record_platform=record.platform,
+            resolved=resolved,
+            metadata=metadata,
+        )
     )
-    platform_norm = platform.casefold()
-
-    scope_account_id = _clean_bot_id(getattr(scope_obj, "account_id", None))
-    scope_bot_id = _clean_bot_id(getattr(scope_obj, "bot_id", None))
-    resolved_owner_bot_id = _clean_bot_id(resolved.get("owner_bot_id"))
-    resolved_bot_id = _clean_bot_id(resolved.get("bot_id"))
-    meta_owner_bot_id = _clean_bot_id(metadata.get("owner_bot_id"))
-    meta_bot_id = _clean_bot_id(metadata.get("bot_id"))
-
-    owner_bot_id = meta_owner_bot_id or scope_account_id or resolved_owner_bot_id or scope_bot_id or resolved_bot_id
-    bot_id = meta_bot_id or scope_bot_id or resolved_bot_id
+    canonical_identity.apply_to_metadata(metadata)
+    platform = canonical_identity.platform
+    owner_bot_id = canonical_identity.owner_bot_id
     role_id = (
         sanitize_memory_push_id(metadata.get("role_id"), limit=120)
         or sanitize_memory_push_id(getattr(role_obj, "subject_id", None), limit=120)
@@ -144,10 +178,6 @@ def _prepare_push_fields(
         or sanitize_memory_push_name(resolved.get("bot_name"))
     )
 
-    if owner_bot_id:
-        metadata["owner_bot_id"] = owner_bot_id
-    if bot_id:
-        metadata["bot_id"] = bot_id
     if role_id:
         metadata["role_id"] = role_id
     if persona_id:
@@ -164,21 +194,17 @@ def _prepare_push_fields(
     extra_kwargs: dict = {}
 
     if record.kind == PUSH_PROACTIVE_MESSAGE:
-        canonical = canonical_astrbot_session_id(scope_obj)
-        if canonical:
-            if session_id and session_id != canonical and "synthetic_session_id" not in metadata:
+        canonical_session = canonical_astrbot_session_id(scope_obj)
+        if canonical_session:
+            if session_id and session_id != canonical_session and "synthetic_session_id" not in metadata:
                 metadata["synthetic_session_id"] = session_id
-            session_id = canonical
+            session_id = canonical_session
 
         scope_kind = getattr(scope_obj, "kind", None)
         is_private = scope_kind is ScopeKind.PRIVATE or (scope_kind is None and scope_value == "private")
         is_group = scope_kind is ScopeKind.GROUP or (scope_kind is None and scope_value == "group")
 
-        subject_bot_id = owner_bot_id or (
-            bot_id if bot_id and bot_id.casefold() != platform_norm else ""
-        ) or "self"
-        if not owner_bot_id and subject_bot_id != "self":
-            metadata["owner_bot_id"] = subject_bot_id
+        subject_bot_id = owner_bot_id or "self"
         subject = {"kind": "bot", "id": subject_bot_id, "name": bot_name, "role": "companion"}
 
         if is_private:
@@ -211,9 +237,7 @@ def _prepare_push_fields(
         # 日记/梦境属于角色级私人生活记录，保留 ``private_companion_v2:journal:<kind>``
         # 命名空间与 ``bot_self`` 可见性，只补齐 platform / owner_bot_id / persona_id / subject。
         visibility = visibility or "bot_self"
-        subject_bot_id = owner_bot_id or (
-            bot_id if bot_id and bot_id.casefold() != platform_norm else ""
-        )
+        subject_bot_id = owner_bot_id
         if subject_bot_id:
             subject = {"kind": "bot", "id": subject_bot_id, "name": bot_name, "role": "companion"}
 
@@ -232,17 +256,11 @@ def _prepare_push_fields(
     elif record.kind == PUSH_SHARED_EXPERIENCE:
         # 牢插件的可见性枚举用 private_pair 表示仅私聊双方可见（群聊与其他用户完全隔离）。
         # 同时在 metadata 中保留 source="together_room" 与 visibility="private_owner" 语义标记。
-        canonical = canonical_astrbot_session_id(scope_obj)
-        if canonical and not session_id:
-            session_id = canonical
+        canonical_session = canonical_astrbot_session_id(scope_obj)
+        if canonical_session and not session_id:
+            session_id = canonical_session
         memory_type = str(metadata.get("memory_type") or "shared_experience").strip() or "shared_experience"
-        raw_bot_id = bot_id
-        if raw_bot_id and raw_bot_id.casefold() != platform_norm:
-            subject_bot_id = raw_bot_id
-        else:
-            subject_bot_id = owner_bot_id or "self"
-        if not owner_bot_id and subject_bot_id != "self":
-            metadata["owner_bot_id"] = subject_bot_id
+        subject_bot_id = owner_bot_id or "self"
         user_id = (
             sanitize_memory_push_id(metadata.get("user_id"), limit=120)
             or sanitize_memory_push_id(resolved.get("user_id"), limit=120)
@@ -280,6 +298,7 @@ def _prepare_push_fields(
         "scope": scope_value,
         "session_id": session_id,
         "platform": platform,
+        "identity": canonical_identity,
         "metadata": metadata,
         "visibility": visibility,
         "subject": subject,
@@ -313,19 +332,140 @@ class AstrBotMemoryPush:
         self._context = context
         self._identity_resolver = identity_resolver
 
-    def _resolve_identity(self, record: MemoryPushRecord) -> Mapping:
+    def _resolver_owner_bridge_and_runtime(self):
         resolver = self._identity_resolver
-        if not callable(resolver) or record.context is None:
-            return {}
-        try:
-            result = resolver(record.context)
-        except Exception as error:
-            logger.debug("[CompanionV2] 外部记忆推送身份补全降级 error_type=%s", type(error).__name__)
-            return {}
-        return result if isinstance(result, Mapping) else {}
+        owner = getattr(resolver, "__self__", None) if callable(resolver) else None
+        if owner is None:
+            return None, None
+        return getattr(owner, "bridge", None), getattr(owner, "runtime", None)
+
+    def _flush_resolver_bridge_persistence(self) -> None:
+        bridge, _ = self._resolver_owner_bridge_and_runtime()
+        if bridge is not None:
+            try:
+                flush_bridge_identity_persistence(bridge)
+            except Exception:
+                pass
+
+    def _resolve_identity(self, record: MemoryPushRecord) -> Mapping:
+        info: dict = {}
+        resolver = self._identity_resolver
+        resolver_accepts_kind = False
+        if callable(resolver) and record.context is not None:
+            resolver_accepts_kind = _accepts_kwarg(resolver, "record_kind")
+            try:
+                result = (
+                    resolver(record.context, record_kind=record.kind)
+                    if resolver_accepts_kind
+                    else resolver(record.context)
+                )
+            except Exception as error:
+                logger.debug("[CompanionV2] 外部记忆推送身份补全降级 error_type=%s", type(error).__name__)
+                result = None
+            if isinstance(result, CanonicalMemoryIdentity):
+                info.update(result.document())
+                distinct_adapter = result.distinct_adapter_platform_name
+                if distinct_adapter:
+                    info["adapter_platform_name"] = distinct_adapter
+            elif isinstance(result, Mapping):
+                info.update(result)
+
+        scope = getattr(record.context, "scope", None) if record.context is not None else None
+        platform_id_hint = (
+            clean_identity_id(getattr(scope, "platform", None), limit=80)
+            or clean_identity_id(record.platform, limit=80)
+            or clean_identity_id(info.get("platform_instance_id"), limit=80)
+        )
+        scope_bot_id = clean_identity_id(getattr(scope, "bot_id", None))
+        record_meta = dict(record.metadata)
+        explicit_derived = (
+            clean_identity_id(info.get("v2_derived_bot_id"))
+            or clean_identity_id(record_meta.get("v2_derived_bot_id"))
+        )
+        known_derived = tuple(
+            c
+            for c in (explicit_derived, scope_bot_id if is_v2_derived_bot_id(scope_bot_id) else "")
+            if c
+        )
+        adapter_hint = clean_identity_id(info.get("adapter_platform_name"), limit=80)
+        runtime_hint = clean_concrete_runtime_self_id(info.get("runtime_self_id"), known_derived=known_derived)
+        if not runtime_hint:
+            info.pop("runtime_self_id", None)
+
+        has_live_platform = False
+        if self._context is not None and platform_id_hint:
+            getter = getattr(self._context, "get_platform_inst", None)
+            if callable(getter):
+                try:
+                    has_live_platform = getter(platform_id_hint) is not None
+                except Exception:
+                    has_live_platform = False
+
+        needs_persona_life_unification = (
+            record.kind == PUSH_PERSONA_LIFE
+            and not resolver_accepts_kind
+            and (
+                is_scope_divergent_platform(adapter_hint)
+                or (has_live_platform and (not adapter_hint or adapter_hint == platform_id_hint))
+            )
+        )
+        needs_adapter_probe = not adapter_hint or (bool(platform_id_hint) and adapter_hint == platform_id_hint)
+        needs_host_probe = (
+            self._context is not None
+            and (
+                has_live_platform
+                or needs_adapter_probe
+                or not runtime_hint
+                or is_fail_closed_live_platform(adapter_hint)
+                or needs_persona_life_unification
+            )
+        )
+        if needs_host_probe or needs_persona_life_unification:
+            bridge, runtime = self._resolver_owner_bridge_and_runtime()
+            canonical = resolve_astrbot_memory_identity(
+                record.context,
+                record_kind=record.kind,
+                fallback_platform=record.platform,
+                fallback_scope=record.scope,
+                native_context=self._context,
+                bridge=bridge,
+                runtime=runtime,
+                resolved=info,
+                metadata=record_meta,
+            )
+            distinct_adapter = canonical.distinct_adapter_platform_name
+            if distinct_adapter:
+                info["adapter_platform_name"] = distinct_adapter
+            if canonical.platform_instance_id:
+                info["platform_instance_id"] = canonical.platform_instance_id
+            if canonical.runtime_self_id:
+                info["runtime_self_id"] = canonical.runtime_self_id
+            else:
+                info.pop("runtime_self_id", None)
+            if canonical.owner_bot_id:
+                info["owner_bot_id"] = canonical.owner_bot_id
+                info["bot_id"] = canonical.bot_id
+            else:
+                info.pop("owner_bot_id", None)
+                info.pop("bot_id", None)
+            if canonical.v2_derived_bot_id:
+                info["v2_derived_bot_id"] = canonical.v2_derived_bot_id
+            info["_canonical_override"] = canonical
+        return info
+
+    def _build_provider_write_payload(self, record: MemoryPushRecord) -> dict:
+        payload = self._provider_write_payload(record)
+        self._flush_resolver_bridge_persistence()
+        return payload
+
+    def _build_legacy_arguments(self, record: MemoryPushRecord) -> dict:
+        arguments = self._arguments(record)
+        self._flush_resolver_bridge_persistence()
+        return arguments
 
     def _provider_write_payload(self, record: MemoryPushRecord) -> dict:
         prepared = _prepare_push_fields(record, resolved_identity=self._resolve_identity(record))
+        canonical: CanonicalMemoryIdentity = prepared["identity"]
         payload = {
             **record.document(),
             "schema": PROVIDER_API_VERSION,
@@ -336,6 +476,7 @@ class AstrBotMemoryPush:
             "metadata": prepared["metadata"],
             "context": memory_context_document(record.context) if record.context is not None else None,
         }
+        payload.update(canonical.write_payload_fields())
         if _is_video_watch(record):
             payload["content"] = _content(record)
         if prepared["visibility"]:
@@ -352,7 +493,8 @@ class AstrBotMemoryPush:
         providers = memory_provider_registry(self._context)
         entry = providers.select("write") if providers is not None else None
         if entry is not None:
-            result = await providers.invoke(entry, "write", self._provider_write_payload(record))
+            payload = await asyncio.to_thread(self._build_provider_write_payload, record)
+            result = await providers.invoke(entry, "write", payload)
             return result if isinstance(result, str) and result else None
         owner = read_memory_owner(self._context)
         if not owner.ownership.delegated or owner.handle is None:
@@ -364,7 +506,7 @@ class AstrBotMemoryPush:
             # 声明还在，但它这一版没有这个方法：当作对方没提供，不猜别的接口，
             # 也不退回写它的其它 API。
             return None
-        arguments = self._arguments(record)
+        arguments = await asyncio.to_thread(self._build_legacy_arguments, record)
         if "occurred_at" in arguments and not _accepts_event_time(method, owner.handle):
             arguments["metadata"]["occurred_at"] = arguments.pop("occurred_at")
         result = await method(content=_content(record), **arguments)

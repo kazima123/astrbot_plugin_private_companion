@@ -56,7 +56,8 @@ class CoreAgentFixture:
 
     async def process(self, event):
         # The actual runner selects streaming before on_llm_request.
-        streaming = self.streaming and event.get_extra("enable_streaming") is not False
+        self.streaming_override = event.get_extra("enable_streaming")
+        streaming = self.streaming and self.streaming_override is not False
         req = ProviderRequest(prompt=event.message_str, system_prompt="AstrBot 当前人格")
         await self.plugin.prepare_companion_core_request(event, req)
         self.requests.append(req)
@@ -143,7 +144,7 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         config["platform_settings"]["reply_with_quote"] = native_quote
         config["platform_settings"]["reply_prefix"] = ""
         config["platform_settings"]["segmented_reply"].update(
-            enable=segmented, split_mode="regex", regex=r"[^\n]+", interval="0,0", interval_method="random",
+            enable=segmented, content_cleanup_rule="", split_mode="regex", regex=r"[^\n]+", interval="0,0", interval_method="random",
         )
         native_voice = AsyncMock(return_value="native-test-speech.wav")
         native_provider = (NS(get_audio=native_voice,
@@ -160,6 +161,7 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
 
         pipeline_context = NS(astrbot_config=config,
                               plugin_manager=NS(context=NS(
+                                  get_config=lambda umo: config,
                                   get_using_tts_provider=lambda _: native_provider,
                                   get_using_tts_provider_async=get_tts_provider)))
         process = ProcessStage()
@@ -188,8 +190,11 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
             await plugin.observe_companion_core_reply_sent(current)
             return False
 
+        if tts and hasattr(decorate_module, "SessionServiceManager"):
+            self.enterContext(patch.object(decorate_module.SessionServiceManager, "is_tts_enabled_for_session",
+                                           new_callable=AsyncMock, return_value=True))
         with patch.object(decorate_module.star_handlers_registry, "get_handlers_by_event_type", return_value=handlers), \
-                patch.dict(decorate_module.star_map, {"core_test": NS(name="core_test")}), \
+                patch.dict(decorate_module.star_map, {"core_test": NS(name="core_test", plugin_id="core_test")}), \
                 patch("astrbot.core.pipeline.respond.stage.call_event_hook", side_effect=after_send):
             async for _ in process.process(event):
                 async for _ in decorate.process(event):
@@ -257,9 +262,7 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
             (f'<pc_tts style="sing">{body}</pc_tts>', body, False, True),
         ):
             with self.subTest(response_text=response_text, voice_available=voice_available):
-                with patch.object(decorate_module.SessionServiceManager, "is_tts_enabled_for_session",
-                                  new_callable=AsyncMock, return_value=True), \
-                        patch.object(decorate_module.random, "random", return_value=0.5):
+                with patch.object(decorate_module.random, "random", return_value=0.5):
                     plugin, event, agent = await self.run_pipeline(
                         tts=True, singsing_enabled=True, tts_probability=0, voice_policy=policy,
                         response_text=response_text, voice_available=voice_available, native_image=False)
@@ -283,9 +286,7 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         example = '<pc_tts style="sing">只是示例</pc_tts>'
         lyrics = "月儿弯弯。"
         response = f'> ```xml\n> {example}\n> ```\n<pc_tts style="sing">{lyrics}</pc_tts>'
-        with patch.object(decorate_module.SessionServiceManager, "is_tts_enabled_for_session",
-                          new_callable=AsyncMock, return_value=True), \
-                patch.object(decorate_module.random, "random", return_value=0.5):
+        with patch.object(decorate_module.random, "random", return_value=0.5):
             plugin, event, agent = await self.run_pipeline(
                 segmented=True, companion_segmenting=True, tts=True, tts_probability=0,
                 singsing_enabled=True, voice_policy=VoiceReplyPolicy(trigger_mode="adaptive"),
@@ -301,9 +302,7 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(voice.await_args.kwargs["singing"])
 
     async def test_default_host_tts_probability_does_not_admit_singsing(self):
-        with patch.object(decorate_module.SessionServiceManager, "is_tts_enabled_for_session",
-                          new_callable=AsyncMock, return_value=True), \
-                patch.object(decorate_module.random, "random", return_value=0.5):
+        with patch.object(decorate_module.random, "random", return_value=0.5):
             plugin, event, agent = await self.run_pipeline(
                 tts=True, singsing_enabled=True, voice_policy=VoiceReplyPolicy(trigger_mode="adaptive"),
                 response_text="普通回复。", native_image=False)
@@ -323,7 +322,8 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_plugin_segmentation_reserves_complete_body_when_host_streaming_is_enabled(self):
         plugin, event, agent = await self.run_pipeline(
             streaming=True, companion_segmenting=True, response_text="嘿嘿！\n\n再摸一下！")
-        self.assertIs(event.get_extra("enable_streaming"), True)
+        self.assertIs(agent.streaming_override, True)
+        self.assertIsNone(event.get_extra("enable_streaming"))
         self.assertEqual(event.streams, [])
         bodies = [next(c.text.strip() for c in chain if isinstance(c, Plain))
                   for chain in event.sent if any(isinstance(c, Plain) for c in chain)]
@@ -408,7 +408,8 @@ class CoreReplyPipelineTests(unittest.IsolatedAsyncioTestCase):
         plugin, event, agent = await self.run_pipeline(streaming=True, segmented=True,
             companion_segmenting=True, voice_policy=policy, native_image=False,
             response_text="<pc_tts>こんにちは。</pc_tts>你好呀！\n\n<pc_tts>もう一度。</pc_tts>再来一次吧！")
-        self.assertIs(event.get_extra("enable_streaming"), True)
+        self.assertIs(agent.streaming_override, True)
+        self.assertIsNone(event.get_extra("enable_streaming"))
         self.assertEqual(event.streams, [])
         self.assertEqual([call.args[1] for call in plugin.staging.session.voice.await_args_list],
                          ["こんにちは。", "もう一度。"])

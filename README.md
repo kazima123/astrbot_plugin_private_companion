@@ -29,7 +29,7 @@
 | --- | --- |
 | 插件名 | `astrbot_plugin_private_companion` |
 | 显示名 | 我会永远陪着你 |
-| 本仓库版本 | `7.6.9`（7.x 架构线，内部领域标识 `private_companion.v2`） |
+| 本仓库版本 | `7.7.0`（7.x 架构线，内部领域标识 `private_companion.v2`） |
 | AstrBot 版本 | `>= 4.27.2` |
 | 声明支持平台 | `aiocqhttp`（OneBot v11）、`qq_official`、`qq_official_webhook`、`weixin_oc`（个人微信）、`wechat_native`（WeChat Native）、`telegram`（私聊）、`douyin`（抖音）、`discord`（私信）、`webchat`（AstrBot 内置 ChatUI） |
 | 管理入口 | AstrBot 插件扩展页「陪伴小屋」（支持一键关闭首页 3D 场景渲染并保留完整设置） |
@@ -137,16 +137,15 @@ https://github.com/menglimi/astrbot_plugin_private_companion
 - 使用官方发布的完整交付包 ZIP 在 AstrBot WebUI 中选择「从本地上传」安装。
 - 手动安装时，将完整插件目录放入 AstrBot 插件目录，并确保目录名为 `astrbot_plugin_private_companion`（例如 `C:\Users\<用户名>\.astrbot\data\plugins\astrbot_plugin_private_companion`）。
 
-#### 小屋角色与可选模块
+#### YSM 小屋角色
 
-> **陪伴小屋的角色功能尚处于探索阶段，目前效果不佳。**
+在「陪伴小屋 → 角色」打开 YSM 工作台。已有模型时可直接进入「导入试住」，选择含 `ysm.json`、模型、贴图和动作的普通 ZIP（32 MiB 以内）。如果拿到的是 YSGP 发布版 `.ysm`，请向作者索取源 ZIP。
 
-在「陪伴小屋 → 外观与设置 → 可选模块」或「角色工坊 → 管理模块」中，可以单独下载、更新和移除模块。
+1. **准备三视图**。上传正面、侧面、背面横排的三视图，或从小屋参考图库选择角色图，确认改图模型后生成。也可以复制提示词到绘图工具。检查三个视角等高、头脚完整，并选对侧面朝向。
+2. **交给 Agent 建模**。下载并解压任务包，用支持看图和 Python 的 Codex 或 Claude Code 打开解压目录，粘贴建模提示词。核对白模、上色和动作效果图。想先看比例，可以用本地粗模试动作。
+3. **导入试住**。选择 Agent 交付的 `delivery/resident.zip`。旋转查看模型，试试走路、坐下和挥手，满意后确认入屋。小屋使用首张贴图和标准骨骼驱动动作，长按角色可以抱起。每个小屋角色各自保存当前模型，换装前请保留原模型 ZIP。
 
-- **角色动画工作台**用于选择动作模板、生成角色和服装形象、审核结果。小屋可以直接展示已保存的形象，长按角色可将其抱起，松手放下。
-- **MiSans 字体**提供常规和半粗字重。小屋默认使用系统字体。
-
-AstrBot 按 Dashboard 账号保存模块，逐文件校验大小和 SHA-256 后更新。移除工作台会保留模板、角色和草稿。[模块仓库](https://github.com/menglimi/astrbot_plugin_private_companion_modules)
+「外观与设置 → 小屋字体」可下载、更新或移除 MiSans。字体按 AstrBot 管理面板账号保存，默认使用系统字体。[字体模块仓库](https://github.com/menglimi/astrbot_plugin_private_companion_modules)
 
 #### 低配浏览与性能调优
 
@@ -494,10 +493,11 @@ flowchart LR
 - **Android 手机连接**：
   - 在「专题配置 → 手机连接」提供清晰的三步配对卡片与健康检查地址；生成配对令牌时自动启用手机网关，支持同步手机位置、身体活动与终端状态。
 - **华为运动健康与智能睡眠叫醒**：
-  - 支持在感知页绑定华为运动健康账号，同步近期睡眠与健康摘要。
+  - 在感知页绑定华为运动健康账号，同步近期睡眠与健康摘要。请在需要使用健康信息的私聊窗口分别授权，睡眠提醒与延后问候也跟随该窗口的授权。
   - **音响叫醒联动**：外部音响叫醒话术可读取用户已授权的近期睡眠摘要，柔和调整叫醒语气与关心方式，同时严格保持“本地闹钟必须按时响起”的硬约束。
 - **米家（Mi Home）智能家居接入**：
-  - 支持在「手机连接 / 现实触及」扫码登录米家账号（内置 ARC4 兼容实现与详细登录诊断），设置设备别名、查看设备在线状态、读取设备属性及直接开关设备电源。
+  - 支持在「手机连接 / 现实触及」扫码登录米家账号（内置 ARC4 兼容实现与详细登录诊断），设置设备别名，按房间筛选、收藏常用设备，并在「管理设备」批量授权。
+  - 支持按设备型号调节灯光、温度等属性，多路开关按通道控制。操作后可在面板核对设备回读的状态。
 
 ---
 
@@ -634,7 +634,11 @@ python -X utf8 tools/build_v2_release.py --output <安装目录以外的交付�
 
 负责框架设计的 `6astra`、负责前端设计的 `opus5.5`、负责文本打磨的 `4argon`、负责吃白饭的 `ds4.1f`，`核动力小伙单推和纱酱的有所思`，为开发与测试提供支持的星渊、里恩、墨飛ぶ等群友，以及所有插件的贡献者与使用者们。
 
-另感谢 [QingFeng-CN](https://github.com/QingFeng-CN) 对表达规则自动采纳与冷却设置的贡献、[mofei-114](https://github.com/mofei-114) 对活动状态和约定回访改进的贡献，以及 [JosephTian876](https://github.com/JosephTian876) 后续实现相关改进。未通过 GitHub 合并按钮纳入的 PR 也保留在[贡献记录](docs/README.md#插件贡献者)中。
+另感谢 [QingFeng-CN](https://github.com/QingFeng-CN) 对表达规则自动采纳与冷却设置、中文口语节奏、情绪声学微调和语音扩展接口的贡献、[mofei-114](https://github.com/mofei-114) 对活动状态和约定回访改进的贡献，以及 [JosephTian876](https://github.com/JosephTian876) 后续实现相关改进。未通过 GitHub 合并按钮纳入的 PR 也保留在[贡献记录](docs/README.md#插件贡献者)中。
+
+感谢 [JosephTian876](https://github.com/JosephTian876) 改进流式回复、记忆归属、跨窗上下文、扩展授权与密钥草稿，感谢 [XINGCHINA2789](https://github.com/XINGCHINA2789) 改进天气预警、配置搜索、本地生图、语音设置和工具兼容性。感谢 [RiderCat](https://github.com/RiderCat) 和 [yazhou1zhongguo2-pixel](https://github.com/yazhou1zhongguo2-pixel) 分别定位地图扩展注册和便签翻页问题。
+
+感谢 [QingFeng-CN](https://github.com/QingFeng-CN) 增加 QQ 语音条规格对齐选项，[LoreHan64](https://github.com/LoreHan64) 完善 Anthropic 后台任务的结构化输出与结果校验，[RiderCat](https://github.com/RiderCat) 定位首次打开生活挂历时缺少状态页面资源的问题。
 
 ### 许可证
 

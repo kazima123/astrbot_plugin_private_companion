@@ -342,7 +342,7 @@ class CoreReplyTelemetryTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         fixture, prepared, _ = await self.prepare(identifier)
         event = AiocqhttpMessageEvent.__new__(AiocqhttpMessageEvent)
         event._extras = {}
-        event.platform_meta = NS(name="aiocqhttp")
+        event.platform_meta = NS(name="aiocqhttp", id="qq-main")
         event.get_result = lambda: NS(result_content_type=NS(name="STREAMING_RESULT"))
         state = fixture.get_extra(CORE_REPLY_TELEMETRY_EXTRA)
         event.set_extra(CORE_REPLY_TELEMETRY_EXTRA, state)

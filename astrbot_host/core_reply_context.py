@@ -115,44 +115,14 @@ def invalidate_daily_pin_cache(
         return int(invalidate(role_key=context_key, section=section) or 0)
     except TypeError:
         return int(invalidate(role_key=context_key) or 0)
-GROUP_INSTRUCTION = (
-    "当前是群聊，像在群里和熟人随口搭话一样自然开口，保持角色原本的脾气与分寸，不端客服腔、不说教。"
-    "按 speaker_id 与本轮提及事实区分每位说话人和对话对象：同名账号按 ID 区分，旁人第三人称聊到同名角色不算在叫你；"
-    "没把握的具体细节就像朋友一样随口问一句，别硬猜。"
-    "称呼只用适合本群公开场合的已知称呼（拿不准时省略称呼），不把私聊专属称呼与私密往事外溢到群里。"
-)
-CURRENT_TIME_MEANING = (
-    "current_local_time 为当前窗口时区的本轮时间；若标注 timezone_mode=\"follow_user\"（同频陪伴），"
-    "你的生活时钟与昼夜作息已和该时区同步，直接按该时间感受昼夜，无需自行换算境外 UTC 时差。"
-)
-SENT_INVITATION_RULE = (
-    "演练情境不证明现实经历或约定。实际行动先确认对方意愿，按实际能力、授权和工具结果回应。"
-)
-SENT_CONTINUATION_INSTRUCTION = (
-    SENT_MESSAGE_INSTRUCTION
-    + "按 delivered_at 接续主动消息，优先顺着最近还没聊完的话头或具体邀约往下聊："
-    "当 interaction_gap 标注 thread_state=\"awaiting_reply_to_proactive\" 且 intervening_messages=0 时，"
-    "说明对方正在直接回你那条主动消息，隔了数小时或跨天也自然接回话头；"
-    "若用户已另起新话题，只回最新这句，不必补答更早旧话。顺着对方的答应、婉拒或改期自然应答，只引述真实出现过的原话；"
-    "回复正文直接自然开口，绝不要模仿或自行输出任何【已送达主动消息 · …】等带时间戳的方括号标签外壳。"
-    + SENT_INVITATION_RULE
-)
-LEGACY_MEMORY_INSTRUCTION = (
-    "旧版迁入资料保留各自时间与来源，仅代表当时的偏好、情绪或未完话头，顺着本轮语境自然回忆，需细节时再查历史记忆。"
-)
-EDITABLE_STATIC_MATERIAL_RULES = frozenset({
-    "memory",
-    "knowledge",
-    "relationship",
-    "first_person_thinking_monologue",
-    "voice_rules",
-    "voice_drama",
-    "voice_s3_pro",
-    "voice_indextts",
-    "voice_breeze",
-})
-PRIVATE_GROUP_CONTEXT_INSTRUCTION = (
-    "私聊摘要仅帮你心里有数地理解当前发言者，群内公开接话时不复述私聊原文、私密称呼或私人细节。"
+from companion_v2.conversation.static_contract import (
+    CURRENT_TIME_MEANING,
+    EDITABLE_STATIC_MATERIAL_RULES,
+    GROUP_INSTRUCTION,
+    LEGACY_MEMORY_INSTRUCTION,
+    PRIVATE_GROUP_CONTEXT_INSTRUCTION,
+    SENT_CONTINUATION_INSTRUCTION,
+    SENT_INVITATION_RULE,
 )
 
 
@@ -179,6 +149,8 @@ class CoreReplyPrompt:
     static_material_rules: dict[str, str] | None = None
     message_alias_map: dict[str, str] | None = None
     message_alias_meta: dict[str, dict] | None = None
+    group_lurking_context: str = ""
+    cross_window_coverage: str = "none"
 
 
 _VOLATILE_PERSON_CARD_KEYS = frozenset({"msg_count", "last_seen", "active_days", "contexts"})
@@ -439,7 +411,8 @@ def _window_static_contract_features(application, context, settings, at) -> dict
             features["life"] = True
 
         mobile_capable = reality_mobile_window_capable(application, context)
-        features["health"] = bool(settings.get("health_enabled") is True and mobile_capable)
+        # The private health contract also covers Huawei cloud without a mobile gateway.
+        features["health"] = settings.get("health_enabled") is True
         features["phone"] = mobile_capable
         features["location"] = mobile_capable
         features["device"] = mobile_capable
@@ -730,6 +703,7 @@ class _MaterialSection:
     instruction: str
     materials: tuple[dict, ...]
     instruction_only_render: bool = False
+    pin_member_ids: frozenset[str] | None = None
 
     def render(self):
         if self.instruction_only_render:
@@ -932,6 +906,29 @@ def _legacy_memory_materials(memory, context, native_input, at, timezone_name):
         materials.append(ContextContribution("memory:legacy:" + item["id"], "memory", "historical_memory",
             ContributionState.READY, payload))
     return tuple(materials)
+
+
+_PRIVATE_GROUP_SUMMARY_STUB = "角色与当前发言者近期有私聊互动。"
+
+
+def _classify_cross_window_payload(scope_kind, payload_text: str) -> str:
+    """Classify PC V2 cross-window awareness material coverage for downstream dedup."""
+    if not isinstance(payload_text, str) or not payload_text.strip():
+        return "none"
+    if scope_kind is ScopeKind.GROUP:
+        return "signal_only"
+    try:
+        doc = json.loads(payload_text)
+    except (TypeError, ValueError):
+        return "signal_only"
+    if not isinstance(doc, Mapping) or not doc:
+        return "none"
+    if (doc.get("recent_group_activity")
+            or doc.get("continuity")
+            or doc.get("recent_together_activity")):
+        # Awareness carries compact 96-char snippets, never full multi-turn transcripts.
+        return "snippet_no_reply"
+    return "signal_only"
 
 
 def _cross_window_section(messages, context, at, current_text="", *, input_at=None, **options):
@@ -1253,6 +1250,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 local_day=pin_day,
                 section=section_name,
                 loader=lambda: live_text,
+                active_ids=live.pin_member_ids if isinstance(live, _MaterialSection) else None,
             )
             if emit_live_delta_when_changed and delta_section_name and live_text != pinned:
                 deferred_delta.append(live)
@@ -1327,10 +1325,13 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     optional("person_card", lambda card=dynamic_card: _material_section(
                         "当前相识资料", "", (card,)),
                         stable=False)
+    cross_window_coverage = "none"
     if context.scope.kind is ScopeKind.GROUP and isinstance(private_group_context, str) and private_group_context.strip():
+        pgc_clean = private_group_context.strip()
+        cross_window_coverage = "signal_only" if pgc_clean == _PRIVATE_GROUP_SUMMARY_STUB else "full_turns"
         optional("private_group_context", lambda: "\n\n【当前发言者的私聊上下文摘要】\n"
                  + PRIVATE_GROUP_CONTEXT_INSTRUCTION + "\n"
-                 + private_group_context.strip())
+                 + pgc_clean)
     def account_link_context():
         from companion_v2.relationships.account_link_context import linked_context
         return linked_context(application, context, at=at,
@@ -1338,15 +1339,26 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     optional("account_links", account_link_context)
     def cross_window_context_section():
+        nonlocal cross_window_coverage
         try:
             settings = perception_settings() if context.scope.kind is ScopeKind.PRIVATE else PERCEPTION_DEFAULTS
         except Exception:
             settings = PERCEPTION_DEFAULTS
-        return _cross_window_section(
-            messages, context, at, getattr(native_input, "text", ""),
+        owner = getattr(messages, "cross_window_context", None)
+        if owner is None:
+            return ""
+        material = owner.contribution(
+            context, at, current_text=getattr(native_input, "text", ""),
             input_at=_input_received_at(native_input, at),
             **awareness_context_options(settings, non_default_only=True),
         )
+        if material is None:
+            return ""
+        if cross_window_coverage != "full_turns":
+            detected = _classify_cross_window_payload(context.scope.kind, getattr(material, "payload", "") or "")
+            if detected == "snippet_no_reply" or (detected == "signal_only" and cross_window_coverage == "none"):
+                cross_window_coverage = detected
+        return _material_section("跨窗口在场", CROSS_WINDOW_INSTRUCTION, (material,))
 
     optional("cross_window", cross_window_context_section)
     optional("knowledge_reference", lambda: _material_section("角色知识资料", system_text("knowledge", KNOWLEDGE_INSTRUCTION),
@@ -1409,11 +1421,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             perception_data["current_local_time"] = compact_time
             time_style = prompt_overrides.get("reply_time_style", CORE_REPLY_TIME_STYLE)
             instructions.append("\n".join(filter(None, (CURRENT_TIME_MEANING, time_style))))
-        # Health material is private by construction: mobile telemetry is keyed
-        # to the current recipient and the Reality consent is checked again in
-        # the host adapter before any reading reaches this prompt.  This is the
-        # single health on/off switch; saving it also prepares the source and
-        # the current private-window consent.
+        # Cloud and mobile adapters each verify their own source permissions.
         if context.scope.kind is ScopeKind.PRIVATE and settings.get("health_enabled") is True:
             health = health_material
             if health is None:
@@ -1508,6 +1516,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
 
     message_alias_map: dict[str, str] = {}
     message_alias_meta: dict[str, dict] = {}
+    group_lurking_context = ""
     if context.scope.kind is ScopeKind.PRIVATE:
         prior_user_at_cache: dict[str, Any] = {}
 
@@ -1727,11 +1736,16 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 ready_material = _ready(material)
                 if not ready_material:
                     return ""
-                return _material_section(
+                section = _material_section(
                     title, instruction, ready_material,
                     extra_strip_keys=VOLATILE_PINNED_CONTEXT_KEYS,
                     transform=normalize_pinned_timestamps,
                 )
+                if section_name in ("self_review", "growth"):
+                    # The owner already rechecks expiry, withdrawal and evidence on every turn.
+                    # Keep identifiers out of the prompt and compare them before reusing a pin.
+                    return replace(section, pin_member_ids=frozenset(item.contribution_id for item in ready_material))
+                return section
 
             _pin_static_section(
                 section_name,
@@ -1824,6 +1838,7 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             return display_names
 
         def group_participation():
+            nonlocal group_lurking_context
             from companion_v2.conversation.native_participation import native_participation_turn
             from companion_v2.conversation.reply_settings import GROUP
             from .core_reply_extra_slimmer import slim_group_participation_payload
@@ -1849,7 +1864,10 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                 display_names=_group_display_names(),
                 bot_messages=recent_bot_messages,
                 timezone_name=tz_name,
+                vision_cache=getattr(application, "vision_cache", None),
             )
+            if isinstance(turn.get("lurking_context_text"), str) and turn["lurking_context_text"].strip():
+                group_lurking_context = turn["lurking_context_text"]
             if isinstance(turn.get("message_alias_map"), Mapping):
                 message_alias_map.update(turn["message_alias_map"])
             if isinstance(turn.get("message_alias_meta"), Mapping):
@@ -2079,6 +2097,9 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
             if active_index is not None and hasattr(owner, "catalog")
             else ""
         )
+        semantic_recall_active = _is_semantic_style_recall_active(
+            semantic_owner, active_index, owner_key,
+        )
         if active_index is not None and owner_key and active_index.has_index(owner_key):
             query_vec = style_query_vector
             if query_vec is None and semantic_owner is not None and callable(
@@ -2099,6 +2120,25 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     if style_laya_selected_ids is not None
                     else extract_style_laya_selected_ids(laya_decision)
                 )
+                from companion_v2.decision.turn_intent_bundle import derive_expression_intent
+
+                expr_intent = derive_expression_intent(
+                    laya_decision,
+                    reply_intent=(style_decision or {}).get("reply_intent") if isinstance(style_decision, Mapping) else None,
+                    reply_style=(style_decision or {}).get("reply_style") if isinstance(style_decision, Mapping) else None,
+                    scope_kind="group" if is_group_scope else "private",
+                )
+                intent_vec = None
+                if (
+                    expr_intent is not None
+                    and semantic_owner is not None
+                    and callable(getattr(semantic_owner, "peek_style_query_vector", None))
+                ):
+                    intent_query = expr_intent.to_query_text()
+                    if intent_query:
+                        intent_vec = semantic_owner.peek_style_query_vector(
+                            context, intent_query, owner_key=owner_key
+                        )
                 narrowed, selected_ids = select_semantic_style_contributions(
                     pool,
                     owner_key=owner_key,
@@ -2111,10 +2151,19 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                     style_decision=style_decision,
                     laya_selected_ids=resolved_style_laya_ids,
                     mmr_enabled=bool(mmr_on),
+                    expression_intent=expr_intent,
+                    intent_query_vector=intent_vec,
                 )
                 if selected_ids:
                     expression_signal_ids.extend(selected_ids)
                 return _material_section("表达习惯参考", EXPRESSION_STYLE_INSTRUCTION, narrowed)
+            if semantic_recall_active:
+                # Strict Fail-Empty when semantic recall is enabled/bound but query vector is unavailable.
+                return ""
+        elif semantic_recall_active:
+            # Strict Fail-Empty while semantic style index is warming up or awaiting build:
+            # never fall back to dumping irrelevant blind-rotation rules onto the turn.
+            return ""
 
         if style_decision is not None:
             with validation_batch(runtime, at):
@@ -2252,7 +2301,21 @@ def build_core_reply_prompt(application, context, native_input, *, at, keyword_m
                                if key in prompt_overrides},
         message_alias_map=dict(message_alias_map) if is_group_scope and message_alias_map else None,
         message_alias_meta=dict(message_alias_meta) if is_group_scope and message_alias_meta else None,
+        group_lurking_context=group_lurking_context if is_group_scope else "",
+        cross_window_coverage=cross_window_coverage,
     )
+
+
+def _is_semantic_style_recall_active(semantic_owner, active_index, owner_key: str) -> bool:
+    """Return True when semantic style vector recall is active or warming up for ``owner_key``."""
+    if not owner_key or active_index is None:
+        return False
+    if semantic_owner is not None:
+        from companion_v2.expression.semantic_service import _has_active_style_embedding_binding
+
+        return _has_active_style_embedding_binding(semantic_owner)
+    is_warming = getattr(active_index, "is_warming", None)
+    return bool(callable(is_warming) and is_warming(owner_key))
 
 
 async def prepare_live_style_recall(application, context, native_input, *, timeout_seconds: float = 3.0):

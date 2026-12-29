@@ -39,7 +39,9 @@ class LinkedMemoryHostTests(MultiFixture, unittest.IsolatedAsyncioTestCase):
         service_module = importlib.import_module("astrbot_plugin_memory_companion.core.service")
         self.memory_temp = TemporaryDirectory(); self.addCleanup(self.memory_temp.cleanup)
         service = service_module.MemoryCompanionService(context=self.native, plugin_root=root,
-            data_dir=Path(self.memory_temp.name), config={})
+            data_dir=Path(self.memory_temp.name),
+            # Exercise host injection. The default memory-plugin hook owns its own prompt.
+            config={"private_companion_bridge": {"prefer_memory_companion_memory": False}})
         self.addCleanup(service.close)
         self.store = service.store
         self.plugin = NS(context=self.native, service=service)

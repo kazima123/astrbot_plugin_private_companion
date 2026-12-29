@@ -37,6 +37,12 @@ function loadEngineWindow() {
   return win;
 }
 
+test("registry exposes canonical paths for search and settings navigation", () => {
+  const registry = loadEngineWindow().CompanionSearchRegistry;
+  assert.equal(registry.canonicalSettingPath({group: "life", field: "diary_enabled"}), "role.life.diary_enabled");
+  assert.equal(registry.canonicalSettingPath({group: "forward_intake", field: "max_forwards"}), "runtime.forward_max_forwards");
+});
+
 function makeFakeElement(attrs = {}) {
   const listeners = new Map();
   const el = {
@@ -527,6 +533,9 @@ test("Global search dialog bidirectional open/close animation handles rapid togg
     state: { reduceMotion: false },
     searchScope: "all",
     searchRenderTimer: 0,
+    SEARCH_PROVIDER_BUNDLES: [],
+    searchProvidersWarmStarted: false,
+    areRouteAssetsReady: () => true,
     $: sel => ({ "#searchDialog": dlg, "#globalSearch": inputEl, "#searchButton": searchBtn, "#detailDialog": { open: false } }[sel] || null),
     document: { activeElement: triggerBtn, body: { classList: { contains: () => false } }, documentElement: { dataset: {} } },
     window: { matchMedia: () => ({ matches: reducedPref }) },

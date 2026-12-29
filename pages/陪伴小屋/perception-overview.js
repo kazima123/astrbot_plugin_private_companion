@@ -682,6 +682,36 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (draft.clear_api_key) changes.clear_api_key = true;
     return changes;
   }
+  function balanceSecretPillState({ saved = false, hint = "", draft = "", clear = false, kind = "key" } = {}) {
+    if (clear) return { cls: "is-warn", text: kind === "proxy" ? "⚠ 保存后清除代理" : "⚠ 保存后清除" };
+    if (String(draft || "").trim()) return { cls: "is-pending", text: kind === "proxy" ? "● 待保存新配置 · 点击保存生效" : "● 待保存新密钥 · 点击保存生效" };
+    if (saved) return { cls: "is-saved", text: hint ? `✓ 已保存 · ${hint}` : "✓ 已保存" };
+    return { cls: "is-empty", text: "未配置" };
+  }
+  function balanceSecretPillMarkup(name, opts) {
+    const st = balanceSecretPillState(opts);
+    return `<span class="perception-secret-pill ${st.cls}" data-balance-secret-pill="${esc(name)}">${esc(st.text)}</span>`;
+  }
+  function balanceSecretPlaceholder(saved, hint, emptyText) {
+    if (!saved) return emptyText;
+    return hint ? `已保存（${hint}）· 留空保留` : "已保存；留空保留，输入可更换";
+  }
+  function syncBalanceSecretPill(form, name) {
+    if (!form || !balanceConfig || !balanceDraft) return;
+    const spec = {
+      api_key: { saved: balanceConfig.has_api_key, hint: balanceConfig.api_key_hint || "", draft: balanceDraft.api_key, clear: balanceDraft.clear_api_key, kind: "key" },
+      advanced_api_key: { saved: balanceConfig.has_advanced_api_key, hint: balanceConfig.advanced_api_key_hint || "", draft: balanceDraft.advanced_api_key, clear: balanceDraft.clear_advanced_api_key, kind: "key" },
+      advanced_access_token: { saved: balanceConfig.has_advanced_access_token, hint: balanceConfig.advanced_access_token_hint || "", draft: balanceDraft.advanced_access_token, clear: balanceDraft.clear_advanced_access_token, kind: "key" },
+      advanced_proxy_url: { saved: balanceConfig.has_advanced_proxy_url, hint: balanceConfig.advanced_proxy_url_hint || "", draft: balanceDraft.advanced_proxy_url, clear: balanceDraft.clear_advanced_proxy_url, kind: "proxy" },
+    }[name];
+    if (!spec) return;
+    const pill = form.querySelector?.(`[data-balance-secret-pill="${name}"]`);
+    if (!pill) return;
+    const st = balanceSecretPillState(spec);
+    pill.classList.remove("is-empty", "is-saved", "is-pending", "is-warn");
+    pill.classList.add(st.cls);
+    pill.textContent = st.text;
+  }
   function balanceConfigMarkup() {
     if (!balanceExpanded) return "";
     if (balanceConfigLoading && !balanceConfig) return '<div id="perception-balance-source" class="perception-balance-config" role="status">正在读取余额数据源…</div>';
@@ -726,9 +756,9 @@ window.CompanionPerceptionOverviewPage = (() => {
         pattern="[1-9][0-9]{0,18}" placeholder="默认使用令牌所属账号" value="${esc(draft.user_id)}" ${busy || draft.clear_configuration ? "disabled" : ""}></label>
       <label class="perception-balance-field"><span>额度单位除数</span><input name="value_divisor" data-balance-field="value_divisor" type="text" inputmode="decimal" autocomplete="off" maxlength="64"
         value="${esc(draft.value_divisor)}" ${busy || draft.clear_configuration ? "disabled" : ""} required></label>
-      <label class="perception-balance-field"><span>NewAPI 管理令牌（nap_）</span><input name="api_key" data-balance-field="api_key" type="password" autocomplete="new-password" maxlength="4096"
-        value="${esc(draft.api_key)}" placeholder="${balanceConfig.has_api_key ? "已保存；留空保留当前令牌，输入新令牌可更换" : "输入带 profile:read 权限的个人访问令牌"}"
-        ${busy || draft.clear_configuration ? "disabled" : ""}></label>
+      <label class="perception-balance-field"><span class="perception-secret-label-row"><span>NewAPI 管理令牌（nap_）</span>${balanceSecretPillMarkup("api_key", { saved: balanceConfig.has_api_key, hint: balanceConfig.api_key_hint || "", draft: draft.api_key, clear: draft.clear_api_key })}</span><input name="api_key" data-balance-field="api_key" type="password" autocomplete="new-password" maxlength="4096"
+        value="${esc(draft.api_key)}" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_api_key, balanceConfig.api_key_hint || "", "输入带 profile:read 权限的个人访问令牌"))}"
+        ${busy || draft.clear_configuration || draft.clear_api_key ? "disabled" : ""}></label>
       <p class="perception-balance-note">查询使用个人访问令牌（需 profile:read），不是模型调用用的 sk- Key。额度按 NewAPI 的 QuotaPerUnit 换算；留空时使用 500000。</p>
       </fieldset>
       <label class="perception-balance-clear perception-balance-mode"><input type="checkbox" name="advanced_enabled" data-balance-field="advanced_enabled" ${draft.advanced_enabled ? "checked" : ""} ${busy || draft.clear_configuration ? "disabled" : ""}><span>启用高级设置</span><small>开启后禁用上方旧表单，只使用下面的独立配置；关闭后恢复旧配置。</small></label>
@@ -740,15 +770,15 @@ window.CompanionPerceptionOverviewPage = (() => {
           ${draft.advanced_provider_id && !(balanceConfig.astrbot_providers || []).some(item => item.id === draft.advanced_provider_id) ? `<option value="${esc(draft.advanced_provider_id)}" selected disabled>${esc(draft.advanced_provider_id)}（已失效，请重新选择）</option>` : ""}
         </select></label><p class="perception-balance-note">仅由后端读取供应商连接配置，不回显或复制 Key；每次查询读取最新配置。多 Key 使用首个非空且可解析的 Key。未设置代理则直连，代理错误不会回退直连。余额接口仍由下方脚本定义，NewAPI 管理令牌不能用模型 API Key 替代。</p>` : `
         <label class="perception-balance-field"><span>基础地址（可选，{{baseUrl}}）</span><input name="advanced_base_url" data-balance-field="advanced_base_url" type="url" maxlength="2048" placeholder="https://provider.example.com" value="${esc(draft.advanced_base_url)}"></label>
-        <label class="perception-balance-field"><span>API Key（{{apiKey}}）</span><input name="advanced_api_key" data-balance-field="advanced_api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="${balanceConfig.has_advanced_api_key ? "已保存；留空保留，输入可更换" : "按接口需要填写"}" value="${esc(draft.advanced_api_key)}"></label>
+        <label class="perception-balance-field"><span class="perception-secret-label-row"><span>API Key（{{apiKey}}）</span>${balanceSecretPillMarkup("advanced_api_key", { saved: balanceConfig.has_advanced_api_key, hint: balanceConfig.advanced_api_key_hint || "", draft: draft.advanced_api_key, clear: draft.clear_advanced_api_key })}</span><input name="advanced_api_key" data-balance-field="advanced_api_key" type="password" autocomplete="new-password" maxlength="4096" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_advanced_api_key, balanceConfig.advanced_api_key_hint || "", "按接口需要填写"))}" value="${esc(draft.advanced_api_key)}"${draft.clear_advanced_api_key ? " disabled" : ""}></label>
         <label class="perception-balance-clear"><input name="clear_advanced_api_key" data-balance-field="clear_advanced_api_key" type="checkbox" ${draft.clear_advanced_api_key ? "checked" : ""}><span>清除已保存的高级 API Key</span></label>`}
-        <label class="perception-balance-field"><span>NewAPI 访问令牌（{{accessToken}}）</span><input name="advanced_access_token" data-balance-field="advanced_access_token" type="password" autocomplete="new-password" maxlength="4096" placeholder="${balanceConfig.has_advanced_access_token ? "已保存；留空保留，输入可更换" : "使用 newapi 预设时填写"}" value="${esc(draft.advanced_access_token)}"></label>
+        <label class="perception-balance-field"><span class="perception-secret-label-row"><span>NewAPI 访问令牌（{{accessToken}}）</span>${balanceSecretPillMarkup("advanced_access_token", { saved: balanceConfig.has_advanced_access_token, hint: balanceConfig.advanced_access_token_hint || "", draft: draft.advanced_access_token, clear: draft.clear_advanced_access_token })}</span><input name="advanced_access_token" data-balance-field="advanced_access_token" type="password" autocomplete="new-password" maxlength="4096" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_advanced_access_token, balanceConfig.advanced_access_token_hint || "", "使用 newapi 预设时填写"))}" value="${esc(draft.advanced_access_token)}"${draft.clear_advanced_access_token ? " disabled" : ""}></label>
         <label class="perception-balance-field"><span>NewAPI 用户 ID（{{userId}}）</span><input name="advanced_user_id" data-balance-field="advanced_user_id" type="text" inputmode="numeric" maxlength="19" placeholder="使用 newapi 预设时填写" value="${esc(draft.advanced_user_id)}"></label>
         <label class="perception-balance-clear"><input name="clear_advanced_access_token" data-balance-field="clear_advanced_access_token" type="checkbox" ${draft.clear_advanced_access_token ? "checked" : ""}><span>清除已保存的 NewAPI 访问令牌</span></label>
         <div class="perception-balance-presets"><label class="perception-balance-field"><span>内置预设模板</span><select name="advanced_preset" data-balance-preset>${[["generic","通用"],["newapi","newapi"],["sub2api","sub2api"]].map(([value,label]) => `<option value="${value}" ${balancePreset === value ? "selected" : ""}>${label}</option>`).join("")}</select></label><button type="button" data-balance-load-preset>载入</button><button type="button" data-balance-restore-default>恢复默认</button></div>
         <label class="perception-balance-field perception-balance-script"><span>请求与提取脚本</span><textarea name="advanced_script" data-balance-field="advanced_script" rows="16" maxlength="16384" spellcheck="false">${esc(draft.advanced_script)}</textarea></label>
         <p class="perception-balance-note">使用 ({ request: {...}, extractor: function(response) {...} })；支持 ES2020 语法，返回单个对象。request 支持 url、method、headers、字符串 body；{{baseUrl}}、{{apiKey}}、{{accessToken}}、{{userId}} 在脚本字符串中安全展开，支持随后调用 .replace() 等字符串方法。返回字段：isValid、invalidMessage、remaining、unit、planName、total、used、extra。金额为最终值，不再使用旧除数；缺少 remaining 时可由 total - used 计算。异步函数、多账户数组及脚本内联网不受支持。请用变量填写密钥，不要写入脚本。</p>
-        ${!draft.advanced_from_astrbot ? `<label class="perception-balance-field"><span>专用代理（可选）</span><input name="advanced_proxy_url" data-balance-field="advanced_proxy_url" type="password" autocomplete="new-password" maxlength="2048" placeholder="${balanceConfig.has_advanced_proxy_url ? "已保存；留空保留，输入可更换" : "http://host:port 或 socks5://user:password@host:port"}" value="${esc(draft.advanced_proxy_url)}"></label>
+        ${!draft.advanced_from_astrbot ? `<label class="perception-balance-field"><span class="perception-secret-label-row"><span>专用代理（可选）</span>${balanceSecretPillMarkup("advanced_proxy_url", { saved: balanceConfig.has_advanced_proxy_url, hint: balanceConfig.advanced_proxy_url_hint || "", draft: draft.advanced_proxy_url, clear: draft.clear_advanced_proxy_url, kind: "proxy" })}</span><input name="advanced_proxy_url" data-balance-field="advanced_proxy_url" type="password" autocomplete="new-password" maxlength="2048" placeholder="${esc(balanceSecretPlaceholder(balanceConfig.has_advanced_proxy_url, balanceConfig.advanced_proxy_url_hint || "", "http://host:port 或 socks5://user:password@host:port"))}" value="${esc(draft.advanced_proxy_url)}"${draft.clear_advanced_proxy_url ? " disabled" : ""}></label>
         <label class="perception-balance-clear"><input name="clear_advanced_proxy_url" data-balance-field="clear_advanced_proxy_url" type="checkbox" ${draft.clear_advanced_proxy_url ? "checked" : ""}><span>清除已保存的专用代理，改为直连</span></label>` : ""}
       </fieldset>` : ""}
       ${balanceConfig.source === "plugin" ? `<label class="perception-balance-clear"><input type="checkbox" name="clear_configuration" data-balance-field="clear_configuration" ${draft.clear_configuration ? "checked" : ""} ${busy ? "disabled" : ""}><span>移除本页保存的数据源</span><small>移除后会继续使用插件环境配置（如果已设置）。</small></label>` : ""}
@@ -1303,44 +1333,59 @@ window.CompanionPerceptionOverviewPage = (() => {
     const healthBlocked = /consent|capability_role_disabled|reality_provider|reality_tool/.test(realityResult.reason || "");
     const huaweiReady = huaweiHealthState === "ready";
     const huaweiBound = huaweiReady && huaweiHealth?.bound === true;
-    const mobileSnap = huaweiReady && huaweiHealth?.mobile_snapshots && huaweiHealth.mobile_snapshots.available === true
+    const mobileHistory = huaweiReady && huaweiHealth?.mobile_snapshots?.available === true
       ? huaweiHealth.mobile_snapshots : null;
+    const mobileSnap = mobileHistory?.fresh === false ? null : mobileHistory;
     const mobileSourceLabelMap = { healthkit: "Apple 健康", health_connect: "Health Connect", mi_fitness: "小米健康", huawei_health: "华为手机端", samsung_health: "三星健康", garmin: "Garmin", custom: "自定义手机端" };
     const mobileSnapSource = mobileSnap ? (mobileSourceLabelMap[mobileSnap.latest_source] || mobileSnap.latest_source || "手机端") : "";
-    const huaweiLatest = huaweiBound && huaweiHealth?.latest && typeof huaweiHealth.latest === "object"
+    const huaweiLatest = huaweiBound && huaweiHealth.summary_available !== false && huaweiHealth.latest?.summary
       ? huaweiHealth.latest : null;
-    const huaweiSummary = huaweiLatest && typeof huaweiLatest.summary === "string"
-      ? huaweiLatest.summary.split("\n").map(line => line.trim()).find(Boolean) || "" : "";
-    const healthTitleValue = mobileSnap
-      ? `${mobileSnapSource} · 已同步 ${Number(mobileSnap.total_days) || 0} 天（最近 ${mobileSnap.latest_date || "近期"}）`
-      : huaweiBound
-        ? huaweiLatest ? huaweiSummary.slice(0, 120) : "华为云端已绑定 · 尚无摘要"
-        : healthAvailable ? healthValue
-          : huaweiReady ? "支持手机端同步或华为直连"
-            : huaweiHealthState === "error" ? "运动健康状态暂不可读"
-              : "正在读取运动健康";
-    const healthTitleDetail = mobileSnap
-      ? `跨平台健康快照 · ${ageLabel(mobileSnap.latest_captured_at)} · 无需华为账号，只作交流背景`
-      : huaweiBound
-        ? huaweiLatest ? `华为运动健康 · ${ageLabel(huaweiLatest.observed_at)} · 只作交流背景，不做医疗判断`
-          : "华为账号已绑定；在「健康感知」页拉取最新摘要"
-        : healthAvailable ? `手机端最近授权上报 ${ageLabel(health.captured_at)} · 只作交流背景`
-          : huaweiReady ? "iOS / Android 配对手机 App 后自动同步；华为用户也可在「健康感知」页直连绑定"
-            : huaweiHealthState === "error" ? huaweiHealthError || "运动健康状态暂不可读，请到健康感知页重新读取"
-              : healthSourceDisabled ? "在「感知 → 健康感知」开启健康摘要；支持手机端自动同步或华为账号直连。"
-                : healthReason === "no_recent_telemetry" ? "接收已开启，等待手机端下一次上报；刷新不会触发采集。"
-                  : healthReason === "telemetry_expired" ? "上次上报已超过有效期；等手机重新上报后再使用。"
-                    : healthBlocked ? "在「健康感知」页开启健康感知，支持手机端跨平台同步或华为账号直连。"
-                      : "支持手机端跨平台同步（Apple 健康 / Health Connect / 小米等）或华为账号云端直连。";
-    const healthState = (mobileSnap || (huaweiBound && huaweiLatest) || healthAvailable) ? "ready"
-      : huaweiBound ? "pending" : huaweiReady ? "off" : huaweiHealthState === "error" ? "pending"
-        : healthSourceDisabled || healthBlocked ? "off" : "pending";
-    const healthTag = mobileSnap ? "手机跨平台"
-      : huaweiBound ? (huaweiLatest ? "华为已同步" : "待拉取")
-        : healthAvailable ? "手机快照" : huaweiReady ? "未接入"
-          : huaweiHealthState === "error" ? "读取失败" : "读取中";
-    channel("device-health", "devices", {tab:tabHealth, icon:"heart-pulse", title:"运动健康",
-      value:healthTitleValue, detail:healthTitleDetail, state:healthState, tag:healthTag});
+    function healthReading() {
+      if (mobileSnap) {
+        return {
+          value: `${mobileSnapSource} · 已同步 ${Number(mobileSnap.total_days) || 0} 天（最近 ${mobileSnap.latest_date || "近期"}）`,
+          detail: `跨平台健康快照 · ${ageLabel(mobileSnap.latest_captured_at)} · 无需华为账号，只作交流背景`,
+          state: "ready", tag: "手机跨平台",
+        };
+      }
+      if (huaweiLatest) {
+        const lines = String(huaweiLatest.summary).split("\n").map(line => line.trim()).filter(Boolean);
+        const headline = /^【[^】]+】$/.test(lines[0]) ? lines.slice(0, 2).join(" ") : lines[0];
+        return {
+          value: (headline || "华为运动健康").slice(0, 120),
+          detail: `华为运动健康 · ${ageLabel(huaweiLatest.observed_at)} · 只作交流背景，不做医疗判断`,
+          state: "ready", tag: "华为已同步",
+        };
+      }
+      if (healthAvailable) {
+        return {value: healthValue, detail: `手机端最近授权上报 ${ageLabel(health.captured_at)} · 只作交流背景`,
+          state: "ready", tag: "手机快照"};
+      }
+      if (huaweiBound) {
+        const expired = huaweiHealth.token?.cached && !(huaweiHealth.token.left > 0);
+        return {
+          value: huaweiHealth.latest ? "华为健康摘要已过期" : "华为云端已绑定 · 尚无摘要",
+          detail: "请在「健康感知」页拉取最新摘要" + (expired ? "，按提示完成华为验证" : ""),
+          state: "pending", tag: expired ? "待验证" : "待拉取",
+        };
+      }
+      if (mobileHistory) {
+        return {value: "手机健康快照已过期", detail: `最近上报 ${ageLabel(mobileHistory.latest_captured_at)} · 请在手机端重新同步`,
+          state: "pending", tag: "待同步"};
+      }
+      if (huaweiReady) {
+        return {value: "支持手机端同步或华为直连", detail: "在「健康感知」页查看手机同步状态或绑定华为账号",
+          state: "off", tag: "未接入"};
+      }
+      if (huaweiHealthState === "error") {
+        return {value: "运动健康状态暂不可读", detail: huaweiHealthError || "请到健康感知页重新读取",
+          state: "pending", tag: "读取失败"};
+      }
+      return {value: "正在读取运动健康", detail: healthValue,
+        state: healthSourceDisabled || healthBlocked ? "off" : "pending", tag: "读取中"};
+    }
+    const reading = healthReading();
+    channel("device-health", "devices", {tab:tabHealth, icon:"heart-pulse", title:"运动健康", ...reading});
     channel("device-camera", "devices", {tab:"config-screen:perception-detail-reality-access", icon:"camera", title:"摄像头",
       value:cameraValue,
       detail:cameraExplicitlyOff ? "打开摄像头设置，检查总开关和当前用户权限。"
@@ -1634,8 +1679,8 @@ window.CompanionPerceptionOverviewPage = (() => {
       deviceReading("device-phone", "手机状态", phoneValue,
         phoneAvailable ? `最近上报 ${ageLabel(device.last_report_at || activity.last_report_at || realityResult.captured_at)}` : "");
       const health = channelById("device-health");
-      if (health) itemPreviewMarkup.set("device-health", previewCard({title:"运动健康", state:healthState, tag:healthTag,
-        body:(!mobileSnap && huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", healthTitleValue], ["来源与时效", healthTitleDetail]])),
+      if (health) itemPreviewMarkup.set("device-health", previewCard({title:"运动健康", state:reading.state, tag:reading.tag,
+        body:(!mobileSnap && huaweiLatest?.summary ? healthSummaryMarkup(huaweiLatest.summary) : previewFields([["当前摘要", reading.value], ["来源与时效", reading.detail]])),
         note:"健康摘要只作为交流背景，不做医疗判断，也不逐项播报指标。"}));
       deviceReading("device-camera", "最近单帧", cameraValue, cameraResult.state === "available"
         ? [cameraResult.purpose, ageLabel(cameraResult.captured_at)].filter(Boolean).join(" · ") : "");
@@ -1835,13 +1880,15 @@ window.CompanionPerceptionOverviewPage = (() => {
     // 保留工作区处理逻辑
     const page = root.parentElement;
     const mihomePanel = page?.querySelector("#perception-detail-mihome");
-    if (mihomePanel) {
+    const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
+    // 新面板由内置扩展管理，概览刷新只更新旧版的只读目录。
+    const hasConsole = mihomeWorkspace?.hasAttribute?.("data-mihome-console");
+    if (mihomePanel && !hasConsole) {
       if (mihomePanel.dataset?.perceptionSingleHidden !== undefined) {
         mihomePanel.dataset.perceptionSingleHidden = mihomeEnabled ? "0" : "1";
       } else mihomePanel.hidden = !mihomeEnabled;
     }
-    const mihomeWorkspace = page?.querySelector("#mihomeStatusWorkspace");
-    if (mihomeWorkspace) mihomeWorkspace.innerHTML = mihomeEnabled
+    if (mihomeWorkspace && !hasConsole) mihomeWorkspace.innerHTML = mihomeEnabled
       ? `<p class="perception-mihome-note">${mihomeStatus.snapshot_at ? `设备目录最近同步 <time title="${esc(mihomeStatus.snapshot_at)}">${esc(formatLocalTimestamp(mihomeStatus.snapshot_at))}</time>。` : "当前展示米家扩展缓存的设备目录状态。"} 状态未知时不会调用设备接口补采。</p>${configuredDevices.length
         ? `<ul>${configuredDevices.map(item => `<li class="perception-mihome-device"><span><strong>${esc(item.name || item.aliases?.[0] || "未命名设备")}</strong><small>${esc((item.aliases || []).join("、") || "未设置别名")}</small></span><b class="state-${item.online === true ? "online" : item.online === false ? "offline" : "unknown"}">${item.online === true ? "在线" : item.online === false ? "离线" : "未核实"}</b></li>`).join("")}</ul>`
         : `<p class="memory-notice" role="status">只读状态已启用，暂时没有已映射设备。</p>`}` : "";
@@ -1895,7 +1942,7 @@ window.CompanionPerceptionOverviewPage = (() => {
     huaweiHealthError = "";
     beginRefresh("huaweiHealth", huaweiHealthState, () => { huaweiHealthState = "loading"; });
     try {
-      const value = product.unwrap(await product.request("GET", "huawei-health/status", null, {timeoutMs:15000}));
+      const value = product.unwrap(await product.request("GET", "huawei-health/status", {refresh:"1"}, {timeoutMs:15000}));
       if (!validRoot(ticket)) return;
       huaweiHealth = value && typeof value === "object" ? value : null;
       huaweiHealthState = "ready";
@@ -2305,6 +2352,19 @@ window.CompanionPerceptionOverviewPage = (() => {
     if (hadDraftObservation) clearBalanceResult();
     else rememberBalanceCache();
     const form = field.closest?.("[data-balance-form]");
+    if (["api_key", "advanced_api_key", "advanced_access_token", "advanced_proxy_url"].includes(name)) {
+      if (String(balanceDraft[name] || "").trim()) balanceDraft["clear_" + name] = false;
+      syncBalanceSecretPill(form, name);
+    } else if (["clear_api_key", "clear_advanced_api_key", "clear_advanced_access_token", "clear_advanced_proxy_url"].includes(name)) {
+      const targetName = name.slice(6);
+      const targetInput = form?.querySelector?.(`[name="${targetName}"]`);
+      if (balanceDraft[name]) {
+        balanceDraft[targetName] = "";
+        if (targetInput) targetInput.value = "";
+      }
+      if (targetInput) targetInput.disabled = Boolean(balanceDraft[name]);
+      syncBalanceSecretPill(form, targetName);
+    }
     const result = form?.querySelector("[data-balance-test-result]");
     if (result && hadDraftObservation) result.hidden = true;
     const test = form?.querySelector("[data-balance-test]");
@@ -2852,6 +2912,7 @@ window.CompanionPerceptionOverviewPage = (() => {
   }
   function refreshDevice(itemId) {
     if (itemId === "device-mihome") return refreshMihome();
+    if (itemId === "device-health") return refreshHuaweiHealth();
     return refreshRuntime();
   }
   return {mount, unmount, suspend, resume, hasRenderedOverview, isFresh, invalidateCache, select, preview, refresh:refreshRuntime, refreshDevice, upcomingDates};

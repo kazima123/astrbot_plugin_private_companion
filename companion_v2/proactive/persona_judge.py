@@ -375,8 +375,8 @@ class JudgeVerdict:
                 "task_id": self.task_id or None, "category": self.category}
 
 
-JUDGE_DIALOGUE_TURN_LIMIT = 6
-JUDGE_DIALOGUE_MAX_CHARS = 1800
+JUDGE_DIALOGUE_TURN_LIMIT = 12
+JUDGE_DIALOGUE_MAX_CHARS = 3200
 JUDGE_HISTORY_ITEM_LIMIT = 3
 JUDGE_SAME_TURN_MAX_CHARS = 8192
 
@@ -402,7 +402,7 @@ def _slim_judge_dialogue(dialogue):
     return tuple(reversed(kept))
 
 
-def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, multi_turn_history=()):
+def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, multi_turn_history=(), persona_examples=None):
     """Review the finished body against the verified conversation."""
     overrides = prompt_overrides or {}
     local_fields = job.get("local") or {}
@@ -522,11 +522,24 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
         EXPRESSION_REVIEW_INSTRUCTION if expression_rules else "",
         (dedup_instruction + "确认草稿只是重述时，给出 drop。") if dedup_instruction else "",
     )))
+    judge_schema = {
+        "type": "object",
+        "required": ["decision", "score", "reason"],
+        "additionalProperties": False,
+        "properties": {
+            "decision": {"type": "string", "enum": sorted(DECISIONS)},
+            "score": {"type": "integer", "minimum": 0, "maximum": 100},
+            "reason": {"type": "string", "minLength": 1, "maxLength": 200},
+            "category": {"type": "string", "enum": sorted(REVIEW_CATEGORIES)},
+            "text": {"type": "string", "maxLength": 2000},
+        },
+    }
     request = PromptRequest(trigger, stable_role_instruction,
                             SealedForegroundContext(tuple(materials), (), ()),
                             PROACTIVE_SHARED_SYSTEM_INSTRUCTION,
                             job["context"].role_binding, output_format=OUTPUT_FORMAT,
                             response_format="json_object",
+                            response_schema_json=json.dumps(judge_schema),
                             user_instruction=round_guidance)
     if shared_system_prefix:
         from .cache_sharing import apply_cache_sharing
@@ -534,6 +547,7 @@ def judge_request(job, *, prompt_overrides=None, shared_system_prefix=None, mult
             request,
             shared_system_prefix=shared_system_prefix,
             multi_turn_history=multi_turn_history,
+            persona_examples=persona_examples,
         )
     return request
 

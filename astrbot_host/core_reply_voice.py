@@ -20,8 +20,13 @@ from companion_v2.conversation.multimodal_gate import (
     evaluate_voice_turn_gate,
     resolve_gate_engine,
 )
+from companion_v2.conversation.segment_control import LLM_SEGMENT_MARKER
+from companion_v2.conversation.segmentation import TRAILING_BUBBLE_COMMA_CHARS
 from companion_v2.conversation.text_processing import markdown_code_runs, unwrap_text_emit_calls
-from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig
+from companion_v2.conversation.asmr_adapters import AsmrRuntimeConfig, resolve_effective_voice_cue
+from companion_v2.conversation.voice_prosody import (
+    choose_shape, extract_emotion_cues, local_rate_for, policy_rhythm_hint, shape_from_policy,
+)
 from companion_v2.conversation.voice_reply import (
     HEAD_START_FIRST_CHUNK_CHARS,
     HEAD_START_THRESHOLD_CHARS,
@@ -46,6 +51,7 @@ from companion_v2.conversation.voice_reply import (
     with_minimal_persona_mode,
     wrap_authored_speech,
 )
+from .audio.qq_voice import is_qq_voice_platform, normalize_qq_voice_base64
 from .core_reply import CORE_REPLY_CONTEXT_EXTRA
 from .core_reply_presentation import core_reply_presentation
 from companion_v2.conversation.voice_markup import (
@@ -636,6 +642,9 @@ def voice_turn_note(prepared, *, event=None):
             notes.append("本轮已命中语音请求：请按系统语音规则输出语音标签。")
         else:
             notes.append("本轮语音可用：可按语境自主决定是否输出语音标签。")
+        hint = policy_rhythm_hint(active_policy)
+        if hint:
+            notes.append(hint)
         if active_policy.language != "zh" and active_policy.foreign_text_mode == "translation":
             notes.append(
                 "每段外语先写语音标签，紧接一份完整中文译文，这份译文就是给对方看的回复。"
@@ -754,6 +763,27 @@ def voice_prompt_instruction(
     ) if part)
 
 
+def _voice_render_context(prepared):
+    """Return full task context, or synthetic lightweight render context for TTS."""
+    if not isinstance(prepared, Mapping):
+        return None
+    context = prepared.get("context")
+    return context if context is not None else prepared.get("voice_render_context")
+
+
+def _voice_scope_kind(prepared, context=None):
+    """Resolve ``"group"`` / ``"private"`` scope kind for TTS overrides and cooldowns."""
+    target = context if context is not None else _voice_render_context(prepared)
+    kind = getattr(getattr(getattr(target, "scope", None), "kind", None), "value", None)
+    if kind is not None:
+        return kind
+    if isinstance(prepared, Mapping):
+        channel = str(prepared.get("channel") or "").strip().lower()
+        if channel in ("group", "private"):
+            return channel
+    return None
+
+
 def _cleanup_voice_policy(prepared):
     """Return active voice policy, or configured model-tag policy for non-voice turn cleanup."""
     if not isinstance(prepared, Mapping):
@@ -780,6 +810,7 @@ def observe_core_voice_response(event, response, *, final=True):
     prepared = core.get("prepared")
     policy = prepared.get("voice_reply_policy") if isinstance(prepared, Mapping) else None
     cleanup_policy = _cleanup_voice_policy(prepared)
+    strip_cues = bool(isinstance(policy, VoiceReplyPolicy) and getattr(policy, "language", "zh") != "zh")
     singsing = bool(isinstance(prepared, Mapping) and (
         prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
     ))
@@ -787,12 +818,14 @@ def observe_core_voice_response(event, response, *, final=True):
     chain = getattr(result_chain, "chain", None)
     if isinstance(chain, list):
         text = _plain_text(result_chain)
-        visible, spans, cleaned = _clean_plain_runs(result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing)
+        visible, spans, cleaned = _clean_plain_runs(
+            result_chain, cleanup_policy, unwrap_calls=False, singsing=singsing, strip_stage_cues=strip_cues,
+        )
         if visible != text:
             chain[:] = cleaned.chain
     else:
         text = getattr(response, "completion_text", "") or ""
-        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing)
+        visible, spans = separate_spoken(text, cleanup_policy, singsing=singsing, strip_stage_cues=strip_cues)
         if visible != text:
             response.completion_text = visible
     if isinstance(policy, VoiceReplyPolicy):
@@ -898,7 +931,10 @@ def capture_core_voice_message(event, message):
     singsing = bool(isinstance(prepared, Mapping) and (
         prepared.get("voice_singsing_enabled") or prepared.get("configured_voice_singsing_enabled")
     ))
-    visible, spans, cleaned = _clean_plain_runs(message, cleanup_policy, singsing=singsing)
+    strip_cues = bool(isinstance(policy, VoiceReplyPolicy) and getattr(policy, "language", "zh") != "zh")
+    visible, spans, cleaned = _clean_plain_runs(
+        message, cleanup_policy, singsing=singsing, strip_stage_cues=strip_cues,
+    )
     if spans and isinstance(policy, VoiceReplyPolicy):
         existing_authored = core.get("_voice_authored") if isinstance(core, dict) else None
         singing_flag = bool(
@@ -986,28 +1022,157 @@ def _find_authored_span(authored_visible, needle, cursor):
     return orig_indices[match_start], orig_indices[match_end] + 1
 
 
+def _find_authored_span_skipping_ranges(visible, needle, cursor, skip_ranges=()):
+    """Locate ``needle`` from ``cursor`` without ever matching inside skipped/recalled ranges."""
+    if not skip_ranges:
+        return _find_authored_span(visible, needle, cursor)
+    search_pos = cursor
+    while search_pos <= len(visible):
+        jumped = False
+        for r_start, r_end in skip_ranges:
+            if r_start <= search_pos < r_end:
+                search_pos = r_end
+                jumped = True
+                break
+        if jumped:
+            continue
+        start, end = _find_authored_span(visible, needle, search_pos)
+        if start < 0:
+            return -1, -1
+        overlap_end = None
+        for r_start, r_end in skip_ranges:
+            if start < r_end and end > r_start:
+                overlap_end = max(overlap_end or 0, r_end)
+        if overlap_end is not None:
+            search_pos = max(search_pos + 1, overlap_end)
+            continue
+        return start, end
+    return -1, -1
+
+
 def _captured_speech(core, visible):
     authored = core.get("_voice_authored") if isinstance(core, dict) else None
     if not authored:
         return ""
+    authored["last_matched_indices"] = ()
+    authored["last_matched_spans"] = ()
     needle = visible.strip()
-    start, end = _find_authored_span(authored["visible"], needle, authored["cursor"])
+    recalled_ranges = authored.get("recalled_visible_ranges") or ()
+    start, end = _find_authored_span_skipping_ranges(
+        authored["visible"], needle, authored["cursor"], recalled_ranges,
+    )
     if start < 0:
         return ""
     authored["cursor"] = end
+    span_slots = authored.get("span_slots") if isinstance(authored.get("span_slots"), (list, tuple)) else ()
+    span_block_seqs = (
+        authored.get("span_block_seqs")
+        if isinstance(authored.get("span_block_seqs"), (list, tuple))
+        else ()
+    )
+    suppressed_indices = authored.get("suppressed_indices") or ()
+    block_end_offsets = (
+        authored.get("block_end_offsets")
+        if isinstance(authored.get("block_end_offsets"), Mapping)
+        else {}
+    )
+    recalled_indices = authored.get("recalled_indices") or ()
+    active_block_seq = core.get("_voice_active_block_seq")
+    active_route = core.get("_multitarget_active_route")
+    in_multitarget_route = isinstance(active_route, Mapping)
+    active_slot = (
+        str(active_route.get("slot") or "")
+        if in_multitarget_route and active_route.get("valid")
+        else ""
+    )
+    visible_full = authored["visible"]
     selected = []
+    matched_indices = []
+    matched_spans = []
     for index, (position, speech) in enumerate(authored["spans"]):
+        if index in recalled_indices:
+            continue
+        if span_slots and index < len(span_slots):
+            owner_slot = span_slots[index]
+            if owner_slot and active_slot and owner_slot != active_slot:
+                continue
+            if owner_slot and not active_slot and in_multitarget_route:
+                continue
+            if not owner_slot and active_slot:
+                continue
+        if (
+            active_block_seq is not None
+            and span_block_seqs
+            and index < len(span_block_seqs)
+            and span_block_seqs[index] != active_block_seq
+        ):
+            continue
         displayed = visible_speech(speech)
         cue = speech_delivery_cue(speech)
-        if authored["visible"].startswith(displayed, position):
+        if visible_full.startswith(displayed, position):
             left, right = max(start, position), min(end, position + len(displayed))
             if right > left:
                 piece = slice_speech(speech, left - position, right - position)
                 piece = wrap_authored_speech(piece, cue=cue)
                 selected.append(piece)
+                authored["used"].add(index)
+                matched_indices.append(index)
+                matched_spans.append((index, left, piece))
         elif index not in authored["used"] and start <= position < end:
             selected.append(speech)
             authored["used"].add(index)
+            matched_indices.append(index)
+            matched_spans.append((index, position, speech))
+        elif (
+            index not in authored["used"]
+            and index in suppressed_indices
+            and position >= end
+        ):
+            gap = visible_full[end:position].strip()
+            if not gap or (len(gap) == 1 and gap in TRAILING_BUBBLE_COMMA_CHARS):
+                tail_after_pos = visible_full[position:].lstrip(" \t\r\n")
+                if (
+                    not gap
+                    and tail_after_pos
+                    and tail_after_pos[0] in TRAILING_BUBBLE_COMMA_CHARS
+                ):
+                    tail_after_comma = tail_after_pos[1:].lstrip(" \t\r\n")
+                else:
+                    tail_after_comma = None
+                block_end = (
+                    block_end_offsets.get(active_block_seq)
+                    if active_block_seq is not None
+                    else None
+                )
+                block_gap = (
+                    visible_full[position:block_end].strip()
+                    if isinstance(block_end, int) and position <= block_end
+                    else None
+                )
+                at_bubble_boundary = (
+                    not tail_after_pos
+                    or tail_after_pos.startswith(LLM_SEGMENT_MARKER)
+                    or (
+                        tail_after_comma is not None
+                        and (not tail_after_comma or tail_after_comma.startswith(LLM_SEGMENT_MARKER))
+                    )
+                    or (
+                        block_gap is not None
+                        and (
+                            not block_gap
+                            or (not gap and len(block_gap) == 1 and block_gap in TRAILING_BUBBLE_COMMA_CHARS)
+                        )
+                    )
+                )
+                if at_bubble_boundary:
+                    selected.append(speech)
+                    authored["used"].add(index)
+                    matched_indices.append(index)
+                    matched_spans.append((index, position, speech))
+                    if position > authored["cursor"]:
+                        authored["cursor"] = position
+    authored["last_matched_indices"] = tuple(matched_indices)
+    authored["last_matched_spans"] = tuple(matched_spans)
     joined = "\n".join(selected)
     if not joined:
         return ""
@@ -1137,9 +1302,14 @@ def _already_checked_code(core, source):
     return bool(segment and segment in authored)
 
 
-def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False):
+def _clean_plain_runs(message, policy, *, unwrap_calls=True, singsing=False, strip_stage_cues=None):
     def separate(text):
-        return separate_spoken(unwrap_text_emit_calls(text) if unwrap_calls else text, policy, singsing=singsing)
+        return separate_spoken(
+            unwrap_text_emit_calls(text) if unwrap_calls else text,
+            policy,
+            singsing=singsing,
+            strip_stage_cues=strip_stage_cues,
+        )
 
     if isinstance(message, str):
         visible, spans = separate(message)
@@ -1325,6 +1495,22 @@ def _build_stereo_file_component(file_value: str, audio_data: Mapping, chunk: st
         return Record(file=file_value, text=chunk)
 
 
+def _voice_platform_type(event) -> str:
+    getter = getattr(event, "get_platform_name", None)
+    if callable(getter):
+        try:
+            platform = str(getter() or "")
+            if platform:
+                return platform
+        except Exception:
+            pass
+    return str(getattr(getattr(event, "platform_meta", None), "name", "") or "")
+
+
+def _voice_platform(event, context) -> str:
+    return _voice_platform_type(event) or str(getattr(getattr(context, "scope", None), "platform", "") or "")
+
+
 def _format_tts_failure_summary(failure_report: Mapping[str, Any] | None) -> str:
     """Build a concise redacted summary from NativeVoiceReply.render failure_report."""
     if not isinstance(failure_report, Mapping) or not failure_report:
@@ -1365,6 +1551,34 @@ def _format_tts_error_reason(error: BaseException) -> str:
     if parts:
         return f"{parts[0]} ({err_name})"
     return err_name
+
+
+def _prosody_options(policy, chunk, language, *, event, kind, segment_index, chunk_index):
+    if policy.asmr_enabled and resolve_effective_voice_cue(chunk, AsmrRuntimeConfig.from_policy(policy)).is_asmr:
+        return {}
+
+    settings = shape_from_policy(policy)
+    local_rate = local_rate_for(chunk)
+    cues = ()
+    if language == "zh" and policy.uses_model_tags and settings.shape_enabled and settings.emotion_shape:
+        cues = extract_emotion_cues(chunk)
+    options = {
+        "prosody_language": language,
+        "prosody_tidy": settings.tidy,
+        "prosody_controls": policy.uses_model_tags,
+        "prosody_shape": choose_shape(settings, language, cues=cues, local_rate=local_rate),
+    }
+    origin = getattr(event, "unified_msg_origin", "")
+    if language == "zh" and policy.prosody_extension_id and origin:
+        options["prosody_extension"] = {
+            "plugin_id": policy.prosody_extension_id,
+            "umo": str(origin),
+            "segment_ref": f"{segment_index}:{chunk_index or 0}",
+            "local_rate": local_rate,
+            "kind": str(kind or ""),
+            "allow_pitch": settings.shape_enabled,
+        }
+    return options
 
 
 async def _render_chunk(
@@ -1431,16 +1645,18 @@ async def _render_chunk(
         if umo:
             render_options.update(singing_umo=umo, singing_config_umo=singsing_config_origin(event))
     elif getattr(policy, "asmr_enabled", False) and _callable_accepts_kwarg(renderer, "asmr_config"):
-        platform_getter = getattr(event, "get_platform_name", None)
-        platform_name = ""
-        if callable(platform_getter):
-            try:
-                platform_name = str(platform_getter() or "")
-            except Exception:
-                platform_name = ""
-        if not platform_name:
-            platform_name = str(getattr(getattr(context, "scope", None), "platform", "") or "")
-        render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=platform_name)
+        render_options["asmr_config"] = AsmrRuntimeConfig.from_policy(policy, platform=_voice_platform(event, context))
+    if not singing and getattr(policy, "prosody_enabled", False):
+        options = _prosody_options(
+            policy, chunk, language, event=event, kind=kind,
+            segment_index=segment_index, chunk_index=chunk_index,
+        )
+        if options and budget is not None:
+            render_options["timeout_seconds"] = min(effective_timeout, budget)
+        for key, value in options.items():
+            if _callable_accepts_kwarg(renderer, key):
+                render_options[key] = value
+    render_started = time.monotonic()
     render = renderer(context, chunk, **render_options)
     if budget is not None:
         audio = await asyncio.wait_for(render, timeout=budget)
@@ -1458,6 +1674,20 @@ async def _render_chunk(
     if audio_type == "file":
         record = _build_stereo_file_component(file_value, audio_data, chunk)
     else:
+        platform_type = _voice_platform_type(event)
+        platform_name = platform_type or str(getattr(getattr(context, "scope", None), "platform", "") or "")
+        if getattr(policy, "qq_voice_normalize", False) and is_qq_voice_platform(platform_name, platform_type=platform_type):
+            remaining_candidates = []
+            if budget is not None:
+                remaining_candidates.append(budget - (time.monotonic() - render_started))
+            if deadline is not None:
+                remaining_candidates.append(deadline - time.monotonic())
+            if remaining_candidates:
+                remaining_budget = min(remaining_candidates)
+                if remaining_budget > 0:
+                    file_value = await normalize_qq_voice_base64(file_value, timeout_s=remaining_budget)
+            else:
+                file_value = await normalize_qq_voice_base64(file_value)
         record = Record(file=file_value, text=chunk)
     object.__setattr__(record, "_companion_v2_spoken_text", visible_speech(chunk).strip())
     if singing:
@@ -2204,6 +2434,7 @@ async def prepare_deferred_whole_voice_stream(
     delivery_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible_text,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=effective_singing,
         authored_spans=bool(spans),
@@ -2243,13 +2474,15 @@ async def prepare_deferred_whole_voice_stream(
         return None
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
+    render_context = _voice_render_context(prepared)
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    kind = _voice_scope_kind(prepared, render_context)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
     has_cooldown_claim = (
-        tier is not VoiceIntentTier.EXPLICIT
+        context is not None
+        and tier is not VoiceIntentTier.EXPLICIT
         and (not skip_cooldown_claim)
         and callable(claim_route)
         and bool(cooldown)
@@ -2262,7 +2495,7 @@ async def prepare_deferred_whole_voice_stream(
 
     return DeferredVoiceStreamPlan(
         policy=policy,
-        context=context,
+        context=render_context,
         kind=kind,
         speech=speech,
         chunks=chunks,
@@ -2605,6 +2838,7 @@ def _schedule_whole_reply_prefetch(
     prefetch_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=False,
         authored_spans=bool(isinstance(core, dict) and core.get("_voice_authored")),
@@ -2614,14 +2848,14 @@ def _schedule_whole_reply_prefetch(
     chunks = speech_chunks(speech, policy.max_speech_chars, max_estimated_seconds=MAX_CHUNK_ESTIMATED_SECONDS)
     if not chunks:
         return
-    context = prepared.get("context")
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    render_context = _voice_render_context(prepared)
+    kind = _voice_scope_kind(prepared, render_context)
     report = {}
     prefetch["whole_speech"] = speech
     prefetch["whole_report"] = report
     task = asyncio.create_task(
         _synthesize_chunks(
-            event, context, chunks, policy, kind=kind, singing=False, renderer=renderer,
+            event, render_context, chunks, policy, kind=kind, singing=False, renderer=renderer,
             segment_index=len(parts) - 1, segment_count=len(parts), whole=True,
             authorize=authorize, report=report,
         ),
@@ -2649,6 +2883,7 @@ def _evaluate_core_voice_gate(
     prepared,
     *,
     reply_text: str,
+    speech_text: str = "",
     policy,
     singing: bool,
     core=None,
@@ -2701,6 +2936,7 @@ def _evaluate_core_voice_gate(
     return evaluate_voice_delivery_gate(
         user_text=resolved_user_text,
         reply_text=reply_text,
+        speech_text=speech_text,
         policy=policy,
         primary_mention=resolved_primary,
         singing=singing,
@@ -2746,6 +2982,7 @@ def _schedule_remaining_segment_prefetch(
         prefetch_gate = _evaluate_core_voice_gate(
             prepared,
             reply_text=extracted["visible"],
+            speech_text=visible_speech(speech),
             policy=policy,
             singing=extracted["singing"],
             core=core,
@@ -2970,6 +3207,7 @@ async def prepare_core_reply_voice_message(
     delivery_gate = _evaluate_core_voice_gate(
         prepared,
         reply_text=visible,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=singing,
         core=core,
@@ -3003,12 +3241,13 @@ async def prepare_core_reply_voice_message(
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
     context = prepared.get("context")
+    render_context = _voice_render_context(prepared)
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    kind = _voice_scope_kind(prepared, render_context)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
-    has_cooldown_claim = callable(claim_route) and bool(cooldown)
+    has_cooldown_claim = context is not None and callable(claim_route) and bool(cooldown)
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
@@ -3026,7 +3265,7 @@ async def prepare_core_reply_voice_message(
             if not has_cooldown_claim and segment_index + 1 < segment_count:
                 _schedule_remaining_segment_prefetch(
                     prefetch, event, core, policy, prepared=prepared,
-                    singsing=singsing, context=context, kind=kind, renderer=renderer,
+                    singsing=singsing, context=render_context, kind=kind, renderer=renderer,
                     start_index=segment_index + 1, segment_count=segment_count,
                 )
         whole_task = prefetch["tasks"].get(segment_index) if whole and isinstance(prefetch, dict) else None
@@ -3053,7 +3292,7 @@ async def prepare_core_reply_voice_message(
                 whole_task.cancel()
                 await asyncio.gather(whole_task, return_exceptions=True)
             records, language = await _synthesize_chunks(
-                event, context, chunks, policy,
+                event, render_context, chunks, policy,
                 kind=kind, singing=singing, renderer=renderer,
                 segment_index=segment_index, segment_count=segment_count, whole=whole,
                 authorize=None, semaphore=semaphore, report=chunk_report,
@@ -3181,6 +3420,7 @@ def _evaluate_prepared_voice_delivery_gate(
     prepared,
     *,
     reply_text: str,
+    speech_text: str = "",
     policy,
     singing: bool,
     authored_spans: bool,
@@ -3190,6 +3430,7 @@ def _evaluate_prepared_voice_delivery_gate(
     return _evaluate_core_voice_gate(
         prepared,
         reply_text=reply_text,
+        speech_text=speech_text,
         policy=policy,
         singing=singing,
         authored_spans=authored_spans,
@@ -3349,6 +3590,7 @@ async def synthesize_deferred_whole_voice(
     delivery_gate = _evaluate_prepared_voice_delivery_gate(
         prepared,
         reply_text=visible_text,
+        speech_text=visible_speech(speech),
         policy=policy,
         singing=effective_singing,
         authored_spans=bool(spans),
@@ -3384,12 +3626,13 @@ async def synthesize_deferred_whole_voice(
         return None
     note["chars"], note["chunks"] = len(speech), len(chunks)
 
+    render_context = _voice_render_context(prepared)
     event_id = prepared.get("event_id") or prepared.get("turn_id") or "core-reply"
     claim = None
     claim_route = getattr(delivery, "claim_core_route", None)
-    kind = getattr(getattr(getattr(context, "scope", None), "kind", None), "value", None)
+    kind = _voice_scope_kind(prepared, render_context)
     cooldown = policy.cooldown(kind) if kind is not None else policy.cooldown_seconds
-    has_cooldown_claim = (not skip_cooldown_claim) and callable(claim_route) and bool(cooldown)
+    has_cooldown_claim = context is not None and (not skip_cooldown_claim) and callable(claim_route) and bool(cooldown)
     if has_cooldown_claim:
         claim = claim_route(context, event_id, cooldown)
         if claim is None:
@@ -3402,7 +3645,7 @@ async def synthesize_deferred_whole_voice(
     try:
         await authorize()
         records, language = await _synthesize_chunks(
-            event, context, chunks, policy,
+            event, render_context, chunks, policy,
             kind=kind, singing=effective_singing, renderer=renderer,
             segment_index=0, segment_count=1, whole=True,
             authorize=None, semaphore=None, report=chunk_report,

@@ -120,6 +120,9 @@ window.CompanionProduct = (() => {
     /* 投递状态审计账本错误码中文化。 */
     delivery_audit_request_invalid:"投递审计筛选参数无效，请重置条件后再试。",
     delivery_audit_unavailable:"投递审计账本暂不可用，请稍后刷新重试。",
+    /* Token 与缓存诊断仪表盘错误码中文化。 */
+    token_cache_request_invalid:"Token 与缓存查询参数无效，请切换时间范围后重试。",
+    token_cache_unavailable:"Token 与缓存遥测服务暂不可用，请稍后刷新重试。",
     /* 灵性提示词对比沙盒错误码中文化。 */
     soul_sandbox_request_invalid:"提示词沙盒对比参数无效，请核对所选场景或候选文本后重试。",
     soul_sandbox_history_unavailable:"请从插件已管理的窗口里选择一条对话。",
@@ -259,9 +262,14 @@ window.CompanionProduct = (() => {
     role_profile_import_invalid:"角色档案导入文件内容无效，请核对 JSON 格式。",
     role_profile_migration_invalid:"角色档案迁移参数无效，请核对目标后重试。",
     role_profile_storage_unavailable:"角色档案存储暂不可用，请稍后重试。",
-    room_animation_conflict:"角色动画模板已被其他操作更新，请刷新后重试。",
-    room_animation_export_invalid:"角色动画导出参数无效，请刷新后重试。",
-    room_animation_unavailable:"角色动画模板服务暂不可用，请稍后重试。",
+    room_ysm_invalid:"请选择 12 MiB 以内的三视图或 32 MiB 以内的模型包。",
+    room_ysm_sheet_invalid:"请检查正、侧、背三个视图是否完整，使用纯色背景并留出空隙。",
+    room_ysm_pack_invalid:"模型校验未通过，请用 ysm-validate 检查源包的骨骼、贴图与动作。",
+    room_ysm_published:"检测到 YSGP 发布版 .ysm。请向作者获取包含 ysm.json、模型、贴图和动作的源 ZIP。",
+    room_ysm_unavailable:"请检查小屋服务端的 NumPy、Pillow 依赖与临时目录。",
+    room_animation_conflict:"其他窗口已更新角色，请重新打开 YSM 工作台。",
+    room_animation_export_invalid:"导出失败，请检查文件大小后重试。",
+    room_animation_unavailable:"暂时无法读写小屋角色，请稍后重试。",
     room_layout_invalid:"房间布置数据无效，请复位或重新调整后保存。",
     room_layout_unavailable:"房间布置存储暂不可用，请稍后重试。",
     screen_access_request_invalid:"屏幕感知权限设置无效，请核对后重试。",
@@ -1651,16 +1659,73 @@ window.CompanionProduct = (() => {
   function scopeVisible() {
     return scoped() || hosted() && !catalog && Boolean(loading || notice);
   }
-  const USER_SUBJECT_PREFIX = /^(?:onebot|qq-official|lark|weixin|wechat-native|telegram|discord|douyin|webchat)-user:/i;
+  const USER_SUBJECT_PREFIX = /^[a-z0-9][a-z0-9._-]*-user:/i;
+  const INTERNAL_ID_PREFIX = /^(?:role[-_:]|staging[-_:]|dashboard:|internal[-_:])/i;
   const nativeId = value => /^\d+$/.test(String(value || "")) ? String(value) : "";
-  const platformLabel = item => ({qq:"QQ · OneBot",default:"QQ · OneBot",aiocqhttp:"QQ · OneBot",onebot:"QQ · OneBot",qq_official:"QQ 官方机器人",qq_official_webhook:"QQ 官方机器人（Webhook）",lark:"飞书机器人",telegram:"Telegram",douyin:"抖音",discord:"Discord",slack:"Slack",kook:"KOOK",dingtalk:"钉钉",line:"LINE",satori:"Satori",mattermost:"Mattermost",misskey:"Misskey",webchat:"WebChat",wecom:"企业微信",wecom_ai_bot:"企业微信 AI 机器人",weixin_oc:"微信开放平台",weixin_official_account:"微信公众号"})[item?.platform_name || item?.platform_id] || "当前平台";
+  const PLATFORM_LABELS = {
+    qq: "QQ · OneBot",
+    default: "QQ · OneBot",
+    aiocqhttp: "QQ · OneBot",
+    onebot: "QQ · OneBot",
+    qq_official: "QQ 官方机器人",
+    qq_official_webhook: "QQ 官方机器人（Webhook）",
+    lark: "飞书机器人",
+    telegram: "Telegram",
+    douyin: "抖音",
+    discord: "Discord",
+    slack: "Slack",
+    kook: "KOOK",
+    dingtalk: "钉钉",
+    line: "LINE",
+    satori: "Satori",
+    mattermost: "Mattermost",
+    misskey: "Misskey",
+    webchat: "WebChat",
+    wecom: "企业微信",
+    wecom_ai_bot: "企业微信 AI 机器人",
+    weixin_oc: "微信开放平台",
+    weixin_official_account: "微信公众号",
+    wechat_native: "微信（原生）",
+    webridge: "微信 (webridge)",
+    weixin_personal_bshd: "微信（个人号）",
+  };
+  const maskReadableId = value => {
+    const text = String(value || "").trim();
+    if (!text || USER_SUBJECT_PREFIX.test(text) || INTERNAL_ID_PREFIX.test(text)
+        || /^[a-f0-9]{24,}$/i.test(text)) return "";
+    if (/^\d+$/.test(text) || text.length <= 12) return text;
+    const prefixMatch = text.match(/^([A-Za-z][A-Za-z0-9]{1,10}[_-])/);
+    if (prefixMatch && text.length - prefixMatch[1].length > 5) {
+      return `${prefixMatch[1]}…${text.slice(-4)}`;
+    }
+    return `${text.slice(0, 4)}…${text.slice(-4)}`;
+  };
+  const UNSUPPORTED_PLATFORM_PLACEHOLDER = /^(?:unknown|none|null|undefined|invalid|unsupported|n\/a)$/i;
+  const platformLabel = item => {
+    const rawName = String(item?.platform_name || "").trim();
+    const rawId = String(item?.platform_id || "").trim();
+    const direct = PLATFORM_LABELS[rawName] || PLATFORM_LABELS[rawName.toLowerCase()]
+      || PLATFORM_LABELS[rawId] || PLATFORM_LABELS[rawId.toLowerCase()];
+    if (direct) return direct;
+    const lowerId = rawId.toLowerCase();
+    if (lowerId.startsWith("webridge")) return "微信 (webridge)";
+    if (lowerId.startsWith("wechat_native")) return "微信（原生）";
+    if (lowerId.startsWith("weixin_oc")) return "微信开放平台";
+    if (rawName && !UNSUPPORTED_PLATFORM_PLACEHOLDER.test(rawName)
+        && !INTERNAL_ID_PREFIX.test(rawName) && !USER_SUBJECT_PREFIX.test(rawName)
+        && !/^[a-f0-9]{24,}$/i.test(rawName)) {
+      return rawName;
+    }
+    return "当前平台";
+  };
   const readablePeerId = (item, value) => {
     const numeric = nativeId(value);
     if (numeric) return numeric;
     const text = String(value || "").trim();
-    if (!text || USER_SUBJECT_PREFIX.test(text) || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text)
+    if (!text || USER_SUBJECT_PREFIX.test(text) || INTERNAL_ID_PREFIX.test(text)
         || /^[a-f0-9]{24,}$/i.test(text)) return "";
-    return platformLabel(item) === "WebChat" ? text : "";
+    if (platformLabel(item) === "WebChat") return text;
+    return maskReadableId(text);
   };
   function targetLabel(item) {
     const isGroup = item.scope_kind === "group" || Boolean(item.group_id);
@@ -1678,7 +1743,13 @@ window.CompanionProduct = (() => {
   const accountLabel = item => {
     const platform = platformLabel(item);
     const rawId = String(item?.account_id || "").trim();
-    const id = (platform === "Telegram" || platform === "WebChat") ? rawId : nativeId(rawId);
+    const id = platform === "WebChat" || platform === "Telegram"
+      ? rawId
+      : platform.startsWith("QQ ·")
+        ? nativeId(rawId)
+        : platform !== "当前平台"
+          ? (nativeId(rawId) || maskReadableId(rawId))
+          : nativeId(rawId);
     if (item?.account_name) return item.account_name + (id && !(platform === "WebChat" && id.toLowerCase() === "webchat") ? `（${id}）` : "");
     if (!id) return "当前账号";
     if (platform === "WebChat") return id.toLowerCase() === "webchat" ? "WebChat（内置）" : `WebChat ${id}`;
@@ -1688,7 +1759,7 @@ window.CompanionProduct = (() => {
   };
   function readableLabel(value, fallback) {
     const text = typeof value === "string" ? value.trim() : "";
-    return !text || /^(?:role[-_:]|staging[-_:]|dashboard:)/i.test(text) || USER_SUBJECT_PREFIX.test(text)
+    return !text || INTERNAL_ID_PREFIX.test(text) || USER_SUBJECT_PREFIX.test(text)
       || /^[a-f0-9]{24,}$/i.test(text) ? fallback : text;
   }
   function roleLabel(item = role(), index = null) {
@@ -1708,7 +1779,7 @@ window.CompanionProduct = (() => {
     const current = target();
     const participantId = current?.participant_id;
     if (participantId && USER_SUBJECT_PREFIX.test(id) && id.slice(id.indexOf(":") + 1) === String(participantId)) {
-      return current.display_name || (platformLabel(current) === "WebChat" ? readablePeerId(current, participantId) : "") || "当前聊天对象";
+      return current.display_name || readablePeerId(current, participantId) || "当前聊天对象";
     }
     return id.startsWith("dashboard:") ? "其他管理员" : USER_SUBJECT_PREFIX.test(id) ? "授权用户" : "其他操作者";
   }
@@ -2337,7 +2408,11 @@ window.CompanionProduct = (() => {
     let handoff = null;
     if (context.kind === "persona" && pendingWorkshopHandoff
         && Date.now() - pendingWorkshopHandoff.at < 30000) {
-      handoff = {text: pendingWorkshopHandoff.text, personaId: pendingWorkshopHandoff.personaId};
+      handoff = {
+        text: pendingWorkshopHandoff.text,
+        personaId: pendingWorkshopHandoff.personaId,
+        sourceLabel: pendingWorkshopHandoff.sourceLabel || "",
+      };
       pendingWorkshopHandoff = null;
     }
     const viewport = measureWorkspaceViewport(owner);
@@ -2444,9 +2519,16 @@ window.CompanionProduct = (() => {
     if(message && typeof message==="object" && message.type==="companion:navigate-cottage"){
       const sameOrigin = !event.origin || event.origin==="null" || event.origin===window.location.origin;
       if(!sameOrigin) return;
+      const cleanToken=(raw,maxLen)=>{
+        const s=typeof raw==="string"?raw.trim().slice(0,maxLen):"";
+        return /^[A-Za-z0-9._-]+$/.test(s)?s:"";
+      };
       try{
         document.dispatchEvent(new CustomEvent("companion:cottage-return",{detail:{
           space_id:typeof message.space_id==="string"?message.space_id.slice(0,120):"",
+          section:cleanToken(message.section,48),
+          focus:cleanToken(message.focus,48),
+          ext:cleanToken(message.ext||message.extension_id,128),
         }}));
       }catch(_){}
       try{
@@ -2547,10 +2629,15 @@ window.CompanionProduct = (() => {
       pendingWorkshopHandoff={
         text:message.text,
         personaId:typeof message.personaId==="string"?message.personaId.slice(0,200):"",
+        sourceLabel:typeof message.sourceLabel==="string"?message.sourceLabel.slice(0,40):"新的她",
         at:Date.now(),
       };
       document.dispatchEvent(new CustomEvent("companion:persona-handoff",{
-        detail:{text:pendingWorkshopHandoff.text,personaId:pendingWorkshopHandoff.personaId},
+        detail:{
+          text:pendingWorkshopHandoff.text,
+          personaId:pendingWorkshopHandoff.personaId,
+          sourceLabel:pendingWorkshopHandoff.sourceLabel,
+        },
       }));
       return;
     }
@@ -2605,6 +2692,7 @@ window.CompanionProduct = (() => {
         models:{tab:"models"},
         perception:{tab:"perception",subtab:"screen",perceptionTab:"config-screen"},
         selfProfile:{tab:"governance",subtab:"profile"},
+        "identity-access":{tab:"identity-access",anchor:"identity-nonwl-groups"},
       };
       const route=routes[target?.tab];
       if(!route) return;
@@ -2616,6 +2704,19 @@ window.CompanionProduct = (() => {
         if(route.perceptionTab){
           Promise.resolve(nav).then(allowed=>{
             if(allowed!==false)requestAnimationFrame(()=>window.CompanionActivatePerceptionTab?.(route.perceptionTab,{focus:true,scroll:true}));
+          });
+        }else if(route.anchor || typeof target?.anchor==="string"){
+          const anchorId=typeof target?.anchor==="string"&&target.anchor?target.anchor:route.anchor;
+          Promise.resolve(nav).then(allowed=>{
+            if(allowed!==false)requestAnimationFrame(()=>{
+              const el=document.getElementById(anchorId);
+              if(!el)return;
+              const reduced=document.documentElement?.getAttribute("data-motion")==="off"
+                || (typeof window.matchMedia==="function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
+              el.scrollIntoView({behavior:reduced?"instant":"smooth",block:"start"});
+              if(!el.hasAttribute("tabindex"))el.tabIndex=-1;
+              el.focus({preventScroll:true});
+            });
           });
         }
       }
@@ -2666,7 +2767,8 @@ window.CompanionProduct = (() => {
           || (method==="POST"&&path==="host/start") || path==="accounts"
           || (method==="POST"&&path==="accounts/model-provider")
           || (method==="POST"&&["accounts/window-link","accounts/window-unlink"].includes(path))
-          || (method==="GET"&&path==="acquaintance"&&typeof catalog?.acquaintance_api==="string");
+          || (method==="GET"&&path==="acquaintance"&&typeof catalog?.acquaintance_api==="string")
+          || (method==="GET"&&path==="config"&&message.body?.sections==="group_access");
         if(!allowed)throw fail("invalid_response");
         mapped=path==="acquaintance"?relative(catalog.acquaintance_api):path;
       } else if(context.kind==="designer") {
@@ -2983,6 +3085,23 @@ window.CompanionProduct = (() => {
     pendingWorkspaceFocus.set(kind, {selector, highlight, at: Date.now()});
     return true;
   }
+  function handoffToPersonaWorkshop({text, personaId = "", sourceLabel = "角色档案"} = {}) {
+    if (typeof text !== "string" || !text.trim()) return false;
+    pendingWorkshopHandoff = {
+      text,
+      personaId: typeof personaId === "string" ? personaId.slice(0, 200) : "",
+      sourceLabel: typeof sourceLabel === "string" && sourceLabel.trim() ? sourceLabel.trim().slice(0, 40) : "角色档案",
+      at: Date.now(),
+    };
+    document.dispatchEvent(new CustomEvent("companion:persona-handoff", {
+      detail: {
+        text: pendingWorkshopHandoff.text,
+        personaId: pendingWorkshopHandoff.personaId,
+        sourceLabel: pendingWorkshopHandoff.sourceLabel,
+      },
+    }));
+    return true;
+  }
   const stateValues   = () => data.state?.state?.values || null;
   const stateLabel = value => states[value] || "";
   const unavailableReason = name => unavailable(name);
@@ -3005,7 +3124,7 @@ window.CompanionProduct = (() => {
     accounts:()=>catalog?.accounts||[], personas:()=>catalog?.personas||[],
     targetLabel,subjectLabel,platformLabel,accountLabel,roleLabel,scopeLabel,actorLabel,executorLabel,
     get manifest(){return manifest;},get data(){return data;},stateCard,stateAge,scheduleCard,regenerateSchedule,capabilityCard,growthCard,memoryCard,
-    workspace,focusWorkspace,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
+    workspace,focusWorkspace,handoffToPersonaWorkshop,workspaceDirtyDrafts,unmountWorkspace,mountWorkspace,loadPageAsset,workspaceAddress,providerAddress,extensionsMarkup,providersMarkup,capabilitiesMarkup,providerDetail,growthMarkup,
     extension:id=>manifest?.extensions?.find(p=>p.capability_id===id),
     provider:id=>manifest?.providers?.find(p=>p.capability_id===id),
     capability:id=>manifest?.extensions?.find(p=>p.capability_id===id)||manifest?.providers?.find(p=>p.capability_id===id),

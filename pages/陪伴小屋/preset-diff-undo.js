@@ -72,6 +72,8 @@
     original: "保留原文",
     translation: "中文译文",
     bilingual: "双语对照",
+    linked_only: "仅关联账号（默认安全）",
+    same_role_private: "同角色全部私聊",
   });
 
   /* 全站常见预设字段的中文元数据（标题、值格式化方式、单位与专属枚举文案） */
@@ -105,8 +107,26 @@
     enable_daily_greetings: Object.freeze({ label: "每日早午晚问候", kind: "bool" }),
     allow_insomnia_night_message: Object.freeze({ label: "允许深夜一条轻问候", kind: "bool" }),
     proactive_hour_activity_enabled: Object.freeze({ label: "按小时活跃曲线开口", kind: "bool" }),
+    compose_protocol: Object.freeze({
+      label: "主动消息起草协议",
+      kind: "enum",
+      choices: Object.freeze({
+        reactive_continuation_v2: "多轮热续写（推荐·复用前台缓存与语感）",
+        legacy_json: "经典结构化 JSON",
+      }),
+    }),
     proactive_expression_style: Object.freeze({ label: "主动消息表达风格", kind: "enum" }),
     proactive_cadence_engine: Object.freeze({ label: "主动节奏语义辅助引擎", kind: "enum" }),
+    cross_platform_quiet_scope: Object.freeze({
+      label: "跨平台活跃防打扰范围",
+      kind: "enum",
+      choices: Object.freeze({
+        off: "关闭（仅看当前平台）",
+        linked_only: "仅关联账号（默认安全）",
+        same_role_private: "同角色全部私聊（单人多端）",
+      }),
+    }),
+    cross_platform_quiet_seconds: Object.freeze({ label: "跨平台活跃静默时长", kind: "duration_s" }),
 
     /* 回复表达与语音（conversation.presentation） */
     streaming: Object.freeze({ label: "模型流式传输", kind: "bool" }),
@@ -143,6 +163,22 @@
     voice_asmr_ear_motion: Object.freeze({ label: "ASMR 双耳声像方位", kind: "enum" }),
     voice_asmr_qq_stereo_mode: Object.freeze({ label: "QQ 端双耳发送方式", kind: "enum" }),
     voice_asmr_room_tone: Object.freeze({ label: "静室氛围微底噪", kind: "enum" }),
+    voice_qq_voice_normalize: Object.freeze({ label: "QQ 语音条规格对齐", kind: "bool" }),
+    voice_prosody_enabled: Object.freeze({ label: "口语节奏与声学微调", kind: "bool" }),
+    voice_prosody_extension_id: Object.freeze({ label: "语音扩展插件 ID", kind: "text" }),
+    voice_prosody_rhythm: Object.freeze({ label: "口语节奏提示", kind: "bool" }),
+    voice_prosody_tidy: Object.freeze({ label: "朗读台词标点整理", kind: "bool" }),
+    voice_prosody_shape_enabled: Object.freeze({ label: "声学微调", kind: "bool" }),
+    voice_prosody_emotion_shape: Object.freeze({ label: "情绪声学微调", kind: "bool" }),
+    voice_prosody_zh_pitch: Object.freeze({ label: "中文音高倍率", kind: "number" }),
+    voice_prosody_zh_tempo: Object.freeze({ label: "中文语速倍率", kind: "number" }),
+    voice_prosody_zh_eq: Object.freeze({ label: "中文均衡", kind: "enum" }),
+    voice_prosody_ja_pitch: Object.freeze({ label: "日语音高倍率", kind: "number" }),
+    voice_prosody_ja_tempo: Object.freeze({ label: "日语语速倍率", kind: "number" }),
+    voice_prosody_ja_eq: Object.freeze({ label: "日语均衡", kind: "enum" }),
+    voice_prosody_en_pitch: Object.freeze({ label: "英语音高倍率", kind: "number" }),
+    voice_prosody_en_tempo: Object.freeze({ label: "英语语速倍率", kind: "number" }),
+    voice_prosody_en_eq: Object.freeze({ label: "英语均衡", kind: "enum" }),
     private_debounce_enabled: Object.freeze({ label: "私聊连续输入防抖", kind: "bool" }),
     private_debounce_semantic_mode: Object.freeze({
       label: "私聊连续输入语义补话",
